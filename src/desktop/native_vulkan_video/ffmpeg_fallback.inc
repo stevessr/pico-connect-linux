@@ -149,13 +149,17 @@ int pico_vkvideo_encode_dmabuf(PicoVkVideo *s, unsigned num_planes,
                                const int fds[4], const unsigned strides[4],
                                const unsigned offsets[4], unsigned src_w, unsigned src_h,
                                uint32_t drm_fourcc, uint64_t modifier, int kbps, int idr,
-                               const uint8_t **data, int64_t *pts, char *error) {
+                               const uint8_t **data, int64_t *pts, char *error,
+                               const uint32_t damage_groups[4]) {
     REQUIRE(s && num_planes >= 1 && num_planes <= 4 && fds && strides && offsets);
 #ifdef PICO_HAS_VKVIDEO_DIRECT_SPV
     if (s->use_direct && s->dc.ready) {
         return encode_direct_dmabuf(s, num_planes, fds, strides, offsets,
-                                    src_w, src_h, drm_fourcc, modifier, idr, data, pts, error);
+                                    src_w, src_h, drm_fourcc, modifier, idr, data, pts, error,
+                                    damage_groups);
     }
+#else
+    (void)damage_groups;
 #endif
     if (!s->graph || s->graph_w != (int)src_w || s->graph_h != (int)src_h || s->graph_drm != drm_fourcc) {
         if (init_graph_and_codec(s, (int)src_w, (int)src_h, drm_fourcc, kbps, error) < 0) goto fail;

@@ -53,6 +53,8 @@ typedef struct {
     VkDeviceMemory mem;
     VkImageView view;
     VkImageLayout layout;
+    int has_ring_slot;
+    uint32_t last_ring_slot;
 } DmabufCacheEntry;
 
 typedef struct {
@@ -60,8 +62,9 @@ typedef struct {
     VkImage img1;
     VkImageView view_y;
     VkImageView view_uv;
-    VkImageView bound_src_view;
-    VkDescriptorSet desc_set;
+    VkDescriptorSet ds[VK_DIRECT_DMABUF_CACHE];
+    VkImageView ds_src_view[VK_DIRECT_DMABUF_CACHE];
+    int initialized;
 } DstCacheEntry;
 
 typedef struct {
@@ -124,6 +127,7 @@ typedef struct {
     PFN_vkCmdBindDescriptorSets cmd_bind_ds;
     PFN_vkCmdPushConstants cmd_push;
     PFN_vkCmdDispatch cmd_dispatch;
+    PFN_vkCmdDispatchBase cmd_dispatch_base;
     PFN_vkCreateFence create_fence;
     PFN_vkDestroyFence destroy_fence;
     PFN_vkResetFences reset_fences;

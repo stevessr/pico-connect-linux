@@ -56,6 +56,7 @@ unsafe extern "C" {
         data: *mut *const u8,
         pts: *mut i64,
         error: *mut c_char,
+        damage_groups: *const u32,
     ) -> i32;
     fn pico_vkvideo_repeat_cached(
         s: *mut c_void,
@@ -425,6 +426,7 @@ impl VkVideoEncoder {
                     &mut data,
                     &mut pts,
                     error.as_mut_ptr(),
+                    damage_ptr,
                 )
             },
         };

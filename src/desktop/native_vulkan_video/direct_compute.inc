@@ -93,6 +93,7 @@ static int init_direct_compute(PicoVkVideo *s, int kbps, char *error) {
     DLOAD(dev_wait_idle, "vkDeviceWaitIdle");
     dc->cmd_barrier2 = (PFN_vkCmdPipelineBarrier2)dc->get_dev_proc(dc->dev, "vkCmdPipelineBarrier2");
     dc->queue_submit2 = (PFN_vkQueueSubmit2)dc->get_dev_proc(dc->dev, "vkQueueSubmit2");
+    dc->cmd_dispatch_base = (PFN_vkCmdDispatchBase)dc->get_dev_proc(dc->dev, "vkCmdDispatchBase");
     dc->import_sem_fd = (PFN_vkImportSemaphoreFdKHR)dc->get_dev_proc(dc->dev, "vkImportSemaphoreFdKHR");
 #undef DLOAD
 
@@ -191,12 +192,12 @@ static int init_direct_compute(PicoVkVideo *s, int kbps, char *error) {
     if (dc->create_pipelines(dc->dev, VK_NULL_HANDLE, 1, &cp_ci, NULL, &dc->pipeline) != VK_SUCCESS) goto fail;
 
     VkDescriptorPoolSize psizes[2] = {
-        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = VK_DIRECT_DST_CACHE},
-        {.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = VK_DIRECT_DST_CACHE * 2},
+        {.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .descriptorCount = VK_DIRECT_DST_CACHE * VK_DIRECT_DMABUF_CACHE},
+        {.type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .descriptorCount = VK_DIRECT_DST_CACHE * VK_DIRECT_DMABUF_CACHE * 2},
     };
     VkDescriptorPoolCreateInfo dp_ci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = VK_DIRECT_DST_CACHE,
+        .maxSets = VK_DIRECT_DST_CACHE * VK_DIRECT_DMABUF_CACHE,
         .poolSizeCount = 2,
         .pPoolSizes = psizes,
     };
@@ -263,18 +264,17 @@ static DmabufCacheEntry *get_or_import_dmabuf(DirectVkCompute *dc, unsigned num_
         }
     }
 
-    // Evict LRU slot (wait ring fences first to ensure no in-flight reference).
-    DmabufCacheEntry *e = &dc->src_cache[dc->src_lru++ % VK_DIRECT_DMABUF_CACHE];
-    for (int i = 0; i < VK_DIRECT_RING; i++) {
-        if (dc->fence_submitted[i]) {
-            dc->wait_fences(dc->dev, 1, &dc->fences[i], VK_TRUE, UINT64_MAX);
-            dc->fence_submitted[i] = 0;
-        }
+    // Evict LRU slot (wait only its last ring slot fence when still in flight).
+    uint32_t evict_idx = dc->src_lru++ % VK_DIRECT_DMABUF_CACHE;
+    DmabufCacheEntry *e = &dc->src_cache[evict_idx];
+    if (e->has_ring_slot && e->last_ring_slot < VK_DIRECT_RING && dc->fence_submitted[e->last_ring_slot]) {
+        dc->wait_fences(dc->dev, 1, &dc->fences[e->last_ring_slot], VK_TRUE, UINT64_MAX);
+        dc->fence_submitted[e->last_ring_slot] = 0;
     }
     if (e->view) {
         for (uint32_t i = 0; i < dc->dst_count; i++) {
-            if (dc->dst_cache[i].bound_src_view == e->view) {
-                dc->dst_cache[i].bound_src_view = VK_NULL_HANDLE;
+            if (dc->dst_cache[i].ds_src_view[evict_idx] == e->view) {
+                dc->dst_cache[i].ds_src_view[evict_idx] = VK_NULL_HANDLE;
             }
         }
         dc->destroy_view(dc->dev, e->view, NULL);
@@ -448,13 +448,15 @@ static DstCacheEntry *get_or_create_dst_entry(DirectVkCompute *dc, const AVVkFra
         snprintf(error, 256, "vkCreateImageView(NV12/P010 dst) failed");
         return NULL;
     }
+    VkDescriptorSetLayout layouts[VK_DIRECT_DMABUF_CACHE];
+    for (int k = 0; k < VK_DIRECT_DMABUF_CACHE; k++) layouts[k] = dc->dsl;
     VkDescriptorSetAllocateInfo ds_ai = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = dc->dp,
-        .descriptorSetCount = 1,
-        .pSetLayouts = &dc->dsl,
+        .descriptorSetCount = VK_DIRECT_DMABUF_CACHE,
+        .pSetLayouts = layouts,
     };
-    if (dc->alloc_ds(dc->dev, &ds_ai, &d->desc_set) != VK_SUCCESS) {
+    if (dc->alloc_ds(dc->dev, &ds_ai, d->ds) != VK_SUCCESS) {
         dc->destroy_view(dc->dev, d->view_y, NULL);
         dc->destroy_view(dc->dev, d->view_uv, NULL);
         snprintf(error, 256, "vkAllocateDescriptorSets failed");
@@ -462,13 +464,16 @@ static DstCacheEntry *get_or_create_dst_entry(DirectVkCompute *dc, const AVVkFra
     }
     VkDescriptorImageInfo yi = {.imageView = d->view_y, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
     VkDescriptorImageInfo uvi = {.imageView = d->view_uv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
-    VkWriteDescriptorSet writes[2] = {
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = d->desc_set, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &yi},
-        {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = d->desc_set, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &uvi},
-    };
-    dc->update_ds(dc->dev, 2, writes, 0, NULL);
+    VkWriteDescriptorSet writes[VK_DIRECT_DMABUF_CACHE * 2];
+    for (int k = 0; k < VK_DIRECT_DMABUF_CACHE; k++) {
+        writes[k * 2] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = d->ds[k], .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &yi};
+        writes[k * 2 + 1] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = d->ds[k], .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &uvi};
+        d->ds_src_view[k] = VK_NULL_HANDLE;
+    }
+    dc->update_ds(dc->dev, VK_DIRECT_DMABUF_CACHE * 2, writes, 0, NULL);
     d->img0 = vkf->img[0];
     d->img1 = vkf->img[1];
+    d->initialized = 0;
     dc->dst_count++;
     return d;
 }
@@ -477,12 +482,14 @@ static int encode_direct_dmabuf(PicoVkVideo *s, unsigned num_planes,
                                 const int fds[4], const unsigned strides[4],
                                 const unsigned offsets[4], unsigned src_w, unsigned src_h,
                                 uint32_t drm_fourcc, uint64_t modifier, int idr,
-                                const uint8_t **data, int64_t *pts, char *error) {
+                                const uint8_t **data, int64_t *pts, char *error,
+                                const uint32_t damage_groups[4]) {
     DirectVkCompute *dc = &s->dc;
     uint32_t swap_rb = 0;
     DmabufCacheEntry *src = get_or_import_dmabuf(
         dc, num_planes, fds, strides, offsets, src_w, src_h, drm_fourcc, modifier, &swap_rb, error);
     if (!src) return -1;
+    uint32_t src_idx = (uint32_t)(src - dc->src_cache);
 
     av_frame_unref(s->vk_frame);
     CHECK_AV(av_hwframe_get_buffer(s->enc_frames, s->vk_frame, 0));
@@ -502,8 +509,8 @@ static int encode_direct_dmabuf(PicoVkVideo *s, unsigned num_planes,
     }
     dc->reset_fences(dc->dev, 1, &dc->fences[slot]);
 
-    // Update binding 0 only when the DMA-BUF source image view changed.
-    if (dst->bound_src_view != src->view) {
+    // Per-(dst, src_cache_idx) descriptor cache eliminates vkUpdateDescriptorSets in steady state.
+    if (dst->ds_src_view[src_idx] != src->view) {
         VkDescriptorImageInfo si = {
             .sampler = dc->sampler,
             .imageView = src->view,
@@ -511,14 +518,14 @@ static int encode_direct_dmabuf(PicoVkVideo *s, unsigned num_planes,
         };
         VkWriteDescriptorSet w0 = {
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = dst->desc_set,
+            .dstSet = dst->ds[src_idx],
             .dstBinding = 0,
             .descriptorCount = 1,
             .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             .pImageInfo = &si,
         };
         dc->update_ds(dc->dev, 1, &w0, 0, NULL);
-        dst->bound_src_view = src->view;
+        dst->ds_src_view[src_idx] = src->view;
     }
 
     // Optional GPU-only DMA-BUF implicit write fence import via sync_file.
@@ -593,11 +600,34 @@ static int encode_direct_dmabuf(PicoVkVideo *s, unsigned num_planes,
             .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
         };
     }
-    dc->cmd_barrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    0, 0, NULL, 0, NULL, nb, barriers);
+    if (dc->cmd_barrier2) {
+        VkImageMemoryBarrier2 b2[3] = {0};
+        for (uint32_t i = 0; i < nb; i++) {
+            b2[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+            b2[i].srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+            b2[i].srcAccessMask = 0;
+            b2[i].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+            b2[i].dstAccessMask = i == 0 ? VK_ACCESS_2_SHADER_READ_BIT : VK_ACCESS_2_SHADER_WRITE_BIT;
+            b2[i].oldLayout = barriers[i].oldLayout;
+            b2[i].newLayout = barriers[i].newLayout;
+            b2[i].srcQueueFamilyIndex = barriers[i].srcQueueFamilyIndex;
+            b2[i].dstQueueFamilyIndex = barriers[i].dstQueueFamilyIndex;
+            b2[i].image = barriers[i].image;
+            b2[i].subresourceRange = barriers[i].subresourceRange;
+        }
+        VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = nb,
+            .pImageMemoryBarriers = b2,
+        };
+        dc->cmd_barrier2(cb, &dep);
+    } else {
+        dc->cmd_barrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                        0, 0, NULL, 0, NULL, nb, barriers);
+    }
 
     dc->cmd_bind_pipe(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dc->pipeline);
-    dc->cmd_bind_ds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dc->pl, 0, 1, &dst->desc_set, 0, NULL);
+    dc->cmd_bind_ds(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dc->pl, 0, 1, &dst->ds[src_idx], 0, NULL);
     DirectPushParams push = {
         .dst_w = s->dst_w,
         .dst_h = s->dst_h,
@@ -612,21 +642,54 @@ static int encode_direct_dmabuf(PicoVkVideo *s, unsigned num_planes,
     dc->cmd_push(cb, dc->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
     uint32_t gx = (dc->out_w + 63u) / 64u;
     uint32_t gy = (dc->out_h + 7u) / 8u;
-    dc->cmd_dispatch(cb, gx, gy, 1);
+    int use_partial = damage_groups && dc->cmd_dispatch_base && dst->initialized
+        && s->rotation == 0 && src_w == s->dst_w && src_h == s->dst_h
+        && damage_groups[2] > 0 && damage_groups[3] > 0
+        && damage_groups[0] <= gx && damage_groups[2] <= gx - damage_groups[0]
+        && damage_groups[1] <= gy && damage_groups[3] <= gy - damage_groups[1];
+    if (use_partial) {
+        dc->cmd_dispatch_base(cb, damage_groups[0], damage_groups[1], 0,
+                              damage_groups[2], damage_groups[3], 1);
+    } else {
+        dc->cmd_dispatch(cb, gx, gy, 1);
+        dst->initialized = 1;
+    }
 
-    VkImageMemoryBarrier rel = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
-        .dstAccessMask = 0,
-        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
-        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-        .srcQueueFamilyIndex = dc->queue_family,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
-        .image = src->image,
-        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-    };
-    dc->cmd_barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-                    0, 0, NULL, 0, NULL, 1, &rel);
+    if (dc->cmd_barrier2) {
+        VkImageMemoryBarrier2 rel2 = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_NONE,
+            .dstAccessMask = 0,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = dc->queue_family,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+            .image = src->image,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+        };
+        VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &rel2,
+        };
+        dc->cmd_barrier2(cb, &dep);
+    } else {
+        VkImageMemoryBarrier rel = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
+            .dstAccessMask = 0,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = dc->queue_family,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+            .image = src->image,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+        };
+        dc->cmd_barrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                        0, 0, NULL, 0, NULL, 1, &rel);
+    }
     src->layout = VK_IMAGE_LAYOUT_GENERAL;
 
     if (dc->end_cb(cb) != VK_SUCCESS) {
@@ -688,6 +751,8 @@ static int encode_direct_dmabuf(PicoVkVideo *s, unsigned num_planes,
     }
     dc->fence_submitted[slot] = 1;
     dc->last_slot = slot;
+    src->has_ring_slot = 1;
+    src->last_ring_slot = slot;
     vkf->sem_value[0] = sig_sem_val[0];
     vkf->layout[0] = VK_IMAGE_LAYOUT_GENERAL;
     vkf->access[0] = VK_ACCESS_2_SHADER_WRITE_BIT;

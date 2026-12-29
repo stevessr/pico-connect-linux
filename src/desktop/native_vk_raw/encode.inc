@@ -214,8 +214,8 @@ static int submit_encode_slot(PicoVkRaw *s, uint32_t slot, int idr, int wait_com
             VkImageMemoryBarrier2 b2[2] = {0};
             for (uint32_t i = 0; i < nb; i++) {
                 b2[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-                b2[i].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
-                b2[i].srcAccessMask = bars[i].oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_2_MEMORY_WRITE_BIT;
+                b2[i].srcStageMask = VK_PIPELINE_STAGE_2_NONE;
+                b2[i].srcAccessMask = 0;
                 b2[i].dstStageMask = VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR;
                 b2[i].dstAccessMask = bars[i].newLayout == VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR
                     ? VK_ACCESS_2_VIDEO_ENCODE_READ_BIT_KHR
@@ -725,7 +725,42 @@ int pico_vkraw_encode_dmabuf(PicoVkRaw *s, unsigned num_planes,
             .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
         },
     };
-    s->cmd_barrier(sl->comp_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 2, bars);
+    if (s->cmd_barrier2) {
+        VkImageMemoryBarrier2 b2[2] = {
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+                .oldLayout = src->layout,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+                .dstQueueFamilyIndex = s->comp_qf,
+                .image = src->image,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+                .oldLayout = sl->src_layout,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = sl->src_img,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            },
+        };
+        VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 2,
+            .pImageMemoryBarriers = b2,
+        };
+        s->cmd_barrier2(sl->comp_cb, &dep);
+    } else {
+        s->cmd_barrier(sl->comp_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 2, bars);
+    }
     s->cmd_bind_pipe(sl->comp_cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe);
     s->cmd_bind_ds(sl->comp_cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl, 0, 1, &sl->ds[cache_idx], 0, NULL);
     RawPushParams push = {
@@ -764,7 +799,28 @@ int pico_vkraw_encode_dmabuf(PicoVkRaw *s, unsigned num_planes,
         .image = src->image,
         .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
     };
-    s->cmd_barrier(sl->comp_cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &rel);
+    if (s->cmd_barrier2) {
+        VkImageMemoryBarrier2 rel2 = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+            .srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+            .srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+            .dstStageMask = VK_PIPELINE_STAGE_2_NONE,
+            .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = s->comp_qf,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+            .image = src->image,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+        };
+        VkDependencyInfo dep = {
+            .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+            .imageMemoryBarrierCount = 1,
+            .pImageMemoryBarriers = &rel2,
+        };
+        s->cmd_barrier2(sl->comp_cb, &dep);
+    } else {
+        s->cmd_barrier(sl->comp_cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, NULL, 0, NULL, 1, &rel);
+    }
     src->layout = VK_IMAGE_LAYOUT_GENERAL;
     sl->src_layout = VK_IMAGE_LAYOUT_GENERAL;
     s->end_cb(sl->comp_cb);
