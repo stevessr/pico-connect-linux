@@ -5,9 +5,10 @@
 //! - Password: `"PicoStreamingServiceDiscoveryBroadcast000"`
 //! - Payload: raw serialized `ps_service::BroadcastMessage { password, id, port }`
 
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use prost::Message;
 use socket2::{Domain, Protocol, Socket, Type};
@@ -195,6 +196,8 @@ pub fn spawn_udp_broadcast_discovery(
         }
 
         // Pure event-driven receive loops (no timers; zero idle wakeups).
+        const RX_DEDUP_WINDOW: Duration = Duration::from_millis(200);
+        const RX_DEDUP_CAP: usize = 64;
         for &(bcast_port, ref sock) in &bound {
             let sock = Arc::clone(sock);
             let local_id = local_service_id.clone();
@@ -202,6 +205,7 @@ pub fn spawn_udp_broadcast_discovery(
             let mut stop = stop_rx.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 4096];
+                let mut recent: HashMap<(String, SocketAddr), Instant> = HashMap::new();
                 loop {
                     tokio::select! {
                         res = stop.changed() => {
@@ -224,6 +228,23 @@ pub fn spawn_udp_broadcast_discovery(
                                         && msg.port <= 65535
                                     {
                                         let peer_addr = SocketAddr::new(src_addr.ip(), msg.port as u16);
+                                        let now = Instant::now();
+                                        let dedup_key = (msg.id.clone(), peer_addr);
+                                        if recent
+                                            .get(&dedup_key)
+                                            .is_some_and(|last| now.duration_since(*last) < RX_DEDUP_WINDOW)
+                                        {
+                                            continue;
+                                        }
+                                        if recent.len() >= RX_DEDUP_CAP {
+                                            recent.retain(|_, last| {
+                                                now.duration_since(*last) < RX_DEDUP_WINDOW
+                                            });
+                                            if recent.len() >= RX_DEDUP_CAP {
+                                                recent.clear();
+                                            }
+                                        }
+                                        recent.insert(dedup_key, now);
                                         debug!(
                                             udp_port = bcast_port,
                                             peer_id = %msg.id,

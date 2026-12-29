@@ -99,6 +99,7 @@ unsafe extern "C" {
     fn pico_vpl_slot_is_direct_nv12(s: *const c_void, slot: i32) -> i32;
     fn pico_vpl_intra_refresh_active(s: *const c_void) -> i32;
     fn pico_vpl_surface_free(surface: *mut c_void);
+    #[cfg(test)]
     fn pico_vpl_inflight(s: *const c_void) -> i32;
     fn pico_vpl_submit(
         s: *mut c_void,

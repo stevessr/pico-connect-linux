@@ -33,7 +33,7 @@ use uuid::Uuid;
 use crate::desktop::capture::spawn_desktop_video_streamer;
 use crate::desktop::cursor::CursorStyleObserver;
 use crate::desktop::display::{
-    apply_os_display_layout, detect_displays, detect_logical_rects, fill_missing_display_rects,
+    apply_os_display_layout, detect_displays, fill_missing_display_rects,
     set_pico_hmd_outputs_enabled,
 };
 use crate::desktop::input::FlickCalibration;

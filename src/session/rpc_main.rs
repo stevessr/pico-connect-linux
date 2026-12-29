@@ -250,10 +250,10 @@ impl PeerSession {
                 }
             }
             BorrowedRpcMessage::Response { body, .. } => {
-                // Check if this is ConnectPeerServiceResp or ClockSyncResp
-                if let Ok(c) = ConnectPeerServiceResp::decode(body)
+                // Skip ConnectPeerServiceResp decode once already connected.
+                if !self.peer_connected
+                    && let Ok(c) = ConnectPeerServiceResp::decode(body)
                     && c.device_info.is_some()
-                    && !self.peer_connected
                 {
                     let is_other_pc = c.service_info.as_ref().is_some_and(|s| {
                         s.service_type == StreamingServiceType::KStreamingServiceMrExternal as i32

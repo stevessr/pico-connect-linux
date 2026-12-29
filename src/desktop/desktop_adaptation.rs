@@ -258,6 +258,7 @@ impl DamageRect {
     /// One shader workgroup (local_size 16x4, 4x2 pixels/thread) covers 64x8
     /// output pixels. Align outwards to preserve 2x2 chroma blocks and packed
     /// 4-byte stores.
+    #[cfg(test)]
     pub(super) fn workgroups(self, width: u32, height: u32) -> Option<[u32; 4]> {
         self.workgroups_tiled(width, height, 64, 8)
     }

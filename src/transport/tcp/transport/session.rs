@@ -79,52 +79,85 @@ async fn run_reader_half(
                 break;
             }
             Ok(_n) => {
-                #[cfg(target_os = "linux")]
-                set_tcp_quickack(raw_fd);
-                loop {
-                    match dec.decode_next() {
-                        Ok(Some(pkt)) => {
-                            if pkt.channel == CHANNEL_RECONNECT_HELLO {
-                                if let Ok(token) = parse_reconnect_hello(&pkt.payload) {
-                                    debug!(
-                                        peer = %peer_addr,
-                                        token = format_args!("{token:#018x}"),
-                                        "{}", crate::i18n::tr("received PRC1 reconnect hello", "收到 PRC1 重连握手")
-                                    );
-                                }
-                                continue;
+                // Drain any immediately ready socket bytes in one burst before re-arming TCP_QUICKACK.
+                const MAX_TRY_READS: usize = 4;
+                let mut eof = false;
+                let mut fatal = false;
+                for burst in 0..=MAX_TRY_READS {
+                    if burst > 0 {
+                        let extra_spare = match dec.peek_header() {
+                            Some((_ch, len)) => (5usize.saturating_add(len as usize))
+                                .saturating_sub(dec.buffered_len())
+                                .clamp(4 * 1024, 64 * 1024),
+                            None => 4 * 1024,
+                        };
+                        match reader.as_ref().try_read_buf(dec.read_buf_mut(extra_spare)) {
+                            Ok(0) => {
+                                eof = true;
+                                break;
                             }
-                            trace!(
-                                peer = %peer_addr,
-                                channel = pkt.channel,
-                                len = pkt.payload.len(),
-                                "{}", crate::i18n::tr("TCP RX", "TCP 接收")
-                            );
-                            match in_tx.try_send(pkt) {
-                                Ok(()) => {}
-                                Err(mpsc::error::TrySendError::Closed(_)) => {
-                                    return (in_tx, true);
+                            Ok(_) => {}
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(e) => {
+                                debug!(peer = %peer_addr, "{}", crate::tr_fmt!("TCP read error: {e}", "TCP 读取错误：{e}"));
+                                fatal = true;
+                                break;
+                            }
+                        }
+                    }
+                    loop {
+                        match dec.decode_next() {
+                            Ok(Some(pkt)) => {
+                                if pkt.channel == CHANNEL_RECONNECT_HELLO {
+                                    if let Ok(token) = parse_reconnect_hello(&pkt.payload) {
+                                        debug!(
+                                            peer = %peer_addr,
+                                            token = format_args!("{token:#018x}"),
+                                            "{}", crate::i18n::tr("received PRC1 reconnect hello", "收到 PRC1 重连握手")
+                                        );
+                                    }
+                                    continue;
                                 }
-                                Err(mpsc::error::TrySendError::Full(pkt)) => {
-                                    let send_res = tokio::select! {
-                                        biased;
-                                        _ = cancel_rx.wait_for(|&c| c) => {
-                                            return (in_tx, false);
-                                        }
-                                        res = in_tx.send(pkt) => res,
-                                    };
-                                    if send_res.is_err() {
+                                trace!(
+                                    peer = %peer_addr,
+                                    channel = pkt.channel,
+                                    len = pkt.payload.len(),
+                                    "{}", crate::i18n::tr("TCP RX", "TCP 接收")
+                                );
+                                match in_tx.try_send(pkt) {
+                                    Ok(()) => {}
+                                    Err(mpsc::error::TrySendError::Closed(_)) => {
                                         return (in_tx, true);
+                                    }
+                                    Err(mpsc::error::TrySendError::Full(pkt)) => {
+                                        let send_res = tokio::select! {
+                                            biased;
+                                            _ = cancel_rx.wait_for(|&c| c) => {
+                                                return (in_tx, false);
+                                            }
+                                            res = in_tx.send(pkt) => res,
+                                        };
+                                        if send_res.is_err() {
+                                            return (in_tx, true);
+                                        }
                                     }
                                 }
                             }
-                        }
-                        Ok(None) => break,
-                        Err(e) => {
-                            warn!(peer = %peer_addr, err = %e, "{}", crate::i18n::tr("TCP framing error", "TCP 帧解析错误"));
-                            return (in_tx, false);
+                            Ok(None) => break,
+                            Err(e) => {
+                                warn!(peer = %peer_addr, err = %e, "{}", crate::i18n::tr("TCP framing error", "TCP 帧解析错误"));
+                                return (in_tx, false);
+                            }
                         }
                     }
+                }
+                #[cfg(target_os = "linux")]
+                set_tcp_quickack(raw_fd);
+                if eof || fatal {
+                    if eof {
+                        debug!(peer = %peer_addr, "{}", crate::i18n::tr("TCP peer closed connection", "TCP 对端已关闭连接"));
+                    }
+                    break;
                 }
             }
             Err(e) => {

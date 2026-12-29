@@ -191,7 +191,8 @@ impl CaptureShared {
         }
     }
 
-    /// Drain the `eventfd` counter until `EAGAIN`/`WouldBlock` so edge-triggered epoll re-arms.
+    /// Drain the `eventfd` counter in a single non-blocking read (without `EFD_SEMAPHORE`,
+    /// reading resets the counter atomically to 0, avoiding a redundant trailing `EAGAIN` syscall).
     pub(super) fn drain_wake_fd(&self) -> std::io::Result<()> {
         let fd = self.wake_fd.as_raw_fd();
         let mut val: u64 = 0;
@@ -205,11 +206,14 @@ impl CaptureShared {
                 )
             };
             if n >= 0 {
-                continue;
+                return Ok(());
             }
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
                 continue;
+            }
+            if err.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(());
             }
             return Err(err);
         }

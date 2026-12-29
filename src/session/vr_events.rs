@@ -39,6 +39,7 @@ impl PeerSession {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn dispatch_vr_event_message(&mut self, em: &EventMessage) {
         self.dispatch_vr_event_contents(&em.event_type, &em.contents);
     }
@@ -150,9 +151,68 @@ impl PeerSession {
                 }
             }
             event_types::HAND_TRACKING_DATA => {
-                self.decode_scratch.vr_hand.clear();
-                if self.decode_scratch.vr_hand.merge(contents).is_ok() {
+                // Preserve inner `joint_locations` / `joint_velocities` Vec capacities across 90 Hz frames.
+                let mut pool = std::mem::take(&mut self.decode_scratch.vr_hand.hand_joints);
+                let mut used = 0usize;
+                let mut ok = true;
+                let mut cur = contents;
+                while !cur.is_empty() {
+                    let Ok((tag, wire_type)) = prost::encoding::decode_key(&mut cur) else {
+                        ok = false;
+                        break;
+                    };
+                    if tag == 1 && wire_type == prost::encoding::WireType::LengthDelimited {
+                        let Ok(len) = prost::encoding::decode_varint(&mut cur) else {
+                            ok = false;
+                            break;
+                        };
+                        let len = len as usize;
+                        if len > cur.len() {
+                            ok = false;
+                            break;
+                        }
+                        let (item, rest) = cur.split_at(len);
+                        cur = rest;
+                        if used >= pool.len() {
+                            pool.push(crate::proto::ps_rpc::HandJointLocations::default());
+                        }
+                        let slot = &mut pool[used];
+                        slot.side_type = 0;
+                        slot.timestamp_ns = 0;
+                        slot.is_active = false;
+                        slot.joint_locations.clear();
+                        slot.joint_velocities.clear();
+                        slot.aim_state = None;
+                        slot.interaction_state = None;
+                        if slot.merge(item).is_err() {
+                            ok = false;
+                            break;
+                        }
+                        used += 1;
+                    } else if prost::encoding::skip_field(
+                        wire_type,
+                        tag,
+                        &mut cur,
+                        prost::encoding::DecodeContext::default(),
+                    )
+                    .is_err()
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    let mut excess = pool.split_off(used);
+                    self.decode_scratch.vr_hand.hand_joints = pool;
                     self.vr_hub.on_hand_tracking(&self.decode_scratch.vr_hand);
+                    // Put unused slots back so a brief 1-hand frame does not free the other hand's Vecs.
+                    self.decode_scratch.vr_hand.hand_joints.append(&mut excess);
+                } else {
+                    self.decode_scratch.vr_hand.hand_joints = pool;
+                    self.decode_scratch.vr_hand.clear();
+                    if self.decode_scratch.vr_hand.merge(contents).is_ok() {
+                        self.vr_hub.on_hand_tracking(&self.decode_scratch.vr_hand);
+                    }
                 }
             }
             event_types::BODY_JOINT_LOCATIONS => {

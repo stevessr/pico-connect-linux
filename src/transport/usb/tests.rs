@@ -125,3 +125,12 @@ fn usb_out_timeout_remaining_rearms_while_progressing_and_expires_on_stall() {
         None
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn uevent_mentions_usb_matches_exact_subsystem_token() {
+    assert!(super::uevent_mentions_usb(b"add@/devices/pci/usb1\0SUBSYSTEM=usb\0DEVTYPE=usb_device\0"));
+    assert!(super::uevent_mentions_usb(b"ACTION=remove\nSUBSYSTEM=usb\n"));
+    assert!(!super::uevent_mentions_usb(b"add@/devices/pci\0SUBSYSTEM=usb_gadget\0"));
+    assert!(!super::uevent_mentions_usb(b"change@/devices/power\0SUBSYSTEM=power_supply\0"));
+}

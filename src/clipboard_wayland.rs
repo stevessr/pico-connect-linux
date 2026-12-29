@@ -148,12 +148,6 @@ impl Wayland {
         Ok(Some(self.current.borrow_and_update().clone()))
     }
 
-    #[cfg(test)]
-    pub(crate) fn read(&mut self) -> Result<Option<Payload>> {
-        self.current.has_changed()?;
-        Ok(self.current.borrow_and_update().clone())
-    }
-
     pub(crate) fn write(&mut self, value: &Payload) -> Result<()> {
         let mut options = Options::new();
         options.seat(wl_clipboard_rs::copy::Seat::Specific(self.seat.clone()));
