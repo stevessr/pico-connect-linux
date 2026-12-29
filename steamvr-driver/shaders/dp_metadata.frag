@@ -9,13 +9,17 @@
 
 layout(set = 0, binding = 0, std140) uniform MetadataUbo {
     uvec4 words[8];    // 32 uint32: [0..15] left eye, [16..31] right eye
-    vec4 layout_info;  // x = origin_x, y = eye_width (2588.0), z = target_y (0.0 or 2804.0), w = 0.0
+    vec4 layout_info;  // x = origin_x, y = eye_width (2588.0), z = unused, w = 0.0
 } u_meta;
+
+layout(push_constant) uniform MetaPush {
+    float target_y;    // 0.0 (top) or swap_h (bottom)
+} pc;
 
 layout(location = 0) out vec4 out_color;
 
 void main() {
-    if (abs(gl_FragCoord.y - u_meta.layout_info.z) < 1.0) {
+    if (abs(gl_FragCoord.y - pc.target_y) < 1.0) {
         float local_x = gl_FragCoord.x - u_meta.layout_info.x;
         uint eye = (local_x >= u_meta.layout_info.y) ? 1u : 0u;
         float eye_x = local_x - float(eye) * u_meta.layout_info.y;

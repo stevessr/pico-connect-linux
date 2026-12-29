@@ -638,8 +638,9 @@ inline bool LinuxDpDirectOutput::InitRenderResources(uint32_t sc_cnt, VkImageLay
     if (pfn_create_pipe_layout_(device_, &pl_pack, nullptr, &pack_layout_) != VK_SUCCESS) {
         return false;
     }
+    VkPushConstantRange meta_pcr{VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(float)};
     VkPipelineLayoutCreateInfo pl_meta{
-        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &meta_dsl_, 0, nullptr};
+        VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, nullptr, 0, 1, &meta_dsl_, 1, &meta_pcr};
     if (pfn_create_pipe_layout_(device_, &pl_meta, nullptr, &meta_layout_) != VK_SUCCESS) {
         return false;
     }

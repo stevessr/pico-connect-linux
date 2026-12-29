@@ -101,11 +101,11 @@ pub(super) struct RefreshOutcome {
 /// the avatar actually changed.
 fn avatar_fingerprint(params: &[vrcft::AvatarParam], full_face_tracking: bool) -> u64 {
     use std::hash::{Hash, Hasher};
-    let mut keys: Vec<(&str, String)> = params
+    let mut keys: Vec<(&str, u8)> = params
         .iter()
-        .map(|p| (p.address.as_str(), format!("{:?}", p.ty)))
+        .map(|p| (p.address.as_str(), p.ty as u8))
         .collect();
-    keys.sort();
+    keys.sort_unstable();
     let mut h = std::collections::hash_map::DefaultHasher::new();
     keys.hash(&mut h);
     full_face_tracking.hash(&mut h);

@@ -260,12 +260,8 @@ inline bool LinuxDpDirectOutput::PresentDirect(
     ubo_top.layout[2] = 0.0f;
     ubo_top.layout[3] = 0.0f;
 
-    DpMetadataUbo ubo_bot = ubo_top;
-    ubo_bot.layout[2] = static_cast<float>(swap_h_);
-
     auto* ubo_bytes = static_cast<uint8_t*>(meta_ubo_mapped_) + kUboSlotStride * 2u * ds;
     std::memcpy(ubo_bytes, &ubo_top, sizeof(DpMetadataUbo));
-    std::memcpy(ubo_bytes + kUboSlotStride, &ubo_bot, sizeof(DpMetadataUbo));
 
     pfn_reset_fences_(device_, 1, &fence);
     pfn_reset_cmd_buf_(cmd_buf, 0);
@@ -275,7 +271,8 @@ inline bool LinuxDpDirectOutput::PresentDirect(
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     pfn_begin_cmd_buf_(cmd_buf, &bi);
 
-    // Acquire all unique SteamVR shared eye images from external queue into SHADER_READ_ONLY_OPTIMAL
+    // Acquire all unique SteamVR shared eye images from external queue into SHADER_READ_ONLY_OPTIMAL.
+    // Match `srcStageMask` to `wstages` (FRAGMENT_SHADER_BIT) so the semaphore wait blocks the layout transition.
     VkImageMemoryBarrier to_read[kMaxDpLayers * 2]{};
     for (uint32_t i = 0; i < unique_cnt; ++i) {
         to_read[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
@@ -288,7 +285,7 @@ inline bool LinuxDpDirectOutput::PresentDirect(
         to_read[i].image = unique_imgs[i];
         to_read[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     }
-    pfn_cmd_barrier_(cmd_buf, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+    pfn_cmd_barrier_(cmd_buf, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                      VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr, 0, nullptr,
                      unique_cnt, to_read);
 
@@ -376,17 +373,21 @@ inline bool LinuxDpDirectOutput::PresentDirect(
         pfn_cmd_draw_(cmd_buf, 3, 1, 0, 0);
     }
 
-    // Pass 2A: Top 2 metadata rows (y = 0 bits, y = 1 black guard)
+    // Pass 2A: Top 2 metadata rows (y = 0 bits, y = 1 black guard); share one UBO and push target_y.
     pfn_cmd_bind_pipe_(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, meta_pipe_);
     set_vp_sc(0.0f, 0.0f, static_cast<float>(swap_w_), 2.0f);
     pfn_cmd_bind_desc_(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, meta_layout_, 0, 1,
                        &meta_desc_top_[ds], 0, nullptr);
+    const float meta_top_y = 0.0f;
+    pfn_cmd_push_const_(cmd_buf, meta_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                        sizeof(float), &meta_top_y);
     pfn_cmd_draw_(cmd_buf, 3, 1, 0, 0);
 
     // Pass 2B: Bottom 2 metadata rows (y = swap_h-2 black guard, y = swap_h-1 bits)
     set_vp_sc(0.0f, static_cast<float>(swap_h_ - 2u), static_cast<float>(swap_w_), 2.0f);
-    pfn_cmd_bind_desc_(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, meta_layout_, 0, 1,
-                       &meta_desc_bot_[ds], 0, nullptr);
+    const float meta_bot_y = static_cast<float>(swap_h_);
+    pfn_cmd_push_const_(cmd_buf, meta_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                        sizeof(float), &meta_bot_y);
     pfn_cmd_draw_(cmd_buf, 3, 1, 0, 0);
 
     // Debug (PICO_DP_DEBUG_MARKERS=1): solid GREEN block in the left half and RED block in the

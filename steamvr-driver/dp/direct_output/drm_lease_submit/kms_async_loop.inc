@@ -141,7 +141,7 @@ inline void LinuxDpDirectOutput::KmsWatchLoop() {
         lk.lock();
         kms_bufs_[b].gpu_done = done;
         kms_bufs_[b].watch_pending = false;
-        kq_watch_.erase(kq_watch_.begin());
+        kq_watch_.pop_front();
         kq_cv_.notify_all();
     }
 }

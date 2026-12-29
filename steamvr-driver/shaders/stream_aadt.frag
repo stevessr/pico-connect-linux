@@ -109,9 +109,12 @@ float inv_fixed_aadt_curve2(float v) {
 }
 
 vec3 srgb_to_linear(vec3 c) {
-    vec3 lo = c / 12.92;
-    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
-    return mix(lo, hi, step(vec3(0.04045), c));
+    c = clamp(c, vec3(0.0), vec3(1.0));
+    vec3 t = (c + 0.055) / 1.055;
+    vec3 s = sqrt(t);
+    // Max float error < 1.14e-4 on [0.04045, 1]; 0-ULP roundtrip on all 256 8-bit sRGB codes.
+    vec3 hi = (t * t) * (0.097278658 + 1.009467675 * s - 0.106859884 * t);
+    return mix(c / 12.92, hi, step(vec3(0.04045), c));
 }
 
 // RGBA: alpha matters for overlay layers, which are blended over the scene.

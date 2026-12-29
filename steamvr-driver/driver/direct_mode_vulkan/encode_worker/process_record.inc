@@ -119,39 +119,42 @@
         to_src[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
     }
     const bool need_nvenc_buf_acquire = use_nvenc && !use_fused && nvenc_external_owned_[0];
-    VkBufferMemoryBarrier nvenc_acquire{};
     VkPipelineStageFlags acq_dst_stage = work_stage;
+    VkBufferMemoryBarrier acq_bufs[2]{};
     uint32_t acq_buf_count = 0;
+    VkPipelineStageFlags acq_src_stage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
     if (need_nvenc_buf_acquire) {
-        nvenc_acquire.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
-        nvenc_acquire.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        nvenc_acquire.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-        nvenc_acquire.dstQueueFamilyIndex = queue_family_;
-        nvenc_acquire.buffer = nvenc_export_buf_;
-        nvenc_acquire.size = VK_WHOLE_SIZE;
+        auto& b = acq_bufs[acq_buf_count++];
+        b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+        b.dstQueueFamilyIndex = queue_family_;
+        b.buffer = nvenc_export_buf_;
+        b.size = VK_WHOLE_SIZE;
+        acq_src_stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
         acq_dst_stage |= VK_PIPELINE_STAGE_TRANSFER_BIT;
-        acq_buf_count = 1;
     }
-    pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                     acq_dst_stage, 0, 0, nullptr, acq_buf_count,
-                     acq_buf_count ? &nvenc_acquire : nullptr, barrier_count, to_src);
+    const VkBuffer target_buf = (use_dmabuf && dmabuf_is_nv12) ? dmabuf_nv12_bufs_[dmabuf_slot] : fused_buffer;
+    const unsigned target_slot = (use_dmabuf && dmabuf_is_nv12) ? dmabuf_slot : encode_slot;
+    if (use_fused && ((use_dmabuf && dmabuf_is_nv12) ? dmabuf_nv12_owned_[dmabuf_slot] : nvenc_external_owned_[encode_slot])) {
+        auto& b = acq_bufs[acq_buf_count++];
+        b.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+        b.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+        b.dstQueueFamilyIndex = queue_family_;
+        b.buffer = target_buf;
+        b.size = VK_WHOLE_SIZE;
+        // Match the COMPUTE_SHADER_BIT timeline wait stage on the QFOT acquire.
+        acq_src_stage = need_nvenc_buf_acquire
+            ? (acq_src_stage | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT)
+            : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        acq_dst_stage |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    }
+    pfn_cmd_barrier_(cmd_buf_, acq_src_stage, acq_dst_stage, 0, 0, nullptr,
+                     acq_buf_count, acq_buf_count ? acq_bufs : nullptr, barrier_count, to_src);
 
     uint32_t out_shm_format = 1u; // RGBA8
     if (use_fused) {
-        const VkBuffer target_buf = (use_dmabuf && dmabuf_is_nv12) ? dmabuf_nv12_bufs_[dmabuf_slot] : fused_buffer;
-        const unsigned target_slot = (use_dmabuf && dmabuf_is_nv12) ? dmabuf_slot : encode_slot;
-        // Acquire shared storage after the preceding encode/consumer read.
-        if ((use_dmabuf && dmabuf_is_nv12) ? dmabuf_nv12_owned_[dmabuf_slot] : nvenc_external_owned_[encode_slot]) {
-            VkBufferMemoryBarrier acquire{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-            acquire.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            acquire.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-            acquire.dstQueueFamilyIndex = queue_family_;
-            acquire.buffer = target_buf;
-            acquire.size = VK_WHOLE_SIZE;
-            // Match the COMPUTE_SHADER_BIT timeline wait stage on the QFOT acquire.
-            pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &acquire, 0, nullptr);
-        }
         // Per-(slot, eye) LRU descriptor pool: keeps all 3 rotating SteamVR swapchain views
         // (plus overlay combinations) resident across 2 ping-pong target slots (0 steady-state writes).
         VkDescriptorBufferInfo storage{target_buf, 0, VK_WHOLE_SIZE};

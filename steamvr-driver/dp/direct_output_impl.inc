@@ -112,7 +112,7 @@ public:
         std::lock_guard<std::mutex> lk(kq_mu_);
         if (lead_samples_.empty()) return false;
         *out = lead_samples_.front();
-        lead_samples_.erase(lead_samples_.begin());
+        lead_samples_.pop_front();
         return true;
     }
 
@@ -383,8 +383,8 @@ private:
     uint64_t kq_queued_frame_ = 0;
     uint64_t kq_landed_frame_ = 0;
     KqPending kq_pending_;
-    std::vector<int> kq_watch_;
-    std::vector<LeadSample> lead_samples_;
+    std::deque<int> kq_watch_;
+    std::deque<LeadSample> lead_samples_;
     uint64_t kq_dropped_ = 0;
     uint64_t kq_dropped_reported_ = 0;
     // Consecutive landed frames that had been ready for more than a full refresh (see

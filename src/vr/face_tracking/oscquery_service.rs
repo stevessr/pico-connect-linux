@@ -179,9 +179,10 @@ pub fn spawn_vrcft_oscquery_service(
                 let mut neg_cache = std::collections::HashMap::new();
                 let mut probe_backoff = Duration::from_secs(5);
                 let mut next_probe_at = std::time::Instant::now();
+                let mut next_connected_poll_at = std::time::Instant::now();
                 let mut tick = tokio::time::interval(Duration::from_secs(5));
                 loop {
-                    let manual = tokio::select! {
+                    let (manual, forced) = tokio::select! {
                         res = query_stop.changed() => {
                             if res.is_err() || *query_stop.borrow() {
                                 break;
@@ -191,7 +192,7 @@ pub fn spawn_vrcft_oscquery_service(
                         _ = notify_q.notified() => {
                             // Brief settle so VRChat finishes populating its new avatar OSCQuery tree
                             tokio::time::sleep(Duration::from_millis(250)).await;
-                            false
+                            (false, true)
                         }
                         _ = manual_refresh.notified() => {
                             debug!("{}", crate::i18n::tr("VRCFT OSCQuery refresh requested", "收到 VRCFT OSCQuery 刷新请求"));
@@ -199,9 +200,9 @@ pub fn spawn_vrcft_oscquery_service(
                             neg_cache.clear();
                             probe_backoff = Duration::from_secs(5);
                             next_probe_at = std::time::Instant::now();
-                            true
+                            (true, true)
                         }
-                        _ = tick.tick() => false,
+                        _ = tick.tick() => (false, false),
                     };
                     if !osc_enabled.load(std::sync::atomic::Ordering::Acquire) && !manual {
                         continue;
@@ -233,6 +234,12 @@ pub fn spawn_vrcft_oscquery_service(
                     if current.as_ref() != Some(&inst) {
                         fingerprint = None;
                         dead_polls = 0;
+                        next_connected_poll_at = now;
+                    }
+                    // When already bound, avoid 2-3 HTTP GETs every 5 s; `/avatar/change`
+                    // notifications and manual refresh bypass this interval immediately.
+                    if !forced && now < next_connected_poll_at {
+                        continue;
                     }
                     let outcome = refresh_vrchat_oscquery(
                         inst.http,
@@ -243,9 +250,11 @@ pub fn spawn_vrcft_oscquery_service(
                     .await;
                     if outcome.alive {
                         dead_polls = 0;
+                        next_connected_poll_at = std::time::Instant::now() + Duration::from_secs(30);
                         continue;
                     }
                     dead_polls += 1;
+                    next_connected_poll_at = std::time::Instant::now() + Duration::from_secs(5);
                     if dead_polls >= 3 {
                         warn!(instance = %inst.name, oscquery = %inst.http, "{}", crate::i18n::tr("VRChat OSCQuery stopped answering; forgetting it", "VRChat OSCQuery 已停止响应，正在清除该实例"));
                         let mut slot = vrchat_slot.write().unwrap();

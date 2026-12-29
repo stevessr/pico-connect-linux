@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include <deque>
 #include "descriptor_cache.h"
 #include "dp_shaders_spv.h"
 #include "dp_kms.h"
