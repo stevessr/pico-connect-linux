@@ -161,8 +161,56 @@ pub fn write_driver_display_config(eye_width: u32, eye_height: u32, fps: u32) ->
 /// init). The balanced preset overlaps NVENC with capture (`fused` + `async`), removing the serial
 /// encode stall that made 90 Hz direct NVENC fall to ~72 fps with visible judder. Only writes when
 /// the file is absent, so explicit user edits and `PICO_VR_*` environment experiments always win.
+pub fn vr_perf_profile_path() -> PathBuf {
+    pico_data_dir().join("vr-perf-profile")
+}
+
+const MANAGED_VR_PROFILE_HEADER: &str = "# managed by pico-connect-linux\n";
+
+fn write_vr_perf_profile_at(
+    path: &std::path::Path,
+    profile: crate::media::encoder::VrPerfProfile,
+    force_overwrite: bool,
+) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let body = format!("{MANAGED_VR_PROFILE_HEADER}profile={}\n", profile.as_str());
+    if let Ok(existing) = fs::read_to_string(path) {
+        if existing == body {
+            return Ok(());
+        }
+        let managed = existing == "profile=balanced\n"
+            || existing.starts_with(MANAGED_VR_PROFILE_HEADER);
+        if !force_overwrite && !managed {
+            return Ok(());
+        }
+    }
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("vr-perf-profile.{}.{}.tmp", std::process::id(), seq));
+    if let Err(e) = fs::write(&tmp, body) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
+}
+
+/// Write the selected SteamVR `vr-perf-profile` preset atomically.
+/// When `force_overwrite` is `false`, manual user-edited custom profiles are preserved.
+pub fn write_vr_perf_profile(
+    profile: crate::media::encoder::VrPerfProfile,
+    force_overwrite: bool,
+) -> Result<()> {
+    write_vr_perf_profile_at(&vr_perf_profile_path(), profile, force_overwrite)
+}
+
 pub fn ensure_vr_perf_profile() -> Result<()> {
-    let path = pico_data_dir().join("vr-perf-profile");
+    let path = vr_perf_profile_path();
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
@@ -228,5 +276,52 @@ pub fn inspect_steamvr_status() -> SteamVrStatus {
         vk_layer_installed,
         driver_dir,
         vk_layer_json,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::encoder::VrPerfProfile;
+
+    #[test]
+    fn write_vr_perf_profile_manages_and_preserves_custom_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vr-perf-profile");
+
+        // Fresh create uses managed header and exact profile line.
+        write_vr_perf_profile_at(&path, VrPerfProfile::Balanced, false).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# managed by pico-connect-linux\nprofile=balanced\n"
+        );
+
+        // Managed file updates when force_overwrite = false.
+        write_vr_perf_profile_at(&path, VrPerfProfile::Latency, false).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# managed by pico-connect-linux\nprofile=latency\n"
+        );
+
+        // Legacy seeded file also updates cleanly.
+        fs::write(&path, "profile=balanced\n").unwrap();
+        write_vr_perf_profile_at(&path, VrPerfProfile::Legacy, false).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# managed by pico-connect-linux\nprofile=legacy\n"
+        );
+
+        // Custom user-edited file is preserved unless force_overwrite = true.
+        let custom = "profile=balanced\nfused=0\n";
+        fs::write(&path, custom).unwrap();
+        write_vr_perf_profile_at(&path, VrPerfProfile::Latency, false).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), custom);
+
+        // Explicit GUI switch overwrites with managed preset.
+        write_vr_perf_profile_at(&path, VrPerfProfile::Latency, true).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# managed by pico-connect-linux\nprofile=latency\n"
+        );
     }
 }

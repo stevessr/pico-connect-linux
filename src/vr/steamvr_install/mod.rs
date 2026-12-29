@@ -13,9 +13,9 @@ mod lifecycle;
 pub use config::{
     HandGestures, SteamVrStatus, driver_config_path, ensure_vr_perf_profile, find_built_so,
     hand_gestures_path, headset_model_path, inspect_steamvr_status, installed_driver_dir,
-    installed_vk_layer_json, installed_vk_layer_so, openvr_paths_file,
+    installed_vk_layer_json, installed_vk_layer_so, openvr_paths_file, vr_perf_profile_path,
     write_driver_display_config, write_driver_full_config, write_hand_gestures,
-    write_headset_model, write_stream_live_gaze,
+    write_headset_model, write_stream_live_gaze, write_vr_perf_profile,
 };
 pub use input_profiles::{ensure_controller_render_models, ensure_driver_input_profiles};
 pub use lifecycle::{

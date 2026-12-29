@@ -84,6 +84,12 @@ pub(super) fn configure_vr_and_driver(
     if let Err(e) = crate::vr::steamvr_install::write_hand_gestures(&cfg.hand_gestures) {
         warn!(err = %e, "{}", crate::i18n::tr("failed to write hand gesture settings for the SteamVR driver", "写入 SteamVR 驱动手势设置失败"));
     }
+    if let Err(e) = crate::vr::steamvr_install::write_vr_perf_profile(
+        cfg.tuning.effective_vr_perf_profile(),
+        false,
+    ) {
+        warn!(err = %e, "{}", crate::i18n::tr("failed to write SteamVR performance profile", "写入 SteamVR 性能预设失败"));
+    }
     // Keep an installed driver in sync with this build (a stale one drops every tracking packet).
     if let Some(msg) = crate::vr::steamvr_install::refresh_installed_driver_logged()
         && let Ok(mut guard) = status.write()
