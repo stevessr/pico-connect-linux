@@ -358,42 +358,52 @@ impl Capture {
         }
     }
 
-    pub(super) fn next_copy_delay(&self) -> Option<Duration> {
-        (self.ring_len >= 2 && self.pending.is_none())
-            .then(|| self.next_due().saturating_duration_since(Instant::now()))
+    fn next_copy_delay_at(&self, now: Instant) -> Option<Duration> {
+        next_copy_delay_for(self.ring_len, self.pending.is_some(), self.copied, self.next_due(), now)
     }
 
-    /// Start the next ring slot's screencopy while the caller is still
-    /// reading the previously returned slot (`buffers[1 - self.slot]`).
-    /// If the compositor advertises a changed format/size while the other
-    /// slot is borrowed, defer reallocation until `poll_ready`.
-    pub(super) fn kick_next_copy(&mut self) -> Result<()> {
-        if self.ring_len < 2 || self.pending.is_some() || Instant::now() < self.next_due() {
+    pub(super) fn next_copy_delay(&self) -> Option<Duration> {
+        self.next_copy_delay_at(Instant::now())
+    }
+
+    /// Start (or resume an un-copied pending) ring slot screencopy while the
+    /// caller is still reading the previously returned slot (`buffers[1 - self.slot]`).
+    /// Never blocks waiting for the compositor when `max_wait` is zero.
+    fn kick_next_copy_with_wait(&mut self, max_wait: Duration) -> Result<()> {
+        if self.ring_len < 2 || (self.pending.is_some() && self.copied) {
             return Ok(());
         }
-        self.state.shm = None;
-        self.state.dma = None;
-        self.state.enumerated = false;
-        self.state.ready = false;
-        self.state.failed = false;
-        self.state.inverted = false;
-        self.copied = false;
-        self.damage_copy = false;
-        self.state.damage_rect = None;
-        self.state.invalid_damage = false;
-        let prefetched = self.prefetched.is_some();
-        self.pending = self.prefetched.take().or_else(|| {
-            Some(self.manager.capture_output(1, &self.output, &self.queue.handle(), ()))
-        });
-        self.pending_since = Instant::now();
-        self.request_slot = advance_slot(self.request_slot, self.interval, self.pending_since);
-        if prefetched {
-            self.read_prefetched()?;
+        if self.pending.is_none() {
+            if Instant::now() < self.next_due() {
+                return Ok(());
+            }
+            self.state.shm = None;
+            self.state.dma = None;
+            self.state.enumerated = false;
+            self.state.ready = false;
+            self.state.failed = false;
+            self.state.inverted = false;
+            self.copied = false;
+            self.damage_copy = false;
+            self.state.damage_rect = None;
+            self.state.invalid_damage = false;
+            let prefetched = self.prefetched.is_some();
+            self.pending = self.prefetched.take().or_else(|| {
+                Some(self.manager.capture_output(1, &self.output, &self.queue.handle(), ()))
+            });
+            self.pending_since = Instant::now();
+            self.request_slot = advance_slot(self.request_slot, self.interval, self.pending_since);
+            if prefetched {
+                self.read_prefetched()?;
+            } else {
+                self.dispatch(Instant::now() + max_wait)?;
+            }
         } else {
-            self.dispatch(Instant::now() + Duration::from_millis(1))?;
+            // Resume an un-copied pending request without sending another capture_output.
+            self.read_prefetched()?;
         }
-        if !self.state.enumerated && !self.state.failed {
-            self.dispatch(Instant::now() + Duration::from_millis(1))?;
+        if !self.state.enumerated && !self.state.failed && !max_wait.is_zero() {
+            self.dispatch(Instant::now() + max_wait)?;
         }
         if self.state.failed {
             bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧"));
@@ -432,6 +442,17 @@ impl Capture {
         Ok(())
     }
 
+    /// Start or resume the next ring slot's screencopy, waiting up to 1 ms for
+    /// compositor format enumeration.
+    pub(super) fn kick_next_copy(&mut self) -> Result<()> {
+        self.kick_next_copy_with_wait(Duration::from_millis(1))
+    }
+
+    /// Start or resume the next ring slot's screencopy without blocking in `ppoll`.
+    pub(super) fn kick_next_copy_nonblocking(&mut self) -> Result<()> {
+        self.kick_next_copy_with_wait(Duration::ZERO)
+    }
+
     fn poll_ready(&mut self, timeout: Duration, before_copy: impl FnOnce(usize) -> Result<()>) -> Result<bool> {
         let deadline = Instant::now() + timeout;
         let mut prefetched = false;
@@ -468,7 +489,7 @@ impl Capture {
         }
         if prefetched {
             self.read_prefetched()?;
-        } else {
+        } else if self.copied || (!self.state.enumerated && !self.state.failed) {
             self.dispatch(deadline)?;
         }
         if self.state.failed { bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧")); }
@@ -572,6 +593,22 @@ impl Capture {
         Ok(true)
     }
 }
+pub(super) fn next_copy_delay_for(
+    ring_len: usize,
+    pending: bool,
+    copied: bool,
+    due: Instant,
+    now: Instant,
+) -> Option<Duration> {
+    if ring_len < 2 || (pending && copied) {
+        return None;
+    }
+    if pending {
+        return Some(Duration::ZERO);
+    }
+    Some(due.saturating_duration_since(now))
+}
+
 impl Drop for Capture {
     fn drop(&mut self) {
         if let Some(p) = self.pending.take() { p.destroy(); }

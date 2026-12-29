@@ -299,7 +299,22 @@ impl Worker {
                 // No free conversion slot is needed until this AU drains.
                 self.sender.wait_desktop_drain(channel_before, Duration::from_millis(5));
                 (false, false)
-            } else if let Some(sample) = recovery.take(|ms| cap.next(&mut frame, ms)) {
+            } else if let Some(sample) = recovery.take(|ms| {
+                if converter.pending_kick {
+                    converter.pending_kick = false;
+                    let other = if converter.latest_slot == 1 {
+                        primary.as_ref()
+                    } else {
+                        secondary_vk.as_ref()
+                    };
+                    if let Some(other) = other
+                        && let Err(e) = other.wait_convert()
+                    {
+                        return Err(e);
+                    }
+                }
+                cap.next(&mut frame, ms)
+            }) {
                 // A timeout leaves the cached conversion and dirty bit intact.
                 sample?
             } else if !pacing_delay.is_zero() {
@@ -324,18 +339,31 @@ impl Worker {
                 let urgent = converter.cached && !in_flight && !cadence.cooling(Instant::now())
                     && (need_idr || !self.force.is_empty() || channel_before != last_channel);
                 let timeout = if urgent { 0 } else if in_flight { 1 } else { 10 };
-                startup.poll_unless_held(|| cap.next(&mut frame, timeout))?
+                startup.poll_unless_held(|| {
+                    if converter.pending_kick {
+                        converter.pending_kick = false;
+                        let other = if converter.latest_slot == 1 {
+                            primary.as_ref()
+                        } else {
+                            secondary_vk.as_ref()
+                        };
+                        if let Some(other) = other {
+                            other.wait_convert()?;
+                        }
+                    }
+                    cap.next(&mut frame, timeout)
+                })?
             };
             if ready {
                 let target_slot = conversion_slot(zero_copy, in_flight, encoding_slot, converter.latest_slot);
-                let (vk, other_vk) = if target_slot == 1 {
-                    (secondary_vk.as_mut(), primary.as_ref())
+                let vk = if target_slot == 1 {
+                    secondary_vk.as_mut()
                 } else {
-                    (primary.as_mut(), secondary_vk.as_ref())
+                    primary.as_mut()
                 };
                 converter.process_frame(
                     &convert_cfg, &enc, cap, startup, frame, inverted,
-                    target_slot, vk, other_vk, in_flight, cached_rgb_logged,
+                    target_slot, vk, in_flight, cached_rgb_logged,
                 )?;
             }
             if !converter.cached && started.elapsed() > Duration::from_secs(5) { bail!("{}", crate::i18n::tr("native desktop capture startup timed out", "原生桌面采集启动超时")); }
@@ -498,6 +526,22 @@ impl Worker {
                 self.frame_index = self.frame_index.wrapping_add(1);
                 converter.dirty = false;
                 in_flight = true;
+                if converter.pending_kick {
+                    converter.pending_kick = false;
+                    if let ActiveCapture::Wayland(w) = &mut *cap
+                        && w.next_copy_delay().is_some_and(|d| d.is_zero())
+                    {
+                        let other = if slot == 1 {
+                            primary.as_ref()
+                        } else {
+                            secondary_vk.as_ref()
+                        };
+                        if let Some(other) = other {
+                            other.wait_convert()?;
+                        }
+                        w.kick_next_copy()?;
+                    }
+                }
                 continue;
             }
             let encode_start = Instant::now();

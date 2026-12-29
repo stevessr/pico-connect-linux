@@ -78,3 +78,14 @@ fn vblank_guard_locks_native_rates_and_skips_downpacing() {
     assert_eq!(native_vblank_guard(90, Some(165_002)), None);
     assert_eq!(native_vblank_guard(120, None), None);
 }
+#[test]
+fn next_copy_delay_resumes_uncopied_pending_frame() {
+    let now = Instant::now();
+    let future = now + Duration::from_millis(8);
+    assert_eq!(next_copy_delay_for(1, false, false, now, now), None);
+    assert_eq!(next_copy_delay_for(2, true, true, now, now), None);
+    // Un-copied pending capture must be resumed immediately even if next_due is ahead.
+    assert_eq!(next_copy_delay_for(2, true, false, future, now), Some(Duration::ZERO));
+    assert_eq!(next_copy_delay_for(2, false, false, future, now), Some(Duration::from_millis(8)));
+    assert_eq!(next_copy_delay_for(2, false, false, now, future), Some(Duration::ZERO));
+}

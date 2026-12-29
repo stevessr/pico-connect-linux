@@ -39,6 +39,7 @@ pub(super) struct FrameConverter {
     ada_logged: bool,
     slot_cached: [bool; 2],
     pub(super) pending_timeline_ready: Option<u64>,
+    pub(super) pending_kick: bool,
     pub(super) pending_conversion_us: Option<u64>,
     pub(super) last_conversion_start: Instant,
     pub(super) latest_slot: usize,
@@ -68,24 +69,19 @@ fn poll_dmabuf_cpu(fd: i32) -> Result<()> {
 
 fn finish_vulkan_submit(
     vk: &VulkanNv12Stream,
-    other_vk: Option<&VulkanNv12Stream>,
     cap: &mut ActiveCapture,
     async_timeline: bool,
     pending_timeline_ready: &mut Option<u64>,
+    pending_kick: &mut bool,
 ) -> Result<()> {
     if async_timeline {
         *pending_timeline_ready = Some(vk.last_timeline_value());
-        if let ActiveCapture::Wayland(w) = &mut *cap
-            && let Some(delay) = w.next_copy_delay()
-            && delay.is_zero()
-        {
-            if let Some(other) = other_vk {
-                other.wait_convert()?;
-            }
-            w.kick_next_copy()?;
-        }
+        // Defer waiting on the sibling Vulkan slot and kicking the next Wayland
+        // screencopy until after `p.submit(EncodeJob)` so NVENC starts immediately.
+        *pending_kick = matches!(&*cap, ActiveCapture::Wayland(_));
     } else {
         *pending_timeline_ready = None;
+        *pending_kick = false;
         wait_convert_and_pump(vk, cap)?;
     }
     Ok(())
@@ -103,6 +99,7 @@ impl FrameConverter {
             ada_logged: false,
             slot_cached: [false; 2],
             pending_timeline_ready: None,
+            pending_kick: false,
             pending_conversion_us: None,
             last_conversion_start,
             latest_slot: 0,
@@ -143,7 +140,6 @@ impl FrameConverter {
         inverted: bool,
         target_slot: usize,
         vk: Option<&mut VulkanNv12Stream>,
-        other_vk: Option<&VulkanNv12Stream>,
         in_flight: bool,
         cached_rgb_logged: bool,
     ) -> Result<()> {
@@ -184,12 +180,12 @@ impl FrameConverter {
                 let (fmt, swap) = drm_fourcc_to_vk(frame.fourcc).ok_or_else(|| anyhow::anyhow!("{}", crate::i18n::tr("unsupported RGB format", "不支持的 RGB 格式")))?;
                 if frame.fd >= 0 {
                     self.convert_dmabuf(
-                        config, enc, cap, &frame, inverted, target_slot, vk, other_vk,
+                        config, enc, cap, &frame, inverted, target_slot, vk,
                         fmt, swap, color_flags, color_changed, convert_start,
                     )?;
                 } else {
                     self.convert_shm(
-                        config, enc, cap, &frame, inverted, target_slot, vk, other_vk,
+                        config, enc, cap, &frame, inverted, target_slot, vk,
                         fmt, swap, color_flags,
                     )?;
                 }
@@ -278,7 +274,6 @@ impl FrameConverter {
         inverted: bool,
         target_slot: usize,
         vk: &mut VulkanNv12Stream,
-        other_vk: Option<&VulkanNv12Stream>,
         fmt: u32,
         swap: bool,
         color_flags: u32,
@@ -363,7 +358,13 @@ impl FrameConverter {
                 // PipeWire releases its buffer immediately at the end of this loop
                 // iteration, so only skip CPU wait when Wayland ring holds the slot.
                 let async_timeline = config.timeline_active && matches!(&cap, ActiveCapture::Wayland(_));
-                finish_vulkan_submit(vk, other_vk, cap, async_timeline, &mut self.pending_timeline_ready)?;
+                finish_vulkan_submit(
+                    vk,
+                    cap,
+                    async_timeline,
+                    &mut self.pending_timeline_ready,
+                    &mut self.pending_kick,
+                )?;
             }
         }
         Ok(())
@@ -379,7 +380,6 @@ impl FrameConverter {
         inverted: bool,
         target_slot: usize,
         vk: &mut VulkanNv12Stream,
-        other_vk: Option<&VulkanNv12Stream>,
         fmt: u32,
         swap: bool,
         color_flags: u32,
@@ -420,9 +420,16 @@ impl FrameConverter {
         } else { false };
         if !converted_by_ada {
             vk.submit_shm(pixels, frame.width, frame.height, frame.stride, fmt, config.transform, inverted, swap)?;
-            finish_vulkan_submit(vk, other_vk, cap, config.timeline_active, &mut self.pending_timeline_ready)?;
+            finish_vulkan_submit(
+                vk,
+                cap,
+                config.timeline_active,
+                &mut self.pending_timeline_ready,
+                &mut self.pending_kick,
+            )?;
         } else {
             self.pending_timeline_ready = None;
+            self.pending_kick = false;
         }
         Ok(())
     }

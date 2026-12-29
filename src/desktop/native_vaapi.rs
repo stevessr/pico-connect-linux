@@ -232,7 +232,7 @@ pub(super) fn run(
     keyframe: &mut mpsc::Receiver<()>,
     index: &mut u32,
 ) -> Result<()> {
-    crate::thread_sched::configure_realtime_media_thread("desktop-vaapi");
+    let _rt_guard = crate::thread_sched::enter_realtime_media_thread("desktop-vaapi");
     let node = cfg.device.as_deref().unwrap_or("/dev/dri/renderD128");
     let measuring = sender.benchmark_origin.is_some();
     let mut cap = Capture::open_qsv(
@@ -345,11 +345,13 @@ pub(super) fn run(
                 s
             };
             ring_to_va[ring_slot] = Some(va_slot);
+            let mut other_synced = false;
             if cap.next_copy_delay().is_some_and(|d| d.is_zero()) {
                 if let Some(other_va) = ring_to_va[1 - ring_slot] {
                     enc.sync_slot(other_va)?;
                 }
-                cap.kick_next_copy()?;
+                other_synced = true;
+                cap.kick_next_copy_nonblocking()?;
             }
             let t0 = Instant::now();
             let res = enc.encode_slot(Some(va_slot), need_idr)?;
@@ -360,7 +362,9 @@ pub(super) fn run(
                 (pkt, is_key)
             });
             if cap.next_copy_delay().is_some_and(|d| d.is_zero()) {
-                if let Some(other_va) = ring_to_va[1 - ring_slot] {
+                if !other_synced
+                    && let Some(other_va) = ring_to_va[1 - ring_slot]
+                {
                     enc.sync_slot(other_va)?;
                 }
                 cap.kick_next_copy()?;
@@ -408,7 +412,7 @@ pub(super) fn run_pipewire(
     keyframe: &mut mpsc::Receiver<()>,
     index: &mut u32,
 ) -> Result<()> {
-    crate::thread_sched::configure_realtime_media_thread("desktop-vaapi-pw");
+    let _rt_guard = crate::thread_sched::enter_realtime_media_thread("desktop-vaapi-pw");
     struct PwGuard(*mut c_void);
     impl Drop for PwGuard {
         fn drop(&mut self) {
