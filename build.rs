@@ -93,13 +93,11 @@ fn build_native_desktop() -> Result<(), Box<dyn std::error::Error>> {
         "src/desktop/native_nvenc.cpp",
         "src/desktop/shaders/ada_nv12_ptx.inc",
         "steamvr-driver/nvenc_direct.h",
-        "steamvr-driver/nvenc_direct/init.inc",
-        "steamvr-driver/nvenc_direct/timeline.inc",
-        "steamvr-driver/nvenc_direct/encode.inc",
         "steamvr-driver/third_party/nvEncodeAPI.h",
     ] {
         println!("cargo:rerun-if-changed={path}");
     }
+    emit_rerun_inc_files("steamvr-driver/nvenc_direct")?;
     println!("cargo:rerun-if-env-changed=PICO_REQUIRE_NATIVE_DESKTOP");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") { return Ok(()); }
     let flags = Command::new("pkg-config").args(["--cflags", "libpipewire-0.3"]).output();
@@ -220,41 +218,108 @@ fn validate_ada_ptx() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-// Optional: retain the existing external FFmpeg path on minimal builds.
-fn build_qsv(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::Error>> {
+fn emit_rerun_inc_files(dir: &str) -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-changed={dir}");
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "inc"))
+        .collect();
+    paths.sort();
+    for path in paths {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
+    Ok(())
+}
+
+fn archive_and_link_static(
+    out: &std::path::Path,
+    lib_name: &str,
+    objs: &[PathBuf],
+    label: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
     use std::process::Command;
-    println!("cargo:rerun-if-changed=src/desktop/native_qsv.c");
+    let ar = std::env::var("AR").unwrap_or_else(|_| "ar".into());
+    let mut cmd = Command::new(ar);
+    cmd.arg("crs").arg(out.join(format!("lib{lib_name}.a")));
+    for obj in objs {
+        cmd.arg(obj);
+    }
+    if !cmd.status()?.success() {
+        return Err(format!("{label} archive failed").into());
+    }
+    println!("cargo:rustc-link-lib=static={lib_name}");
+    Ok(())
+}
+
+fn emit_pkg_config_link_flags(flags: &str) {
+    for flag in flags.split_whitespace() {
+        if let Some(path) = flag.strip_prefix("-L") {
+            println!("cargo:rustc-link-search=native={path}");
+        }
+        if let Some(lib) = flag.strip_prefix("-l") {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+    }
+}
+
+fn build_optional_c_backend(
+    out: &std::path::Path,
+    cc: &str,
+    source: &str,
+    obj_name: &str,
+    lib_name: &str,
+    cfg_name: &str,
+    label: &str,
+    packages: &[&str],
+    missing_warning: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::process::Command;
+    println!("cargo:rerun-if-changed={source}");
     let flags = Command::new("pkg-config")
-        .args(["--cflags", "--libs", "libavcodec", "libavutil", "libva"]).output()?;
+        .args(["--cflags", "--libs"])
+        .args(packages)
+        .output()?;
     if !flags.status.success() {
-        println!("cargo:warning=QSV DMA-BUF disabled: install libavcodec, libavutil and libva headers");
+        println!("cargo:warning={missing_warning}");
         return Ok(());
     }
     let flags = String::from_utf8(flags.stdout)?;
-    let obj = out.join("native_qsv.o");
-    if !Command::new(cc).args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/desktop/native_qsv.c", "-o"])
-        .arg(&obj).args(flags.split_whitespace().filter(|f| !f.starts_with("-l") && !f.starts_with("-L")))
-        .status()?.success() { return Err("native QSV build failed".into()); }
-    if !Command::new(std::env::var("AR").unwrap_or_else(|_| "ar".into()))
-        .arg("crs").arg(out.join("libpico_qsv.a")).arg(obj).status()?.success() {
-        return Err("native QSV archive failed".into());
+    let obj = out.join(obj_name);
+    if !Command::new(cc)
+        .args(["-std=gnu11", "-O2", "-fPIC", "-c", source, "-o"])
+        .arg(&obj)
+        .args(flags.split_whitespace().filter(|f| !f.starts_with("-l") && !f.starts_with("-L")))
+        .status()?
+        .success()
+    {
+        return Err(format!("{label} build failed").into());
     }
-    println!("cargo:rustc-link-lib=static=pico_qsv");
-    for flag in flags.split_whitespace() {
-        if let Some(path) = flag.strip_prefix("-L") { println!("cargo:rustc-link-search=native={path}"); }
-        if let Some(lib) = flag.strip_prefix("-l") { println!("cargo:rustc-link-lib={lib}"); }
-    }
-    println!("cargo:rustc-cfg=native_qsv");
+    archive_and_link_static(out, lib_name, &[obj], label)?;
+    emit_pkg_config_link_flags(&flags);
+    println!("cargo:rustc-cfg={cfg_name}");
     Ok(())
+}
+
+// Optional: retain the existing external FFmpeg path on minimal builds.
+fn build_qsv(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::Error>> {
+    build_optional_c_backend(
+        out,
+        cc,
+        "src/desktop/native_qsv.c",
+        "native_qsv.o",
+        "pico_qsv",
+        "native_qsv",
+        "native QSV",
+        &["libavcodec", "libavutil", "libva"],
+        "QSV DMA-BUF disabled: install libavcodec, libavutil and libva headers",
+    )
 }
 
 // Optional direct Intel oneVPL (libvpl.so.2 loaded at runtime) + libva backend.
 fn build_vpl(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::Error>> {
     use std::process::Command;
     println!("cargo:rerun-if-changed=src/desktop/native_vpl.c");
-    println!("cargo:rerun-if-changed=src/desktop/native_vpl_c/init.inc");
-    println!("cargo:rerun-if-changed=src/desktop/native_vpl_c/slots.inc");
-    println!("cargo:rerun-if-changed=src/desktop/native_vpl_c/encode.inc");
+    emit_rerun_inc_files("src/desktop/native_vpl_c")?;
     let va_flags = Command::new("pkg-config")
         .args(["--cflags", "--libs", "libva", "libva-drm"])
         .output()?;
@@ -293,82 +358,34 @@ fn build_vpl(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::
     {
         return Err("native VPL build failed".into());
     }
-    if !Command::new(std::env::var("AR").unwrap_or_else(|_| "ar".into()))
-        .arg("crs")
-        .arg(out.join("libpico_vpl.a"))
-        .arg(obj)
-        .status()?
-        .success()
-    {
-        return Err("native VPL archive failed".into());
-    }
-    println!("cargo:rustc-link-lib=static=pico_vpl");
-    for flag in va_str.split_whitespace() {
-        if let Some(path) = flag.strip_prefix("-L") {
-            println!("cargo:rustc-link-search=native={path}");
-        }
-        if let Some(lib) = flag.strip_prefix("-l") {
-            println!("cargo:rustc-link-lib={lib}");
-        }
-    }
+    archive_and_link_static(out, "pico_vpl", &[obj], "native VPL")?;
+    emit_pkg_config_link_flags(&va_str);
     println!("cargo:rustc-cfg=native_vpl");
     Ok(())
 }
 
 // Optional direct in-process VA-API (libavcodec + libva DRM_PRIME_2).
 fn build_vaapi(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::Error>> {
-    use std::process::Command;
-    println!("cargo:rerun-if-changed=src/desktop/native_vaapi.c");
-    let flags = Command::new("pkg-config")
-        .args(["--cflags", "--libs", "libavcodec", "libavutil", "libva"])
-        .output()?;
-    if !flags.status.success() {
-        println!("cargo:warning=native VA-API disabled: install libavcodec, libavutil and libva headers");
-        return Ok(());
-    }
-    let flags = String::from_utf8(flags.stdout)?;
-    let obj = out.join("native_vaapi.o");
-    if !Command::new(cc)
-        .args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/desktop/native_vaapi.c", "-o"])
-        .arg(&obj)
-        .args(flags.split_whitespace().filter(|f| !f.starts_with("-l") && !f.starts_with("-L")))
-        .status()?
-        .success()
-    {
-        return Err("native VA-API build failed".into());
-    }
-    if !Command::new(std::env::var("AR").unwrap_or_else(|_| "ar".into()))
-        .arg("crs")
-        .arg(out.join("libpico_vaapi.a"))
-        .arg(obj)
-        .status()?
-        .success()
-    {
-        return Err("native VA-API archive failed".into());
-    }
-    println!("cargo:rustc-link-lib=static=pico_vaapi");
-    for flag in flags.split_whitespace() {
-        if let Some(path) = flag.strip_prefix("-L") {
-            println!("cargo:rustc-link-search=native={path}");
-        }
-        if let Some(lib) = flag.strip_prefix("-l") {
-            println!("cargo:rustc-link-lib={lib}");
-        }
-    }
-    println!("cargo:rustc-cfg=native_vaapi");
-    Ok(())
+    build_optional_c_backend(
+        out,
+        cc,
+        "src/desktop/native_vaapi.c",
+        "native_vaapi.o",
+        "pico_vaapi",
+        "native_vaapi",
+        "native VA-API",
+        &["libavcodec", "libavutil", "libva"],
+        "native VA-API disabled: install libavcodec, libavutil and libva headers",
+    )
 }
 
 // Optional direct in-process Vulkan Video DMA-BUF (libavcodec + libavfilter + libavutil).
 fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::Error>> {
     use std::process::Command;
     println!("cargo:rerun-if-changed=src/desktop/native_vulkan_video.c");
-    println!("cargo:rerun-if-changed=src/desktop/native_vulkan_video/direct_compute.inc");
-    println!("cargo:rerun-if-changed=src/desktop/native_vulkan_video/ffmpeg_fallback.inc");
+    emit_rerun_inc_files("src/desktop/native_vulkan_video")?;
     println!("cargo:rerun-if-changed=src/desktop/native_vk_raw.c");
-    println!("cargo:rerun-if-changed=src/desktop/native_vk_raw/params.inc");
-    println!("cargo:rerun-if-changed=src/desktop/native_vk_raw/init.inc");
-    println!("cargo:rerun-if-changed=src/desktop/native_vk_raw/encode.inc");
+    emit_rerun_inc_files("src/desktop/native_vk_raw")?;
     println!("cargo:rerun-if-changed=src/desktop/shaders/bgra_to_nv12_img.comp");
     println!("cargo:rustc-check-cfg=cfg(native_vk_raw)");
     let flags = Command::new("pkg-config")
@@ -476,23 +493,8 @@ fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std
             return Err("native raw Vulkan Video H.264 build failed".into());
         }
     }
-    let mut ar_cmd = Command::new(std::env::var("AR").unwrap_or_else(|_| "ar".into()));
-    ar_cmd.arg("crs").arg(out.join("libpico_vkvideo.a"));
-    for o in &objs {
-        ar_cmd.arg(o);
-    }
-    if !ar_cmd.status()?.success() {
-        return Err("native Vulkan Video archive failed".into());
-    }
-    println!("cargo:rustc-link-lib=static=pico_vkvideo");
-    for flag in flags.split_whitespace() {
-        if let Some(path) = flag.strip_prefix("-L") {
-            println!("cargo:rustc-link-search=native={path}");
-        }
-        if let Some(lib) = flag.strip_prefix("-l") {
-            println!("cargo:rustc-link-lib={lib}");
-        }
-    }
+    archive_and_link_static(out, "pico_vkvideo", &objs, "native Vulkan Video")?;
+    emit_pkg_config_link_flags(&flags);
     println!("cargo:rustc-cfg=native_vulkan_video");
     Ok(())
 }
@@ -524,17 +526,8 @@ fn build_svt_hevc() -> Result<(), Box<dyn std::error::Error>> {
     {
         return Err("native SVT-HEVC build failed".into());
     }
-    if !Command::new(std::env::var("AR").unwrap_or_else(|_| "ar".into()))
-        .arg("crs")
-        .arg(out.join("libpico_svt_hevc.a"))
-        .arg(obj)
-        .status()?
-        .success()
-    {
-        return Err("native SVT-HEVC archive failed".into());
-    }
+    archive_and_link_static(&out, "pico_svt_hevc", &[obj], "native SVT-HEVC")?;
     println!("cargo:rustc-link-search=native={}", out.display());
-    println!("cargo:rustc-link-lib=static=pico_svt_hevc");
     println!("cargo:rustc-link-lib=dl");
     println!("cargo:rustc-cfg=native_svt_hevc");
     Ok(())
