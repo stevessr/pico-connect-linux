@@ -1,10 +1,13 @@
 use std::ffi::{CString, c_void};
-use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 
 use gst_gl::prelude::*;
 use gstreamer as gst;
 use gstreamer_gl as gst_gl;
 
+use crate::desktop::hdr::{
+    DesktopHdr, HDR_LUT_SIZE, HdrCalibrationUniforms, fill_bt2446a_lut, fill_headset_input_lut,
+};
 use crate::desktop::kms_wire::{Frame, Plane};
 
 use super::gl_api::{
@@ -13,17 +16,21 @@ use super::gl_api::{
     EGL_DMA_BUF_PLANE0_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE0_OFFSET_EXT,
     EGL_DMA_BUF_PLANE0_PITCH_EXT, EGL_HEIGHT, EGL_LINUX_DMA_BUF_EXT, EGL_LINUX_DRM_FOURCC_EXT,
     EGL_NONE, EGL_WIDTH, EglImage, GL_BLEND, GL_CLAMP_TO_EDGE, GL_COLOR_ATTACHMENT0,
-    GL_COLOR_BUFFER_BIT, GL_COMPILE_STATUS, GL_FRAGMENT_SHADER, GL_FRAMEBUFFER,
-    GL_FRAMEBUFFER_COMPLETE, GL_LINEAR, GL_LINK_STATUS, GL_RGBA, GL_SCISSOR_TEST, GL_TEXTURE_2D,
-    GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_TEXTURE_MIN_FILTER, GL_TEXTURE_WRAP_S,
-    GL_TEXTURE_WRAP_T, GL_TEXTURE0, GL_TEXTURE1, GL_TRIANGLES, GL_UNPACK_ALIGNMENT,
-    GL_UNPACK_ROW_LENGTH, GL_VERTEX_SHADER, Gl, upload_format,
+    GL_COLOR_BUFFER_BIT, GL_COMPILE_STATUS, GL_FLOAT, GL_FRAGMENT_SHADER, GL_FRAMEBUFFER,
+    GL_FRAMEBUFFER_COMPLETE, GL_LINEAR, GL_LINK_STATUS, GL_NEAREST, GL_R32F, GL_RED, GL_RGBA,
+    GL_SCISSOR_TEST, GL_TEXTURE_2D, GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER,
+    GL_TEXTURE_MIN_FILTER, GL_TEXTURE_WRAP_S, GL_TEXTURE_WRAP_T, GL_TEXTURE0, GL_TEXTURE1,
+    GL_TEXTURE2, GL_TEXTURE3, GL_TRIANGLES, GL_UNPACK_ALIGNMENT, GL_UNPACK_ROW_LENGTH,
+    GL_VERTEX_SHADER, Gl, upload_format,
 };
+use super::helper::FrameFds;
 use super::{CAT, Settings};
 
 struct Uniforms {
     src: i32,
     cursor: i32,
+    bt2446a_lut: i32,
+    headset_lut: i32,
     src_bgr: i32,
     cursor_bgr: i32,
     src_rect: i32,
@@ -33,8 +40,50 @@ struct Uniforms {
     cursor_premult: i32,
     map: i32,
     sdr: i32,
-    min_nits: i32,
-    max_nits: i32,
+    use_lut: i32,
+    lo: i32,
+    hi: i32,
+    inv_span: i32,
+    phdr: i32,
+    psdr: i32,
+    inv_log_phdr: i32,
+    w: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct UploadSpec {
+    internal: i32,
+    width: i32,
+    height: i32,
+}
+
+/// Small bounded cache of `(texture_id, width, height)` targets already verified complete on
+/// `self.fbo`, eliminating per-frame `glCheckFramebufferStatus` GL pipeline stalls.
+pub(super) struct ValidatedTargetCache {
+    entries: Vec<(u32, i32, i32)>,
+    cap: usize,
+}
+
+impl ValidatedTargetCache {
+    pub(super) fn new(cap: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(cap),
+            cap: cap.max(1),
+        }
+    }
+
+    pub(super) fn contains(&self, target: u32, width: i32, height: i32) -> bool {
+        self.entries.contains(&(target, width, height))
+    }
+
+    pub(super) fn insert(&mut self, target: u32, width: i32, height: i32) {
+        if let Some(idx) = self.entries.iter().position(|&(t, _, _)| t == target) {
+            self.entries.remove(idx);
+        } else if self.entries.len() >= self.cap {
+            self.entries.remove(0);
+        }
+        self.entries.push((target, width, height));
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +168,15 @@ pub(super) struct GlState {
     src_tex: u32,
     src_ext_tex: u32,
     cursor_tex: u32,
+    bt2446a_lut_tex: u32,
+    headset_lut_tex: u32,
+    lut_cal: Option<(f32, f32)>,
+    lut_buf: Box<[f32; HDR_LUT_SIZE]>,
+    validated_targets: ValidatedTargetCache,
+    bound_img_2d: Option<EglImage>,
+    bound_img_ext: Option<EglImage>,
+    src_upload_spec: Option<UploadSpec>,
+    cursor_upload_spec: Option<UploadSpec>,
     primary_cache: PrimaryImageCache<EglImage>,
     /// The cursor buffer in `cursor_tex` (FB id, inode) and its channel order. A new cursor
     /// shape is always drawn into another buffer, so a change of buffer means a new upload.
@@ -202,6 +260,8 @@ impl GlState {
                     Uniforms {
                         src: loc(c"u_src"),
                         cursor: loc(c"u_cursor"),
+                        bt2446a_lut: loc(c"u_bt2446a_lut"),
+                        headset_lut: loc(c"u_headset_lut"),
                         src_bgr: loc(c"u_src_bgr"),
                         cursor_bgr: loc(c"u_cursor_bgr"),
                         src_rect: loc(c"u_src_rect"),
@@ -211,8 +271,14 @@ impl GlState {
                         cursor_premult: loc(c"u_cursor_premult"),
                         map: loc(c"u_map"),
                         sdr: loc(c"u_sdr"),
-                        min_nits: loc(c"u_min_nits"),
-                        max_nits: loc(c"u_max_nits"),
+                        use_lut: loc(c"u_use_lut"),
+                        lo: loc(c"u_lo"),
+                        hi: loc(c"u_hi"),
+                        inv_span: loc(c"u_inv_span"),
+                        phdr: loc(c"u_phdr"),
+                        psdr: loc(c"u_psdr"),
+                        inv_log_phdr: loc(c"u_inv_log_phdr"),
+                        w: loc(c"u_w"),
                     },
                 ))
             }
@@ -229,10 +295,10 @@ impl GlState {
         // SAFETY: GL calls on the current context with valid pointers.
         unsafe {
             let (mut vao, mut fbo) = (0, 0);
-            let mut tex = [0u32; 3];
+            let mut tex = [0u32; 5];
             (gl.gen_vertex_arrays)(1, &mut vao);
             (gl.gen_framebuffers)(1, &mut fbo);
-            (gl.gen_textures)(3, tex.as_mut_ptr());
+            (gl.gen_textures)(5, tex.as_mut_ptr());
             for t in [tex[0], tex[1]] {
                 (gl.bind_texture)(GL_TEXTURE_2D, t);
                 (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
@@ -240,7 +306,50 @@ impl GlState {
                 (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
                 (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
             }
+            let mut lut_buf = Box::new([0.0f32; HDR_LUT_SIZE]);
+            let default_hdr = DesktopHdr::default();
+            let default_cal =
+                HdrCalibrationUniforms::from_nits(default_hdr.min_nits, default_hdr.max_nits);
+            (gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 4);
+            (gl.pixel_storei)(GL_UNPACK_ROW_LENGTH, 0);
+
+            fill_bt2446a_lut(default_cal.lo, default_cal.hi, &mut lut_buf);
+            (gl.bind_texture)(GL_TEXTURE_2D, tex[3]);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            (gl.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_R32F,
+                HDR_LUT_SIZE as i32,
+                1,
+                0,
+                GL_RED,
+                GL_FLOAT,
+                lut_buf.as_ptr() as *const c_void,
+            );
+
+            fill_headset_input_lut(&mut lut_buf);
+            (gl.bind_texture)(GL_TEXTURE_2D, tex[4]);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            (gl.tex_parameteri)(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            (gl.tex_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                GL_R32F,
+                HDR_LUT_SIZE as i32,
+                1,
+                0,
+                GL_RED,
+                GL_FLOAT,
+                lut_buf.as_ptr() as *const c_void,
+            );
             (gl.bind_texture)(GL_TEXTURE_2D, 0);
+
             (gl.bind_texture)(GL_TEXTURE_EXTERNAL_OES, tex[2]);
             (gl.tex_parameteri)(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             (gl.tex_parameteri)(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -258,6 +367,15 @@ impl GlState {
                 src_tex: tex[0],
                 src_ext_tex: tex[2],
                 cursor_tex: tex[1],
+                bt2446a_lut_tex: tex[3],
+                headset_lut_tex: tex[4],
+                lut_cal: Some((default_cal.lo, default_cal.hi)),
+                lut_buf,
+                validated_targets: ValidatedTargetCache::new(16),
+                bound_img_2d: None,
+                bound_img_ext: None,
+                src_upload_spec: None,
+                cursor_upload_spec: None,
                 primary_cache: PrimaryImageCache::new(4),
                 cursor_loaded: None,
             })
@@ -312,10 +430,38 @@ impl GlState {
         Ok(img)
     }
 
+    /// Rebuild and upload `bt2446a_lut_tex` only when `(lo, hi)` changes.
+    fn sync_bt2446a_lut(&mut self, cal: HdrCalibrationUniforms) {
+        if self.lut_cal == Some((cal.lo, cal.hi)) {
+            return;
+        }
+        fill_bt2446a_lut(cal.lo, cal.hi, &mut self.lut_buf);
+        let gl = &self.gl;
+        // SAFETY: GL calls on the current context; `bt2446a_lut_tex` was allocated as HDR_LUT_SIZE x 1 R32F.
+        unsafe {
+            (gl.bind_texture)(GL_TEXTURE_2D, self.bt2446a_lut_tex);
+            (gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 4);
+            (gl.pixel_storei)(GL_UNPACK_ROW_LENGTH, 0);
+            (gl.tex_sub_image_2d)(
+                GL_TEXTURE_2D,
+                0,
+                0,
+                0,
+                HDR_LUT_SIZE as i32,
+                1,
+                GL_RED,
+                GL_FLOAT,
+                self.lut_buf.as_ptr() as *const c_void,
+            );
+            (gl.bind_texture)(GL_TEXTURE_2D, 0);
+        }
+        self.lut_cal = Some((cal.lo, cal.hi));
+    }
+
     /// Copy linear plane `p` into texture `tex` through a CPU mapping. NVIDIA imports linear
     /// buffers only as external textures, which its desktop GL cannot sample; cursor buffers
     /// are small, and linear scanout is rare. Returns the BGR flag.
-    fn upload(&self, p: &Plane, fd: RawFd, tex: u32) -> Result<bool, String> {
+    fn upload(&mut self, p: &Plane, fd: RawFd, is_cursor: bool) -> Result<bool, String> {
         let (internal, kind, bpp, bgr) = upload_format(p.fourcc).ok_or_else(|| {
             format!("cannot upload {}", crate::desktop::kms_wire::fourcc_name(p.fourcc))
         })?;
@@ -342,23 +488,55 @@ impl GlState {
             unsafe { libc::ioctl(fd, DMA_BUF_IOCTL_SYNC, &flags) };
         };
         sync(DMA_BUF_SYNC_READ);
+        let tex = if is_cursor {
+            self.cursor_tex
+        } else {
+            self.bound_img_2d = None;
+            self.src_tex
+        };
+        let spec_slot = if is_cursor {
+            &mut self.cursor_upload_spec
+        } else {
+            &mut self.src_upload_spec
+        };
+        let wanted = UploadSpec {
+            internal,
+            width: p.width as i32,
+            height: p.height as i32,
+        };
         let gl = &self.gl;
         // SAFETY: GL calls on the current context; the mapping covers every row read.
         unsafe {
             (gl.bind_texture)(GL_TEXTURE_2D, tex);
             (gl.pixel_storei)(GL_UNPACK_ALIGNMENT, 4);
             (gl.pixel_storei)(GL_UNPACK_ROW_LENGTH, (p.pitch / bpp) as i32);
-            (gl.tex_image_2d)(
-                GL_TEXTURE_2D,
-                0,
-                internal,
-                p.width as i32,
-                p.height as i32,
-                0,
-                GL_RGBA,
-                kind,
-                (map as *const u8).add(p.offset as usize) as *const c_void,
-            );
+            let pixels = (map as *const u8).add(p.offset as usize) as *const c_void;
+            if *spec_slot == Some(wanted) {
+                (gl.tex_sub_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    0,
+                    0,
+                    wanted.width,
+                    wanted.height,
+                    GL_RGBA,
+                    kind,
+                    pixels,
+                );
+            } else {
+                (gl.tex_image_2d)(
+                    GL_TEXTURE_2D,
+                    0,
+                    internal,
+                    wanted.width,
+                    wanted.height,
+                    0,
+                    GL_RGBA,
+                    kind,
+                    pixels,
+                );
+                *spec_slot = Some(wanted);
+            }
             (gl.pixel_storei)(GL_UNPACK_ROW_LENGTH, 0);
             (gl.bind_texture)(GL_TEXTURE_2D, 0);
         }
@@ -375,6 +553,12 @@ impl GlState {
         }
         let img = self.import(p, fd)?;
         if let Some(evicted) = self.primary_cache.insert(key, img) {
+            if self.bound_img_2d == Some(evicted) {
+                self.bound_img_2d = None;
+            }
+            if self.bound_img_ext == Some(evicted) {
+                self.bound_img_ext = None;
+            }
             unsafe { (self.gl.egl_destroy_image)(self.display, evicted) };
         }
         Ok(img)
@@ -384,7 +568,7 @@ impl GlState {
     pub(super) fn draw(
         &mut self,
         frame: &Frame,
-        fds: &[OwnedFd],
+        fds: &FrameFds,
         target: u32,
         (w, h): (i32, i32),
         settings: &Settings,
@@ -401,7 +585,7 @@ impl GlState {
                     {
                         Some((p, Some((img, true)), false))
                     } else {
-                        let bgr = self.upload(&p, fd.as_raw_fd(), self.src_tex)?;
+                        let bgr = self.upload(&p, fd.as_raw_fd(), false)?;
                         Some((p, None, bgr))
                     }
                 } else {
@@ -419,7 +603,7 @@ impl GlState {
                     .map(|(_, _, bgr)| bgr);
                 match loaded {
                     Some(bgr) => Some((c, bgr)),
-                    None => match self.upload(&c, fd.as_raw_fd(), self.cursor_tex) {
+                    None => match self.upload(&c, fd.as_raw_fd(), true) {
                         Ok(bgr) => {
                             self.cursor_loaded = Some((c.fb_id, c.inode, bgr));
                             Some((c, bgr))
@@ -434,6 +618,10 @@ impl GlState {
             }
             _ => None,
         };
+        let cal = HdrCalibrationUniforms::from_nits(settings.min_nits, settings.max_nits);
+        if primary.is_some() && (settings.map || settings.sdr) {
+            self.sync_bt2446a_lut(cal);
+        }
         let gl = &self.gl;
         // SAFETY: GL calls on the current context; cached images remain owned by `primary_cache`.
         unsafe {
@@ -445,10 +633,13 @@ impl GlState {
                 target,
                 0,
             );
-            let status = (gl.check_framebuffer_status)(GL_FRAMEBUFFER);
-            if status != GL_FRAMEBUFFER_COMPLETE {
-                (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
-                return Err(format!("framebuffer incomplete: 0x{status:x}"));
+            if !self.validated_targets.contains(target, w, h) {
+                let status = (gl.check_framebuffer_status)(GL_FRAMEBUFFER);
+                if status != GL_FRAMEBUFFER_COMPLETE {
+                    (gl.bind_framebuffer)(GL_FRAMEBUFFER, 0);
+                    return Err(format!("framebuffer incomplete: 0x{status:x}"));
+                }
+                self.validated_targets.insert(target, w, h);
             }
             (gl.viewport)(0, 0, w, h);
             (gl.disable)(GL_BLEND);
@@ -481,7 +672,18 @@ impl GlState {
                     (gl.active_texture)(GL_TEXTURE0);
                     (gl.bind_texture)(tex_target, tex_id);
                     if let Some((img, _)) = img_opt {
-                        (gl.image_target_texture)(tex_target, img);
+                        let bound = if is_ext {
+                            &mut self.bound_img_ext
+                        } else {
+                            &mut self.bound_img_2d
+                        };
+                        if *bound != Some(img) {
+                            (gl.image_target_texture)(tex_target, img);
+                            *bound = Some(img);
+                            if !is_ext {
+                                self.src_upload_spec = None;
+                            }
+                        }
                     }
                     (gl.uniform1i)(u.src, 0);
                     (gl.uniform1i)(u.src_bgr, i32::from(bgr));
@@ -492,7 +694,6 @@ impl GlState {
                         Some((c, bgr)) => {
                             (gl.active_texture)(GL_TEXTURE1);
                             (gl.bind_texture)(GL_TEXTURE_2D, self.cursor_tex);
-                            (gl.active_texture)(GL_TEXTURE0);
                             (gl.uniform1i)(u.cursor_bgr, i32::from(bgr));
                             let (mw, mh) = (frame.mode_w.max(1) as f32, frame.mode_h.max(1) as f32);
                             (gl.uniform1i)(u.has_cursor, 1);
@@ -510,13 +711,30 @@ impl GlState {
                         }
                         None => (gl.uniform1i)(u.has_cursor, 0),
                     }
+                    (gl.active_texture)(GL_TEXTURE2);
+                    (gl.bind_texture)(GL_TEXTURE_2D, self.bt2446a_lut_tex);
+                    (gl.uniform1i)(u.bt2446a_lut, 2);
+                    (gl.active_texture)(GL_TEXTURE3);
+                    (gl.bind_texture)(GL_TEXTURE_2D, self.headset_lut_tex);
+                    (gl.uniform1i)(u.headset_lut, 3);
+                    (gl.active_texture)(GL_TEXTURE0);
                     (gl.uniform1i)(u.map, i32::from(settings.map));
                     (gl.uniform1i)(u.sdr, i32::from(settings.sdr));
-                    (gl.uniform1f)(u.min_nits, settings.min_nits);
-                    (gl.uniform1f)(u.max_nits, settings.max_nits);
+                    (gl.uniform1i)(u.use_lut, 1);
+                    (gl.uniform1f)(u.lo, cal.lo);
+                    (gl.uniform1f)(u.hi, cal.hi);
+                    (gl.uniform1f)(u.inv_span, cal.inv_span);
+                    (gl.uniform1f)(u.phdr, cal.phdr);
+                    (gl.uniform1f)(u.psdr, cal.psdr);
+                    (gl.uniform1f)(u.inv_log_phdr, cal.inv_log_phdr);
+                    (gl.uniform1f)(u.w, cal.w);
                     (gl.bind_vertex_array)(self.vao);
                     (gl.draw_arrays)(GL_TRIANGLES, 0, 3);
                     (gl.bind_vertex_array)(0);
+                    (gl.active_texture)(GL_TEXTURE3);
+                    (gl.bind_texture)(GL_TEXTURE_2D, 0);
+                    (gl.active_texture)(GL_TEXTURE2);
+                    (gl.bind_texture)(GL_TEXTURE_2D, 0);
                     (gl.active_texture)(GL_TEXTURE1);
                     (gl.bind_texture)(GL_TEXTURE_2D, 0);
                     (gl.active_texture)(GL_TEXTURE0);
@@ -542,8 +760,14 @@ impl GlState {
             }
             (gl.delete_vertex_arrays)(1, &self.vao);
             (gl.delete_framebuffers)(1, &self.fbo);
-            let tex = [self.src_tex, self.cursor_tex, self.src_ext_tex];
-            (gl.delete_textures)(3, tex.as_ptr());
+            let tex = [
+                self.src_tex,
+                self.cursor_tex,
+                self.src_ext_tex,
+                self.bt2446a_lut_tex,
+                self.headset_lut_tex,
+            ];
+            (gl.delete_textures)(5, tex.as_ptr());
         }
     }
 }

@@ -41,45 +41,158 @@ impl AsFd for Card {
 impl drm::Device for Card {}
 impl ControlDevice for Card {}
 
+#[derive(Clone, Copy, Default)]
+struct PlanePropIds {
+    fb_id: Option<property::Handle>,
+    crtc_id: Option<property::Handle>,
+    src_x: Option<property::Handle>,
+    src_y: Option<property::Handle>,
+    src_w: Option<property::Handle>,
+    src_h: Option<property::Handle>,
+    crtc_x: Option<property::Handle>,
+    crtc_y: Option<property::Handle>,
+    crtc_w: Option<property::Handle>,
+    crtc_h: Option<property::Handle>,
+    blend: Option<property::Handle>,
+}
+
+#[derive(Clone, Copy)]
+struct CachedPlane {
+    handle: plane::Handle,
+    props: PlanePropIds,
+}
+
+struct FrameFds {
+    slots: [Option<OwnedFd>; 2],
+    len: usize,
+}
+
+impl FrameFds {
+    fn new() -> Self {
+        Self {
+            slots: [None, None],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, fd: OwnedFd) {
+        if self.len < self.slots.len() {
+            self.slots[self.len] = Some(fd);
+            self.len += 1;
+        }
+    }
+
+    fn raw_fds(&self) -> ([RawFd; 2], usize) {
+        let mut raw = [0 as RawFd; 2];
+        for i in 0..self.len {
+            raw[i] = self.slots[i].as_ref().unwrap().as_raw_fd();
+        }
+        (raw, self.len)
+    }
+}
+
 struct Output {
     card: Card,
     path: String,
     connector: connector::Handle,
     crtc: crtc::Handle,
     mode: (u32, u32, u32),
-    primary: plane::Handle,
+    primary: CachedPlane,
     /// Cursor planes that can show on this CRTC.
-    cursors: Vec<plane::Handle>,
+    cursors: Vec<CachedPlane>,
     names: HashMap<property::Handle, String>,
     /// The kernel hid the buffer handles: no CAP_SYS_ADMIN.
     no_permission: bool,
 }
 
 impl Output {
+    fn prop_name(&mut self, id: property::Handle) -> Option<&str> {
+        if !self.names.contains_key(&id)
+            && let Ok(info) = self.card.get_property(id)
+        {
+            let name = info.name().to_string_lossy().into_owned();
+            self.names.insert(id, name);
+        }
+        self.names.get(&id).map(String::as_str)
+    }
+
+    /// Cold-path helper (startup / `--info` / `--check`) returning a name->value map.
     fn props<H: drm::control::ResourceHandle>(&mut self, h: H) -> HashMap<String, u64> {
         let Ok(set) = self.card.get_properties(h) else {
             return HashMap::new();
         };
         let mut out = HashMap::new();
-        for (id, val) in set.iter() {
-            if !self.names.contains_key(id)
-                && let Ok(info) = self.card.get_property(*id)
-            {
-                let name = info.name().to_string_lossy().into_owned();
-                self.names.insert(*id, name);
-            }
-            if let Some(name) = self.names.get(id) {
-                out.insert(name.clone(), *val);
+        for (&id, &val) in set.iter() {
+            if let Some(name) = self.prop_name(id) {
+                out.insert(name.to_owned(), val);
             }
         }
         out
     }
 
+    /// Resolve a plane's hot-path property IDs and `type` once at startup.
+    fn inspect_plane(&mut self, h: plane::Handle) -> (u64, PlanePropIds) {
+        let Ok(set) = self.card.get_properties(h) else {
+            return (u64::MAX, PlanePropIds::default());
+        };
+        let mut kind = u64::MAX;
+        let mut ids = PlanePropIds::default();
+        for (&id, &val) in set.iter() {
+            match self.prop_name(id) {
+                Some("type") => kind = val,
+                Some("FB_ID") => ids.fb_id = Some(id),
+                Some("CRTC_ID") => ids.crtc_id = Some(id),
+                Some("SRC_X") => ids.src_x = Some(id),
+                Some("SRC_Y") => ids.src_y = Some(id),
+                Some("SRC_W") => ids.src_w = Some(id),
+                Some("SRC_H") => ids.src_h = Some(id),
+                Some("CRTC_X") => ids.crtc_x = Some(id),
+                Some("CRTC_Y") => ids.crtc_y = Some(id),
+                Some("CRTC_W") => ids.crtc_w = Some(id),
+                Some("CRTC_H") => ids.crtc_h = Some(id),
+                Some("pixel blend mode") => ids.blend = Some(id),
+                _ => {}
+            }
+        }
+        (kind, ids)
+    }
+
     /// The plane's current buffer as a read-only DMA-BUF, with its layout and placement.
-    fn export(&mut self, plane: plane::Handle) -> Option<(Plane, OwnedFd)> {
-        let props = self.props(plane);
-        let fb_id = *props.get("FB_ID")? as u32;
-        let crtc_id = props.get("CRTC_ID").copied().unwrap_or(0) as u32;
+    fn export(&mut self, plane: CachedPlane) -> Option<(Plane, OwnedFd)> {
+        let set = self.card.get_properties(plane.handle).ok()?;
+        let p = plane.props;
+        let mut fb_id = None;
+        let mut crtc_id = 0u32;
+        let mut src = [0u32; 4];
+        let mut crtc = [0i32; 4];
+        let mut blend = 0u32;
+        for (&id, &val) in set.iter() {
+            let opt = Some(id);
+            if opt == p.fb_id {
+                fb_id = Some(val as u32);
+            } else if opt == p.crtc_id {
+                crtc_id = val as u32;
+            } else if opt == p.src_x {
+                src[0] = val as u32;
+            } else if opt == p.src_y {
+                src[1] = val as u32;
+            } else if opt == p.src_w {
+                src[2] = val as u32;
+            } else if opt == p.src_h {
+                src[3] = val as u32;
+            } else if opt == p.crtc_x {
+                crtc[0] = val as i64 as i32;
+            } else if opt == p.crtc_y {
+                crtc[1] = val as i64 as i32;
+            } else if opt == p.crtc_w {
+                crtc[2] = val as u32 as i32;
+            } else if opt == p.crtc_h {
+                crtc[3] = val as u32 as i32;
+            } else if opt == p.blend {
+                blend = val as u32;
+            }
+        }
+        let fb_id = fb_id?;
         if fb_id == 0 || crtc_id != u32::from(self.crtc) {
             return None;
         }
@@ -87,11 +200,15 @@ impl Output {
         let fb = self.card.get_planar_framebuffer(fb_handle).ok()?;
         let buffers = fb.buffers();
         let close = |card: &Card| {
-            let mut seen = Vec::new();
+            let mut seen = [None; 4];
+            let mut seen_len = 0usize;
             for b in buffers.into_iter().flatten() {
-                if !seen.contains(&b) {
+                if !seen[..seen_len].contains(&Some(b)) {
                     let _ = card.close_buffer(b);
-                    seen.push(b);
+                    if seen_len < seen.len() {
+                        seen[seen_len] = Some(b);
+                        seen_len += 1;
+                    }
                 }
             }
         };
@@ -110,7 +227,6 @@ impl Output {
         close(&self.card);
         let fd = exported.ok()?;
         let inode = inode_of(fd.as_raw_fd());
-        let get = |k: &str| props.get(k).copied().unwrap_or(0);
         let (w, h) = fb.size();
         let info = Plane {
             fb_id,
@@ -120,36 +236,27 @@ impl Output {
             modifier: fb.modifier().map_or(0, u64::from),
             pitch: fb.pitches()[0],
             offset: fb.offsets()[0],
-            src: [
-                get("SRC_X") as u32,
-                get("SRC_Y") as u32,
-                get("SRC_W") as u32,
-                get("SRC_H") as u32,
-            ],
-            crtc: [
-                get("CRTC_X") as i64 as i32,
-                get("CRTC_Y") as i64 as i32,
-                get("CRTC_W") as u32 as i32,
-                get("CRTC_H") as u32 as i32,
-            ],
-            blend: props.get("pixel blend mode").copied().unwrap_or(0) as u32,
+            src,
+            crtc,
+            blend,
             inode,
         };
         Some((info, fd))
     }
 
-    fn frame(&mut self) -> (Frame, Vec<OwnedFd>) {
+    fn frame(&mut self) -> (Frame, FrameFds) {
         let mut frame = Frame {
             mode_w: self.mode.0,
             mode_h: self.mode.1,
             ..Default::default()
         };
-        let mut fds = Vec::new();
+        let mut fds = FrameFds::new();
         if let Some((p, fd)) = self.export(self.primary) {
             frame.primary = Some(p);
             fds.push(fd);
         }
-        for c in self.cursors.clone() {
+        for i in 0..self.cursors.len() {
+            let c = self.cursors[i];
             if let Some((p, fd)) = self.export(c) {
                 frame.cursor = Some(p);
                 fds.push(fd);
@@ -209,7 +316,10 @@ fn find_output(name: &str) -> Result<Output, String> {
                 connector: c,
                 crtc,
                 mode,
-                primary: plane::Handle::from(std::num::NonZeroU32::new(1).unwrap()),
+                primary: CachedPlane {
+                    handle: plane::Handle::from(std::num::NonZeroU32::new(1).unwrap()),
+                    props: PlanePropIds::default(),
+                },
                 cursors: Vec::new(),
                 names: HashMap::new(),
                 no_permission: false,
@@ -224,20 +334,20 @@ fn find_output(name: &str) -> Result<Output, String> {
                 let Ok(pi) = out.card.get_plane(p) else {
                     continue;
                 };
-                let props = out.props(p);
-                let kind = props.get("type").copied().unwrap_or(u64::MAX);
+                let (kind, props) = out.inspect_plane(p);
                 let possible = crtc_index.is_some_and(|i| {
                     res.filter_crtcs(pi.possible_crtcs())
                         .contains(&res.crtcs()[i])
                 });
+                let cached = CachedPlane { handle: p, props };
                 if kind == PLANE_TYPE_PRIMARY && pi.crtc() == Some(crtc) {
-                    primary = Some(p);
+                    primary = Some(cached);
                 } else if kind == PLANE_TYPE_CURSOR && possible {
                     // The one on this CRTC first.
                     if pi.crtc() == Some(crtc) {
-                        out.cursors.insert(0, p);
+                        out.cursors.insert(0, cached);
                     } else {
-                        out.cursors.push(p);
+                        out.cursors.push(cached);
                     }
                 }
             }
@@ -357,7 +467,7 @@ fn print_info(o: &mut Output, name: &str) {
         None if o.no_permission => {
             // The layout is visible without the capability, only the handles are not.
             let fb = o
-                .props(primary)
+                .props(primary.handle)
                 .get("FB_ID")
                 .and_then(|&id| std::num::NonZeroU32::new(id as u32))
                 .and_then(|id| {
@@ -401,25 +511,32 @@ fn print_info(o: &mut Output, name: &str) {
     }
 }
 
+const CTRL_SPACE: usize =
+    unsafe { libc::CMSG_SPACE((2 * std::mem::size_of::<RawFd>()) as u32) } as usize;
+
+#[repr(C, align(8))]
+struct CtrlBuf([u8; CTRL_SPACE]);
+
 /// Send `frame` with its file descriptors as one message.
-fn send_frame(sock: RawFd, frame: &Frame, fds: &[OwnedFd]) -> std::io::Result<()> {
+fn send_frame(sock: RawFd, frame: &Frame, fds: &FrameFds) -> std::io::Result<()> {
     let bytes = frame.encode();
     let mut iov = libc::iovec {
         iov_base: bytes.as_ptr() as *mut libc::c_void,
         iov_len: bytes.len(),
     };
-    let raw: Vec<RawFd> = fds.iter().map(|f| f.as_raw_fd()).collect();
-    let fd_bytes = std::mem::size_of_val(raw.as_slice());
+    let (raw, raw_len) = fds.raw_fds();
+    let fd_bytes = raw_len * std::mem::size_of::<RawFd>();
     // SAFETY: CMSG_SPACE only computes a size.
     let space = unsafe { libc::CMSG_SPACE(fd_bytes as u32) } as usize;
-    let mut control = vec![0u8; space.max(1)];
+    let mut control = CtrlBuf([0u8; CTRL_SPACE]);
     let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
     msg.msg_iov = &mut iov;
     msg.msg_iovlen = 1;
-    if !raw.is_empty() {
-        msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
+    if raw_len > 0 {
+        debug_assert!(space <= control.0.len());
+        msg.msg_control = control.0.as_mut_ptr() as *mut libc::c_void;
         msg.msg_controllen = space as _;
-        // SAFETY: `control` is CMSG_SPACE bytes for `raw.len()` descriptors.
+        // SAFETY: `control` is aligned and at least `space` bytes for `raw_len` descriptors.
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
             (*cmsg).cmsg_level = libc::SOL_SOCKET;

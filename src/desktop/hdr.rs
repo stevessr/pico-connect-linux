@@ -254,6 +254,82 @@ pub fn sdr_for_headset(nits: [f64; 3], cal: DesktopHdr) -> [f64; 3] {
 
 // ---- GPU version -----------------------------------------------------------------------------
 
+/// Entries in each 1D `GL_R32F` LUT texture (`u_bt2446a_lut`, `u_headset_lut`).
+pub const HDR_LUT_SIZE: usize = 1024;
+
+/// Calibration-dependent constants hoisted out of the per-pixel fragment shader.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HdrCalibrationUniforms {
+    pub lo: f32,
+    pub hi: f32,
+    pub inv_span: f32,
+    pub phdr: f32,
+    pub psdr: f32,
+    pub inv_log_phdr: f32,
+    pub w: f32,
+}
+
+impl HdrCalibrationUniforms {
+    pub fn from_nits(min_nits: f32, max_nits: f32) -> Self {
+        let cal = DesktopHdr {
+            min_nits,
+            max_nits,
+            ..Default::default()
+        }
+        .sanitized();
+        let lo = f64::from(cal.min_nits);
+        let hi = f64::from(cal.max_nits);
+        let span = (hi - lo).max(10.0);
+        const OUT_MAX: f64 = 100.0;
+        let phdr = 1.0 + 32.0 * (hi / 10_000.0).powf(1.0 / 2.4);
+        let psdr = 1.0 + 32.0 * (OUT_MAX / 10_000.0).powf(1.0 / 2.4);
+        let e = ((hi - OUT_MAX) / (OUT_MAX * 0.6)).clamp(0.0, 1.0);
+        let w = e * e * (3.0 - 2.0 * e);
+        Self {
+            lo: lo as f32,
+            hi: hi as f32,
+            inv_span: (1.0 / span) as f32,
+            phdr: phdr as f32,
+            psdr: psdr as f32,
+            inv_log_phdr: (1.0 / phdr.ln()) as f32,
+            w: w as f32,
+        }
+    }
+}
+
+/// Populate the 1D `GL_R32F` BT.2446A LUT over normalized `x_lin in [0, 1]` for `(min_nits, max_nits)`.
+pub fn fill_bt2446a_lut(min_nits: f32, max_nits: f32, out: &mut [f32; HDR_LUT_SIZE]) {
+    let cal = DesktopHdr {
+        min_nits,
+        max_nits,
+        ..Default::default()
+    }
+    .sanitized();
+    let lo = f64::from(cal.min_nits);
+    let hi = f64::from(cal.max_nits);
+    let span = (hi - lo).max(10.0);
+    let last = (HDR_LUT_SIZE - 1) as f64;
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = if i == 0 {
+            0.0
+        } else {
+            let x_lin = i as f64 / last;
+            bt2446a_map(lo + x_lin * span, lo, hi) as f32
+        };
+    }
+}
+
+/// Populate the static 1D `GL_R32F` inverse headset-curve LUT over `level in [HEADSET_CURVE[0], 1.0]`.
+pub fn fill_headset_input_lut(out: &mut [f32; HDR_LUT_SIZE]) {
+    let knee = HEADSET_CURVE[0];
+    let span = 1.0 - knee;
+    let last = (HDR_LUT_SIZE - 1) as f64;
+    for (i, slot) in out.iter_mut().enumerate() {
+        let level = knee + span * (i as f64 / last);
+        *slot = headset_input_for(level) as f32;
+    }
+}
+
 /// Fullscreen triangle; `v_uv` runs top to bottom like the source rows.
 pub const VERTEX_SHADER: &str = r#"
 out vec2 v_uv;
@@ -283,6 +359,7 @@ pub fn fragment_shader_external(es3: bool) -> String {
 /// of the context.
 pub fn fragment_shader() -> String {
     let (pq0, pq1) = curve_pq_range();
+    let inv_knee_span = 1.0 / (1.0 - HEADSET_CURVE[0]);
     let curve = HEADSET_CURVE
         .iter()
         .map(|v| format!("{v:.6}"))
@@ -292,6 +369,8 @@ pub fn fragment_shader() -> String {
         r#"
 uniform sampler2D u_src;
 uniform sampler2D u_cursor;
+uniform sampler2D u_bt2446a_lut;
+uniform sampler2D u_headset_lut;
 uniform int u_src_bgr;
 uniform int u_cursor_bgr;
 uniform vec4 u_src_rect;
@@ -301,8 +380,14 @@ uniform vec4 u_cursor_src;
 uniform int u_cursor_premult;
 uniform int u_map;
 uniform int u_sdr;
-uniform float u_min_nits;
-uniform float u_max_nits;
+uniform int u_use_lut;
+uniform float u_lo;
+uniform float u_hi;
+uniform float u_inv_span;
+uniform float u_phdr;
+uniform float u_psdr;
+uniform float u_inv_log_phdr;
+uniform float u_w;
 in vec2 v_uv;
 out vec4 o_color;
 
@@ -311,6 +396,8 @@ const float M2 = 78.84375;
 const float C1 = 0.8359375;
 const float C2 = 18.8515625;
 const float C3 = 18.6875;
+const int LUT_SIZE = {lut_size};
+const float INV_KNEE_SPAN = {inv_knee_span:.9};
 const float CURVE[{n}] = float[{n}]({curve});
 const float PQ0 = {pq0:.9};
 const float PQ1 = {pq1:.9};
@@ -324,7 +411,8 @@ vec3 pq_eotf(vec3 e) {{
 }}
 
 float pq_eotf1(float e) {{
-    return pq_eotf(vec3(e)).r;
+    float p = pow(clamp(e, 0.0, 1.0), 1.0 / M2);
+    return 10000.0 * pow(max(p - C1, 0.0) / max(C2 - C3 * p, 1e-6), 1.0 / M1);
 }}
 
 vec3 pq_oetf(vec3 n) {{
@@ -332,15 +420,23 @@ vec3 pq_oetf(vec3 n) {{
     return pow((C1 + C2 * y) / (1.0 + C3 * y), vec3(M2));
 }}
 
-float bt2446a(float sig, float lo, float hi) {{
-    float span = max(hi - lo, 10.0);
-    if (sig <= lo) return 0.0;
-    float x_lin = clamp((sig - lo) / span, 0.0, 1.0);
-    if (hi <= 100.0) return x_lin;
-    float phdr = 1.0 + 32.0 * pow(hi / 10000.0, 1.0 / 2.4);
-    float psdr = 1.0 + 32.0 * pow(100.0 / 10000.0, 1.0 / 2.4);
+float sample_lut_1d(sampler2D lut, float u) {{
+    float pos = clamp(u, 0.0, 1.0) * float(LUT_SIZE - 1);
+    int i0 = clamp(int(pos), 0, LUT_SIZE - 1);
+    int i1 = min(i0 + 1, LUT_SIZE - 1);
+    float f = pos - float(i0);
+    return mix(texelFetch(lut, ivec2(i0, 0), 0).r, texelFetch(lut, ivec2(i1, 0), 0).r, f);
+}}
+
+float bt2446a(float sig) {{
+    if (sig <= u_lo) return 0.0;
+    float x_lin = clamp((sig - u_lo) * u_inv_span, 0.0, 1.0);
+    if (u_use_lut != 0) {{
+        return sample_lut_1d(u_bt2446a_lut, x_lin);
+    }}
+    if (u_hi <= 100.0) return x_lin;
     float x = pow(x_lin, 1.0 / 2.4);
-    x = log(1.0 + (phdr - 1.0) * x) / log(phdr);
+    x = log(1.0 + (u_phdr - 1.0) * x) * u_inv_log_phdr;
     if (x <= 0.7399) {{
         x = 1.0770 * x;
     }} else if (x < 0.9909) {{
@@ -348,14 +444,16 @@ float bt2446a(float sig, float lo, float hi) {{
     }} else {{
         x = 0.5 * x + 0.5;
     }}
-    x = (pow(psdr, x) - 1.0) / (psdr - 1.0);
+    x = (pow(u_psdr, x) - 1.0) / (u_psdr - 1.0);
     float y_hdr = clamp(pow(max(x, 0.0), 2.4), 0.0, 1.0);
-    float w = smoothstep(100.0, 160.0, hi);
-    return mix(x_lin, y_hdr, w);
+    return mix(x_lin, y_hdr, u_w);
 }}
 
 float headset_input(float level) {{
     if (level <= CURVE[0]) return level * WHITE;
+    if (u_use_lut != 0) {{
+        return sample_lut_1d(u_headset_lut, (level - CURVE[0]) * INV_KNEE_SPAN);
+    }}
     for (int i = 0; i < {segments}; i++) {{
         if (level <= CURVE[i + 1]) {{
             float t = (level - CURVE[i]) / max(CURVE[i + 1] - CURVE[i], 1e-6);
@@ -368,11 +466,9 @@ float headset_input(float level) {{
 // What the panel should show: linear BT.2020, MaxRGB at most 1 (`panel_target`).
 vec3 panel_target(vec3 signal) {{
     vec3 nits = pq_eotf(signal);
-    float lo = clamp(u_min_nits, 0.0, 990.0);
-    float hi = max(clamp(u_max_nits, 10.0, 1000.0), lo + 10.0);
     float sig = max(max(nits.r, nits.g), nits.b);
-    if (sig <= lo + 1e-5) return vec3(0.0);
-    return nits * (bt2446a(sig, lo, hi) / sig);
+    if (sig <= u_lo + 1e-5) return vec3(0.0);
+    return nits * (bt2446a(sig) / sig);
 }}
 
 // SDR output (`sdr_for_headset`): BT.2020 -> BT.709 with a luminance-keeping gamut clip, then
@@ -418,6 +514,7 @@ void main() {{
     o_color = vec4(rgb, 1.0);
 }}
 "#,
+        lut_size = HDR_LUT_SIZE,
         n = HEADSET_CURVE.len(),
         segments = HEADSET_CURVE.len() - 1,
         white = HEADSET_WHITE_NITS,
@@ -574,8 +671,140 @@ mod tests {
         assert!(es3.starts_with("#extension GL_OES_EGL_image_external_essl3 : require\n"));
         assert!(es3.contains("uniform samplerExternalOES u_src;"));
         assert!(!es3.contains("uniform sampler2D u_src;"));
+        assert!(es3.contains("uniform sampler2D u_bt2446a_lut;"));
+        assert!(es3.contains("uniform sampler2D u_headset_lut;"));
         let gl = fragment_shader_external(false);
         assert!(gl.starts_with("#extension GL_OES_EGL_image_external : require\n"));
         assert!(gl.contains("uniform samplerExternalOES u_src;"));
+    }
+
+    fn sample_lut_1d(lut: &[f32; HDR_LUT_SIZE], u: f64) -> f64 {
+        let pos = u.clamp(0.0, 1.0) * (HDR_LUT_SIZE - 1) as f64;
+        let i0 = (pos as usize).min(HDR_LUT_SIZE - 1);
+        let i1 = (i0 + 1).min(HDR_LUT_SIZE - 1);
+        let f = pos - i0 as f64;
+        let a = f64::from(lut[i0]);
+        let b = f64::from(lut[i1]);
+        a + (b - a) * f
+    }
+
+    #[test]
+    fn bt2446a_and_headset_luts_match_analytic_within_tolerance() {
+        let mut headset_lut = [0.0f32; HDR_LUT_SIZE];
+        fill_headset_input_lut(&mut headset_lut);
+
+        let inv_knee_span = 1.0 / (1.0 - HEADSET_CURVE[0]);
+        let headset_input_lut = |level: f64| -> f64 {
+            let level = level.clamp(0.0, 1.0);
+            if level <= HEADSET_CURVE[0] {
+                level * HEADSET_WHITE_NITS
+            } else {
+                sample_lut_1d(&headset_lut, (level - HEADSET_CURVE[0]) * inv_knee_span)
+            }
+        };
+
+        // Dense check of inverse headset LUT -> headset_response round-trip accuracy.
+        for i in 0..=4096 {
+            let level = i as f64 / 4096.0;
+            let shown = headset_response(headset_input_lut(level));
+            assert!(
+                (shown - level).abs() < 3e-4,
+                "headset LUT error at level={level:.6}: shown={shown:.6}"
+            );
+        }
+
+        // Dense check of BT.2446A LUT across multiple calibrations, plus full headset mapping.
+        let mut bt_lut = [0.0f32; HDR_LUT_SIZE];
+        for (min_nits, max_nits) in [
+            (0.0f32, 80.0f32),
+            (0.0, 100.0),
+            (0.0, 130.0),
+            (0.0, 210.0),
+            (5.0, 300.0),
+            (0.0, 320.0),
+            (10.0, 500.0),
+            (0.0, 1000.0),
+        ] {
+            let u = HdrCalibrationUniforms::from_nits(min_nits, max_nits);
+            fill_bt2446a_lut(min_nits, max_nits, &mut bt_lut);
+            let lo = f64::from(u.lo);
+            let hi = f64::from(u.hi);
+            let span = (hi - lo).max(10.0);
+            for i in 0..=4096 {
+                let x_lin = i as f64 / 4096.0;
+                let sig = lo + x_lin * span;
+                let exact = bt2446a_map(sig, lo, hi);
+                let approx = sample_lut_1d(&bt_lut, ((sig - lo) * f64::from(u.inv_span)).clamp(0.0, 1.0));
+                assert!(
+                    (approx - exact).abs() < 1e-3,
+                    "bt2446a LUT mismatch for ({min_nits},{max_nits}) at x_lin={x_lin:.5}: approx={approx:.6} exact={exact:.6}"
+                );
+            }
+
+            let cal = DesktopHdr {
+                min_nits,
+                max_nits,
+                ..Default::default()
+            };
+            for nits in [
+                [1000.0, 600.0, 350.0],
+                [203.0, 121.8, 71.05],
+                [0.0, 0.0, 1000.0],
+                [1000.0, 0.0, 0.0],
+                [5.0, 80.0, 2.0],
+                [300.0, 300.0, 300.0],
+                [10_000.0, 10_000.0, 10_000.0],
+            ] {
+                let exact_target = panel_target(nits, cal);
+                let sig = nits[0].max(nits[1]).max(nits[2]);
+                let lut_target = if sig <= lo + 1e-5 {
+                    [0.0; 3]
+                } else {
+                    let x_lin = ((sig - lo) * f64::from(u.inv_span)).clamp(0.0, 1.0);
+                    let k = sample_lut_1d(&bt_lut, x_lin) / sig;
+                    nits.map(|c| c.max(0.0) * k)
+                };
+                let y = lut_target[0] * LUMA_2020[0]
+                    + lut_target[1] * LUMA_2020[1]
+                    + lut_target[2] * LUMA_2020[2];
+                let mapped = if y <= 1e-9 {
+                    [0.0; 3]
+                } else {
+                    let k = headset_input_lut(y.min(1.0)) / y;
+                    lut_target.map(|c| c * k)
+                };
+                let shown = headset(mapped);
+                for (s, t) in shown.iter().zip(exact_target) {
+                    assert!(
+                        (s - t).abs() < 1e-3,
+                        "cal=({min_nits},{max_nits}) nits={nits:?}: shown={shown:?}, target={exact_target:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shader_uses_hoisted_uniforms_scalar_pq_and_luts() {
+        let src = fragment_shader();
+        for needle in [
+            "uniform sampler2D u_bt2446a_lut;",
+            "uniform sampler2D u_headset_lut;",
+            "uniform int u_use_lut;",
+            "uniform float u_lo;",
+            "uniform float u_hi;",
+            "uniform float u_inv_span;",
+            "uniform float u_phdr;",
+            "uniform float u_psdr;",
+            "uniform float u_inv_log_phdr;",
+            "uniform float u_w;",
+            "texelFetch(lut, ivec2(i0, 0), 0).r",
+        ] {
+            assert!(src.contains(needle), "missing {needle}");
+        }
+        assert!(
+            !src.contains("pq_eotf(vec3(e)).r"),
+            "pq_eotf1 must be scalar"
+        );
     }
 }

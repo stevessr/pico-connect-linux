@@ -6,6 +6,47 @@ use crate::desktop::kms_wire::{FRAME_LEN, Frame, REQUEST_FRAME};
 
 // ---- The privileged helper ---------------------------------------------------------------------
 
+const CTRL_SPACE: usize =
+    unsafe { libc::CMSG_SPACE((2 * std::mem::size_of::<RawFd>()) as u32) } as usize;
+
+#[repr(C, align(8))]
+struct CtrlBuf([u8; CTRL_SPACE]);
+
+/// Fixed-capacity stack container for the up to 2 DMA-BUFs (`primary`, `cursor`) per frame.
+pub(super) struct FrameFds {
+    slots: [Option<OwnedFd>; 2],
+    len: usize,
+}
+
+impl FrameFds {
+    pub(super) fn new() -> Self {
+        Self {
+            slots: [None, None],
+            len: 0,
+        }
+    }
+
+    pub(super) fn push(&mut self, fd: OwnedFd) -> bool {
+        if self.len < self.slots.len() {
+            self.slots[self.len] = Some(fd);
+            self.len += 1;
+            true
+        } else {
+            drop(fd);
+            false
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = &OwnedFd> {
+        self.slots[..self.len].iter().filter_map(|o| o.as_ref())
+    }
+}
+
 pub(super) struct Helper {
     child: Child,
     sock: OwnedFd,
@@ -51,7 +92,7 @@ impl Helper {
     }
 
     /// The current planes and their DMA-BUFs.
-    pub(super) fn frame(&self) -> Result<(Frame, Vec<OwnedFd>), String> {
+    pub(super) fn frame(&self) -> Result<(Frame, FrameFds), String> {
         let sock = self.sock.as_raw_fd();
         // SAFETY: one byte from a live buffer.
         if unsafe {
@@ -65,25 +106,24 @@ impl Helper {
         {
             return Err(format!("pico-kms-fd: {}", std::io::Error::last_os_error()));
         }
-        let mut buf = vec![0u8; FRAME_LEN + 16];
+        let mut buf = [0u8; FRAME_LEN + 16];
         let mut iov = libc::iovec {
             iov_base: buf.as_mut_ptr() as *mut c_void,
             iov_len: buf.len(),
         };
-        // SAFETY: CMSG_SPACE only computes a size.
-        let space = unsafe { libc::CMSG_SPACE((2 * std::mem::size_of::<RawFd>()) as u32) } as usize;
-        let mut control = vec![0u8; space];
+        let mut control = CtrlBuf([0u8; CTRL_SPACE]);
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
-        msg.msg_control = control.as_mut_ptr() as *mut c_void;
-        msg.msg_controllen = space as _;
+        msg.msg_control = control.0.as_mut_ptr() as *mut c_void;
+        msg.msg_controllen = control.0.len() as _;
         // SAFETY: `msg` points at live buffers.
         let n = unsafe { libc::recvmsg(sock, &mut msg, libc::MSG_CMSG_CLOEXEC) };
         if n <= 0 {
             return Err("pico-kms-fd ended (is it allowed to read scanout buffers?)".into());
         }
-        let mut fds = Vec::new();
+        let mut fds = FrameFds::new();
+        let mut total_fds = 0usize;
         // SAFETY: walking the control messages the kernel wrote.
         unsafe {
             let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
@@ -92,17 +132,18 @@ impl Helper {
                     let len = (*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
                     let data = libc::CMSG_DATA(cmsg) as *const RawFd;
                     for i in 0..len / std::mem::size_of::<RawFd>() {
-                        fds.push(OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i))));
+                        let fd = OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i)));
+                        fds.push(fd);
+                        total_fds += 1;
                     }
                 }
                 cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
             }
         }
         let frame = Frame::decode(&buf[..n as usize]).ok_or("bad message from pico-kms-fd")?;
-        if fds.len() != frame.fd_count() {
+        if total_fds != frame.fd_count() {
             return Err(format!(
-                "pico-kms-fd sent {} buffers for {}",
-                fds.len(),
+                "pico-kms-fd sent {total_fds} buffers for {}",
                 frame.fd_count()
             ));
         }
