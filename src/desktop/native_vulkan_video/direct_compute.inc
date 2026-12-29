@@ -723,26 +723,58 @@ static int encode_direct_dmabuf(PicoVkVideo *s, unsigned num_planes,
 
     VkSemaphore sig_sems[2] = {vkf->sem[0], multiplane ? VK_NULL_HANDLE : vkf->sem[1]};
     uint32_t nsig = multiplane ? 1u : 2u;
-    VkTimelineSemaphoreSubmitInfo tl_info = {
-        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
-        .waitSemaphoreValueCount = nwait,
-        .pWaitSemaphoreValues = nwait ? wait_vals : NULL,
-        .signalSemaphoreValueCount = nsig,
-        .pSignalSemaphoreValues = sig_sem_val,
-    };
-    VkSubmitInfo sub = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-        .pNext = &tl_info,
-        .waitSemaphoreCount = nwait,
-        .pWaitSemaphores = nwait ? wait_sems : NULL,
-        .pWaitDstStageMask = nwait ? wait_stages : NULL,
-        .commandBufferCount = 1,
-        .pCommandBuffers = &cb,
-        .signalSemaphoreCount = nsig,
-        .pSignalSemaphores = sig_sems,
-    };
+    VkResult vrc;
     lock_vk_queue(hwdev, dc->queue_family, 0);
-    VkResult vrc = dc->queue_submit(dc->queue, 1, &sub, dc->fences[slot]);
+    if (dc->queue_submit2) {
+        VkSemaphoreSubmitInfo w2[3] = {0};
+        for (uint32_t i = 0; i < nwait; i++) {
+            w2[i].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+            w2[i].semaphore = wait_sems[i];
+            w2[i].value = wait_vals[i];
+            w2[i].stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        }
+        VkSemaphoreSubmitInfo s2[2] = {0};
+        for (uint32_t i = 0; i < nsig; i++) {
+            s2[i].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+            s2[i].semaphore = sig_sems[i];
+            s2[i].value = sig_sem_val[i];
+            s2[i].stageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+        }
+        VkCommandBufferSubmitInfo cbi = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+            .commandBuffer = cb,
+        };
+        VkSubmitInfo2 sub2 = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+            .waitSemaphoreInfoCount = nwait,
+            .pWaitSemaphoreInfos = nwait ? w2 : NULL,
+            .commandBufferInfoCount = 1,
+            .pCommandBufferInfos = &cbi,
+            .signalSemaphoreInfoCount = nsig,
+            .pSignalSemaphoreInfos = s2,
+        };
+        vrc = dc->queue_submit2(dc->queue, 1, &sub2, dc->fences[slot]);
+    } else {
+        VkTimelineSemaphoreSubmitInfo tl_info = {
+            .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+            .waitSemaphoreValueCount = nwait,
+            .pWaitSemaphoreValues = nwait ? wait_vals : NULL,
+            .signalSemaphoreValueCount = nsig,
+            .pSignalSemaphoreValues = sig_sem_val,
+        };
+        VkSubmitInfo sub = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .pNext = &tl_info,
+            .waitSemaphoreCount = nwait,
+            .pWaitSemaphores = nwait ? wait_sems : NULL,
+            .pWaitDstStageMask = nwait ? wait_stages : NULL,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &cb,
+            .signalSemaphoreCount = nsig,
+            .pSignalSemaphores = sig_sems,
+        };
+        vrc = dc->queue_submit(dc->queue, 1, &sub, dc->fences[slot]);
+    }
     unlock_vk_queue(hwdev, dc->queue_family, 0);
     if (vrc != VK_SUCCESS) {
         if (vkfctx->unlock_frame) vkfctx->unlock_frame(fctx, vkf);

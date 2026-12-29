@@ -162,8 +162,8 @@ struct AdaConverter {
     void* kernel = nullptr;
     void* affine_kernel = nullptr;
     void* scale_kernel = nullptr;
-    void* stream = nullptr;
-    DevicePtr staging = 0;
+    void* streams[2]{};
+    DevicePtr staging[2]{};
     size_t capacity = 0;
     bool attempted = false;
     bool available = false;
@@ -230,7 +230,7 @@ struct AdaConverter {
 
     void clear_graph_slot(uint32_t slot) {
         if (slot >= 2) return;
-        if ((graph_exec[slot] || graph[slot]) && stream && stream_sync) stream_sync(stream);
+        if ((graph_exec[slot] || graph[slot]) && streams[slot] && stream_sync) stream_sync(streams[slot]);
         if (graph_exec[slot] && exec_destroy) exec_destroy(graph_exec[slot]);
         if (graph[slot] && graph_destroy) graph_destroy(graph[slot]);
         graph_exec[slot] = nullptr;
@@ -242,15 +242,18 @@ struct AdaConverter {
         clear_graph_slot(1);
     }
     void disable_graph() {
-        if (stream && stream_sync) stream_sync(stream);
+        for (uint32_t i = 0; i < 2; ++i) {
+            if (streams[i] && stream_sync) stream_sync(streams[i]);
+        }
         htod_pending[0] = htod_pending[1] = false;
         clear_graph();
         graph_enabled = false;
     }
     void release_graph() {
-        if ((pinned[0] || pinned[1] || graph_exec[0] || graph_exec[1] || graph[0] || graph[1]) &&
-            stream && stream_sync) {
-            stream_sync(stream);
+        if (pinned[0] || pinned[1] || graph_exec[0] || graph_exec[1] || graph[0] || graph[1]) {
+            for (uint32_t i = 0; i < 2; ++i) {
+                if (streams[i] && stream_sync) stream_sync(streams[i]);
+            }
         }
         htod_pending[0] = htod_pending[1] = false;
         clear_graph();
@@ -297,12 +300,13 @@ struct AdaConverter {
     // graph failed, surface state cannot be trusted; 1: launched asynchronously.
     int run_graph(const uint8_t* pixels, size_t bytes, const GraphKey& key, uint32_t slot, bool wc_src) {
         if (!graph_enabled || slot >= 2 || !pinned[slot] || bytes != pinned_bytes) return 0;
+        void* s = streams[slot];
         if (!graph_exec[slot] || !graph_key_valid[slot] || !(graph_key[slot] == key)) {
-            if (stream_sync(stream) != 0) return -1;
-            htod_pending[0] = htod_pending[1] = false;
+            if (stream_sync(s) != 0) return -1;
+            htod_pending[slot] = false;
             clear_graph_slot(slot);
-            if (begin_capture(stream, 2) != 0) { disable_graph(); return 0; } // RELAXED
-            const Result uploaded = upload_async(key.input, pinned[slot], bytes, stream);
+            if (begin_capture(s, 2) != 0) { disable_graph(); return 0; } // RELAXED
+            const Result uploaded = upload_async(key.input, pinned[slot], bytes, s);
             auto input = key.input, output = key.output;
             auto uv_dst = key.output + uint64_t(key.h) * key.dp;
             auto w = key.w, coded = key.coded, h = key.h, sp = key.sp, dp = key.dp, rgb = key.rgb, inv = key.inv;
@@ -311,9 +315,9 @@ struct AdaConverter {
             void* aff_args[] = {&input, &output, &w, &coded, &h, &sp, &dp, &rgb, &inv, &origin, &dx, &dy};
             const Result launched = uploaded == 0 ? launch(
                 key.vector ? kernel : affine_kernel,
-                (coded + 127) / 128, (h + 7) / 8, 1, 32, 4, 1, 0, stream,
+                (coded + 127) / 128, (h + 7) / 8, 1, 32, 4, 1, 0, s,
                 key.vector ? vec_args : aff_args, nullptr) : uploaded;
-            const Result ended = end_capture(stream, &graph[slot]);
+            const Result ended = end_capture(s, &graph[slot]);
             if (ended != 0) {
                 // EndCapture errors can indicate an invalidated capture;
                 // never submit direct work to a stream of uncertain state.
@@ -332,15 +336,15 @@ struct AdaConverter {
         } else {
             std::memcpy(pinned[slot], pixels, bytes);
         }
-        if (graph_launch(graph_exec[slot], stream) != 0) return -1;
-        if (event_record(htod_done[slot], stream) != 0) return -1;
+        if (graph_launch(graph_exec[slot], s) != 0) return -1;
+        if (event_record(htod_done[slot], s) != 0) return -1;
         htod_pending[slot] = true;
-        if (event_record(ada_done[slot], stream) != 0) return -1;
+        if (event_record(ada_done[slot], s) != 0) return -1;
         ada_pending[slot].store(true, std::memory_order_release);
         return 1;
     }
 
-    // Prefer per-slot pinned HtoDAsync on `stream`, recording `htod_done[slot]`
+    // Prefer per-slot pinned HtoDAsync on `streams[slot]`, recording `htod_done[slot]`
     // immediately after the DMA copy so capture can return without waiting on PTX.
     bool upload_async_or_ready(uint32_t slot, DevicePtr dst, const uint8_t* pixels, size_t bytes, bool wc_src) {
         if (slot < 2 && pinned[slot] && upload_async && bytes <= pinned_bytes) {
@@ -350,20 +354,22 @@ struct AdaConverter {
             } else {
                 std::memcpy(pinned[slot], pixels, bytes);
             }
-            if (upload_async(dst, pinned[slot], bytes, stream) != 0) return false;
-            if (event_record(htod_done[slot], stream) != 0) return false;
+            if (upload_async(dst, pinned[slot], bytes, streams[slot]) != 0) return false;
+            if (event_record(htod_done[slot], streams[slot]) != 0) return false;
             htod_pending[slot] = true;
             return true;
         }
-        // Fallback when pinned host staging is unavailable: sync `stream` first so
-        // default-stream upload never overwrites `staging` while an earlier PTX reads it.
-        if (stream_sync(stream) != 0) return false;
-        htod_pending[0] = htod_pending[1] = false;
+        // Fallback when pinned host staging is unavailable: sync `streams[slot]` first so
+        // default-stream upload never overwrites `staging[slot]` while an earlier PTX reads it.
+        if (stream_sync(streams[slot]) != 0) return false;
+        htod_pending[slot] = false;
         return upload_ready(dst, pixels, bytes);
     }
 
     void release() {
-        if (stream && stream_sync) stream_sync(stream);
+        for (uint32_t i = 0; i < 2; ++i) {
+            if (streams[i] && stream_sync) stream_sync(streams[i]);
+        }
         release_graph();
         for (uint32_t i = 0; i < 2; ++i) {
             if (htod_done[i] && event_destroy) event_destroy(htod_done[i]);
@@ -372,12 +378,14 @@ struct AdaConverter {
             ada_done[i] = nullptr;
             htod_pending[i] = false;
             ada_pending[i].store(false, std::memory_order_relaxed);
+            if (staging[i] && free_mem) free_mem(staging[i]);
+            staging[i] = 0;
+            if (streams[i] && stream_destroy) stream_destroy(streams[i]);
+            streams[i] = nullptr;
         }
-        if (staging && free_mem) free_mem(staging);
         if (module && unload) unload(module);
-        if (stream && stream_destroy) stream_destroy(stream);
-        staging = 0; module = nullptr; kernel = nullptr; affine_kernel = nullptr; scale_kernel = nullptr;
-        stream = nullptr; capacity = 0; available = false;
+        module = nullptr; kernel = nullptr; affine_kernel = nullptr; scale_kernel = nullptr;
+        capacity = 0; available = false;
     }
 
     bool init(void* lib, size_t bytes) {
@@ -408,14 +416,15 @@ struct AdaConverter {
             get_attr(&minor, 76, device) != 0 || major != 8 || minor != 9) return false;
         if (load(&module, kAdaPtx) != 0 || get_fn(&kernel, module, "pico_ada_rgb_to_nv12") != 0 ||
             get_fn(&affine_kernel, module, "pico_ada_affine_to_nv12") != 0 ||
-            get_fn(&scale_kernel, module, "pico_ada_scale_to_nv12") != 0 ||
-            stream_create(&stream, 1) != 0 || alloc(&staging, bytes) != 0) {
+            get_fn(&scale_kernel, module, "pico_ada_scale_to_nv12") != 0) {
             release();
             return false;
         }
         // CU_EVENT_DISABLE_TIMING = 0x02u; inherits context's BLOCKING_SYNC policy.
+        // Separate non-blocking streams + staging buffers let slot 0/1 overlap HtoD+PTX.
         for (uint32_t i = 0; i < 2; ++i) {
-            if (event_create(&htod_done[i], 0x02u) != 0 || event_create(&ada_done[i], 0x02u) != 0) {
+            if (stream_create(&streams[i], 1) != 0 || alloc(&staging[i], bytes) != 0 ||
+                event_create(&htod_done[i], 0x02u) != 0 || event_create(&ada_done[i], 0x02u) != 0) {
                 release();
                 return false;
             }
@@ -434,41 +443,44 @@ struct AdaConverter {
 
     bool run_vector(DevicePtr input, DevicePtr y_dst, DevicePtr uv_dst, uint32_t active_w,
                     uint32_t coded_w, uint32_t h, uint32_t src_pitch, uint32_t dst_pitch,
-                    uint32_t is_rgb, uint32_t invert_y, bool sync) {
+                    uint32_t is_rgb, uint32_t invert_y, bool sync, uint32_t slot = 0) {
+        void* s = streams[slot & 1u];
         void* args[] = {&input, &y_dst, &active_w, &coded_w, &h, &src_pitch,
                         &dst_pitch, &is_rgb, &invert_y, &uv_dst};
         const Result launched = launch(kernel,
-            (coded_w + 127) / 128, (h + 7) / 8, 1, 32, 4, 1, 0, stream, args, nullptr);
+            (coded_w + 127) / 128, (h + 7) / 8, 1, 32, 4, 1, 0, s, args, nullptr);
         if (launched != 0) return false;
-        return !sync || stream_sync(stream) == 0;
+        return !sync || stream_sync(s) == 0;
     }
 
     bool run(DevicePtr input, DevicePtr output, uint32_t active_w, uint32_t coded_w, uint32_t h,
              uint32_t src_pitch, uint32_t dst_pitch, uint32_t is_rgb, uint32_t invert_y,
-             const Affine& map, bool vector_path, bool sync = true) {
+             const Affine& map, bool vector_path, bool sync = true, uint32_t slot = 0) {
         if (vector_path) {
             const DevicePtr uv_dst = output + uint64_t(h) * dst_pitch;
             return run_vector(input, output, uv_dst, active_w, coded_w, h,
-                              src_pitch, dst_pitch, is_rgb, invert_y, sync);
+                              src_pitch, dst_pitch, is_rgb, invert_y, sync, slot);
         }
+        void* s = streams[slot & 1u];
         int32_t origin = map.origin, dx = map.dx, dy = map.dy;
         void* args[] = {&input, &output, &active_w, &coded_w, &h, &src_pitch,
                         &dst_pitch, &is_rgb, &invert_y, &origin, &dx, &dy};
         const Result launched = launch(affine_kernel,
-            (coded_w + 127) / 128, (h + 7) / 8, 1, 32, 4, 1, 0, stream, args, nullptr);
+            (coded_w + 127) / 128, (h + 7) / 8, 1, 32, 4, 1, 0, s, args, nullptr);
         if (launched != 0) return false;
-        return !sync || stream_sync(stream) == 0;
+        return !sync || stream_sync(s) == 0;
     }
 
     bool run_scaled(DevicePtr input, DevicePtr output, uint32_t w, uint32_t coded, uint32_t h,
                     uint32_t sp, uint32_t dp, uint32_t rgb, uint32_t inv, const Affine& map,
-                    uint32_t lw, uint32_t lh, bool sync = true) {
+                    uint32_t lw, uint32_t lh, bool sync = true, uint32_t slot = 0) {
+        void* s = streams[slot & 1u];
         int32_t origin=map.origin, dx=map.dx, dy=map.dy;
         float sx=float(lw)/float(w), sy=float(lh)/float(h);
         void* args[]={&input,&output,&w,&coded,&h,&sp,&dp,&rgb,&inv,&origin,&dx,&dy,&lw,&lh,&sx,&sy};
-        const Result launched=launch(scale_kernel,(coded+127)/128,(h+7)/8,1,32,4,1,0,stream,args,nullptr);
+        const Result launched=launch(scale_kernel,(coded+127)/128,(h+7)/8,1,32,4,1,0,s,args,nullptr);
         if (launched != 0) return false;
-        return !sync || stream_sync(stream) == 0;
+        return !sync || stream_sync(s) == 0;
     }
 
     // Pageable synchronous HtoD may return before DMA completes on the
@@ -655,10 +667,10 @@ struct AdaConverter {
         // A runtime failure after launch is fatal to this native worker. Do not
         // reuse a potentially corrupted CUDA/Vulkan shared surface.
         if (scaled) {
-            if (!upload_async_or_ready(slot, staging, pixels, bytes, wc_src)) return -1;
-            if (!run_scaled(staging, output, active_w, coded_w, h, src_pitch, dst_pitch,
-                            is_rgb, invert_y, map, lw, lh, false)) return -1;
-            if (event_record(ada_done[slot], stream) != 0) return -1;
+            if (!upload_async_or_ready(slot, staging[slot], pixels, bytes, wc_src)) return -1;
+            if (!run_scaled(staging[slot], output, active_w, coded_w, h, src_pitch, dst_pitch,
+                            is_rgb, invert_y, map, lw, lh, false, slot)) return -1;
+            if (event_record(ada_done[slot], streams[slot]) != 0) return -1;
             ada_pending[slot].store(true, std::memory_order_release);
             return 3;
         }
@@ -671,24 +683,24 @@ struct AdaConverter {
             const uint32_t band_h = dirty_y1 - dirty_y0;
             const size_t src_off = size_t(dirty_y0) * src_pitch;
             const size_t band_bytes = size_t(band_h) * src_pitch;
-            if (!upload_async_or_ready(slot, staging, pixels + src_off, band_bytes, wc_src)) return -1;
+            if (!upload_async_or_ready(slot, staging[slot], pixels + src_off, band_bytes, wc_src)) return -1;
             const DevicePtr y_dst = output + uint64_t(dirty_y0) * dst_pitch;
             const DevicePtr uv_dst = output + uint64_t(h) * dst_pitch + uint64_t(dirty_y0 / 2) * dst_pitch;
-            if (!run_vector(staging, y_dst, uv_dst, active_w, coded_w, band_h,
-                            src_pitch, dst_pitch, is_rgb, 0, false)) return -1;
-            if (event_record(ada_done[slot], stream) != 0) return -1;
+            if (!run_vector(staging[slot], y_dst, uv_dst, active_w, coded_w, band_h,
+                            src_pitch, dst_pitch, is_rgb, 0, false, slot)) return -1;
+            if (event_record(ada_done[slot], streams[slot]) != 0) return -1;
             ada_pending[slot].store(true, std::memory_order_release);
             return 4;
         }
-        const GraphKey key{staging, output, active_w, coded_w, h, src_pitch, dst_pitch, is_rgb, invert_y,
+        const GraphKey key{staging[slot], output, active_w, coded_w, h, src_pitch, dst_pitch, is_rgb, invert_y,
                            map.origin, map.dx, map.dy, vector_path};
         const int graph_result = run_graph(pixels, bytes, key, slot, wc_src);
         if (graph_result < 0) return -1;
         if (graph_result > 0) return 2;
-        if (!upload_async_or_ready(slot, staging, pixels, bytes, wc_src)) return -1;
-        if (!run(staging, output, active_w, coded_w, h, src_pitch, dst_pitch, is_rgb, invert_y,
-                 map, vector_path, false)) return -1;
-        if (event_record(ada_done[slot], stream) != 0) return -1;
+        if (!upload_async_or_ready(slot, staging[slot], pixels, bytes, wc_src)) return -1;
+        if (!run(staging[slot], output, active_w, coded_w, h, src_pitch, dst_pitch, is_rgb, invert_y,
+                 map, vector_path, false, slot)) return -1;
+        if (event_record(ada_done[slot], streams[slot]) != 0) return -1;
         ada_pending[slot].store(true, std::memory_order_release);
         return 1;
     }
