@@ -563,8 +563,9 @@ pub(super) fn open_pico_usb_bulk(
                             in_queue.submit(RequestBuffer::reuse(comp.data, rx_buf_size));
 
                             let mut fatal = false;
+                            let allow_clipboard = *clipboard_rx.borrow();
                             loop {
-                                let limit = input_packet_limit(&dec, *clipboard_rx.borrow());
+                                let limit = input_packet_limit(&dec, allow_clipboard);
                                 match dec.decode_next_with_limit(limit) {
                                     Ok(Some(pkt)) => {
                                         rx_pkts += 1;
