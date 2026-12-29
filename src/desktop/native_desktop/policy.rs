@@ -188,6 +188,13 @@ impl ActiveCapture {
             Self::Wayland(_) => 0,
         }
     }
+
+    pub(super) fn last_allocation(&self) -> Option<u64> {
+        match self {
+            Self::PipeWire(_) => None,
+            Self::Wayland(w) => w.last_allocation(),
+        }
+    }
 }
 
 // The desktop bridge registers exactly one packed buffer and retires each

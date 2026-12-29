@@ -60,6 +60,7 @@ pub(super) struct Capture {
     linear_bgra: bool, linear_rgba: bool,
     damage_copy: bool,
     followups: Option<u8>,
+    last_allocation: Option<u64>,
 }
 
 impl Capture {
@@ -100,7 +101,7 @@ impl Capture {
             lead: std::env::var_os("PICO_DESKTOP_ADAPTIVE_LEAD")
                 .is_none_or(|v| v != "0").then(DamageLead::default),
             fps: fps.clamp(1, crate::refresh_rate::MAX_DESKTOP_FPS), output_refresh_mhz: None, last_ready: None,
-            linear_bgra, linear_rgba, damage_copy: false, followups: None })
+            linear_bgra, linear_rgba, damage_copy: false, followups: None, last_allocation: None })
     }
     #[cfg(native_qsv)]
     pub(super) fn open_qsv(name: &str, fps: u32, node: &str, continuous: bool, prefer_tiled: bool) -> Result<Self> {
@@ -569,6 +570,7 @@ impl Capture {
         // make_dma validated single-plane storage and zero offset.
         anyhow::ensure!(matches!(b.spec.fourcc, gbm::DRM_FORMAT_XRGB8888 | gbm::DRM_FORMAT_ARGB8888),
             "QSV requires an RGB DMA-BUF");
+        self.last_allocation = Some(b.allocation);
         Ok(Some(QsvFrame {
             slot: ready_slot,
             allocation: b.allocation, fd: b.bo.fd.as_fd(), width: b.spec.width,
@@ -588,7 +590,12 @@ impl Capture {
         }
         let ready_slot = self.slot;
         self.slot = advance_ring_slot(self.slot, self.ring_len);
-        *out = match self.buffers[ready_slot].as_ref().context(crate::i18n::tr("ready without buffer", "采集帧已就绪但没有缓冲区"))? {
+        let buf = self.buffers[ready_slot].as_ref().context(crate::i18n::tr("ready without buffer", "采集帧已就绪但没有缓冲区"))?;
+        self.last_allocation = match buf {
+            Buffer::Shm(_) => None,
+            Buffer::Dma(b) => Some(b.allocation),
+        };
+        *out = match buf {
             Buffer::Shm(b) => PwFrame { pixels: b.ptr.cast(), len: b.len, width: b.spec.width, height: b.spec.height,
                 stride: b.spec.stride, fourcc: fourcc(b.spec.format).unwrap(), modifier: 0, offset: 0, fd: -1, damage: 1,
                 num_planes: 0, plane_fds: [-1; 4], plane_strides: [0; 4], plane_offsets: [0; 4] },
@@ -598,6 +605,10 @@ impl Capture {
         };
         self.prefetch_formats()?;
         Ok(Some(ready_slot))
+    }
+
+    pub(super) fn last_allocation(&self) -> Option<u64> {
+        self.last_allocation
     }
 
     pub(super) fn next_with_timeout(&mut self, out: &mut PwFrame, timeout: i32) -> Result<bool> {

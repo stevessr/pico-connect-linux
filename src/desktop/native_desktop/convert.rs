@@ -370,7 +370,10 @@ impl FrameConverter {
             false
         };
         if !converted_dmabuf_ada {
-            let key = DmabufPlaneKey::from_frame(frame)?;
+            let key = match cap.last_allocation() {
+                Some(alloc) => DmabufPlaneKey::from_allocation(alloc),
+                None => DmabufPlaneKey::from_frame(frame)?,
+            };
             let slot_res = {
                 let imported = &mut self.imported[target_slot];
                 if let Some(slot) = imported.get(key) {
