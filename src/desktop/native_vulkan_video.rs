@@ -434,7 +434,7 @@ pub(super) fn run(
             cap.set_preferred_modifiers(&tiled);
         }
     }
-    if sender.benchmark_origin.is_some() {
+    if sender.benchmark_origin.is_some() || !cfg.tuning.effective_damage_tracking() {
         cap.set_damage(false);
     }
     let output_refresh_mhz = super::niri::Layout::query()

@@ -182,17 +182,20 @@ static int submit_encode_slot(PicoVkRaw *s, uint32_t slot, int idr, int wait_com
 
     VkImageMemoryBarrier bars[2] = {0};
     uint32_t nb = 0;
-    bars[nb++] = (VkImageMemoryBarrier){
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
-        .oldLayout = sl->src_layout,
-        .newLayout = VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-        .image = sl->src_img,
-        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-    };
+    if (sl->src_layout != VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR) {
+        bars[nb++] = (VkImageMemoryBarrier){
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
+            .oldLayout = sl->src_layout,
+            .newLayout = VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = sl->src_img,
+            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+        };
+        sl->src_layout = VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR;
+    }
     if (s->dpb_layout == VK_IMAGE_LAYOUT_UNDEFINED) {
         bars[nb++] = (VkImageMemoryBarrier){
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -205,8 +208,9 @@ static int submit_encode_slot(PicoVkRaw *s, uint32_t slot, int idr, int wait_com
         };
         s->dpb_layout = VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR;
     }
-    s->cmd_barrier(sl->enc_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, nb, bars);
-    sl->src_layout = VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR;
+    if (nb > 0) {
+        s->cmd_barrier(sl->enc_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, nb, bars);
+    }
 
     // dpb_views[i] are single-layer 2D views already selecting layer i, so baseArrayLayer is 0.
     VkVideoPictureResourceInfoKHR cur_pic = {
@@ -231,46 +235,64 @@ static int submit_encode_slot(PicoVkRaw *s, uint32_t slot, int idr, int wait_com
         .imageViewBinding = sl->src_view_full,
     };
 
-    // H.264 per-frame structs
-    StdVideoEncodeH264ReferenceInfo h264_setup_std_ref = {
-        .primary_pic_type = is_idr ? STD_VIDEO_H264_PICTURE_TYPE_IDR : STD_VIDEO_H264_PICTURE_TYPE_P,
-        .FrameNum = fn,
-        .PicOrderCnt = (int32_t)(fn * 2u),
-    };
-    VkVideoEncodeH264DpbSlotInfoKHR h264_setup_dpb = {
-        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_DPB_SLOT_INFO_KHR,
-        .pStdReferenceInfo = &h264_setup_std_ref,
-    };
-    StdVideoEncodeH264ReferenceInfo h264_ref_std_ref = {
-        .primary_pic_type = s->last_was_idr ? STD_VIDEO_H264_PICTURE_TYPE_IDR : STD_VIDEO_H264_PICTURE_TYPE_P,
-        .FrameNum = ref_fn,
-        .PicOrderCnt = (int32_t)(ref_fn * 2u),
-    };
-    VkVideoEncodeH264DpbSlotInfoKHR h264_ref_dpb = {
-        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_DPB_SLOT_INFO_KHR,
-        .pStdReferenceInfo = &h264_ref_std_ref,
-    };
-
-    // H.265 per-frame structs
-    StdVideoEncodeH265ReferenceInfo h265_setup_std_ref = {
-        .pic_type = is_idr ? STD_VIDEO_H265_PICTURE_TYPE_IDR : STD_VIDEO_H265_PICTURE_TYPE_P,
-        .PicOrderCntVal = poc,
-    };
-    VkVideoEncodeH265DpbSlotInfoKHR h265_setup_dpb = {
-        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_DPB_SLOT_INFO_KHR,
-        .pStdReferenceInfo = &h265_setup_std_ref,
-    };
-    StdVideoEncodeH265ReferenceInfo h265_ref_std_ref = {
-        .pic_type = s->last_was_idr ? STD_VIDEO_H265_PICTURE_TYPE_IDR : STD_VIDEO_H265_PICTURE_TYPE_P,
-        .PicOrderCntVal = ref_poc,
-    };
-    VkVideoEncodeH265DpbSlotInfoKHR h265_ref_dpb = {
-        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_DPB_SLOT_INFO_KHR,
-        .pStdReferenceInfo = &h265_ref_std_ref,
-    };
-
-    void *setup_dpb_ptr = (s->codec_id == 2) ? (void *)&h265_setup_dpb : (void *)&h264_setup_dpb;
-    void *ref_dpb_ptr = (s->codec_id == 2) ? (void *)&h265_ref_dpb : (void *)&h264_ref_dpb;
+    // Initialize only the active codec's per-frame DPB reference structs.
+    union {
+        struct {
+            StdVideoEncodeH264ReferenceInfo setup_std;
+            VkVideoEncodeH264DpbSlotInfoKHR setup_dpb;
+            StdVideoEncodeH264ReferenceInfo ref_std;
+            VkVideoEncodeH264DpbSlotInfoKHR ref_dpb;
+        } h264;
+        struct {
+            StdVideoEncodeH265ReferenceInfo setup_std;
+            VkVideoEncodeH265DpbSlotInfoKHR setup_dpb;
+            StdVideoEncodeH265ReferenceInfo ref_std;
+            VkVideoEncodeH265DpbSlotInfoKHR ref_dpb;
+        } h265;
+    } dpb_u;
+    void *setup_dpb_ptr;
+    void *ref_dpb_ptr;
+    if (s->codec_id == 2) {
+        dpb_u.h265.setup_std = (StdVideoEncodeH265ReferenceInfo){
+            .pic_type = is_idr ? STD_VIDEO_H265_PICTURE_TYPE_IDR : STD_VIDEO_H265_PICTURE_TYPE_P,
+            .PicOrderCntVal = poc,
+        };
+        dpb_u.h265.setup_dpb = (VkVideoEncodeH265DpbSlotInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_DPB_SLOT_INFO_KHR,
+            .pStdReferenceInfo = &dpb_u.h265.setup_std,
+        };
+        dpb_u.h265.ref_std = (StdVideoEncodeH265ReferenceInfo){
+            .pic_type = s->last_was_idr ? STD_VIDEO_H265_PICTURE_TYPE_IDR : STD_VIDEO_H265_PICTURE_TYPE_P,
+            .PicOrderCntVal = ref_poc,
+        };
+        dpb_u.h265.ref_dpb = (VkVideoEncodeH265DpbSlotInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_DPB_SLOT_INFO_KHR,
+            .pStdReferenceInfo = &dpb_u.h265.ref_std,
+        };
+        setup_dpb_ptr = &dpb_u.h265.setup_dpb;
+        ref_dpb_ptr = &dpb_u.h265.ref_dpb;
+    } else {
+        dpb_u.h264.setup_std = (StdVideoEncodeH264ReferenceInfo){
+            .primary_pic_type = is_idr ? STD_VIDEO_H264_PICTURE_TYPE_IDR : STD_VIDEO_H264_PICTURE_TYPE_P,
+            .FrameNum = fn,
+            .PicOrderCnt = (int32_t)(fn * 2u),
+        };
+        dpb_u.h264.setup_dpb = (VkVideoEncodeH264DpbSlotInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_DPB_SLOT_INFO_KHR,
+            .pStdReferenceInfo = &dpb_u.h264.setup_std,
+        };
+        dpb_u.h264.ref_std = (StdVideoEncodeH264ReferenceInfo){
+            .primary_pic_type = s->last_was_idr ? STD_VIDEO_H264_PICTURE_TYPE_IDR : STD_VIDEO_H264_PICTURE_TYPE_P,
+            .FrameNum = ref_fn,
+            .PicOrderCnt = (int32_t)(ref_fn * 2u),
+        };
+        dpb_u.h264.ref_dpb = (VkVideoEncodeH264DpbSlotInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_DPB_SLOT_INFO_KHR,
+            .pStdReferenceInfo = &dpb_u.h264.ref_std,
+        };
+        setup_dpb_ptr = &dpb_u.h264.setup_dpb;
+        ref_dpb_ptr = &dpb_u.h264.ref_dpb;
+    }
 
     VkVideoReferenceSlotInfoKHR setup_slot = {
         .sType = VK_STRUCTURE_TYPE_VIDEO_REFERENCE_SLOT_INFO_KHR,
@@ -355,99 +377,114 @@ static int submit_encode_slot(PicoVkRaw *s, uint32_t slot, int idr, int wait_com
 
     s->cmd_begin_qp(sl->enc_cb, sl->query_pool, 0, 0);
 
-    // H.264 picture info
-    StdVideoEncodeH264SliceHeader h264_slice_hdr = {
-        .slice_type = is_idr ? STD_VIDEO_H264_SLICE_TYPE_I : STD_VIDEO_H264_SLICE_TYPE_P,
-        .disable_deblocking_filter_idc = STD_VIDEO_H264_DISABLE_DEBLOCKING_FILTER_IDC_DISABLED,
-    };
-    VkVideoEncodeH264NaluSliceInfoKHR h264_slice_info = {
-        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_NALU_SLICE_INFO_KHR,
-        .pStdSliceHeader = &h264_slice_hdr,
-    };
-    StdVideoEncodeH264ReferenceListsInfo h264_reflists = {0};
-    for (uint32_t i = 0; i < STD_VIDEO_H264_MAX_NUM_LIST_REF; i++) {
-        h264_reflists.RefPicList0[i] = STD_VIDEO_H264_NO_REFERENCE_PICTURE;
-        h264_reflists.RefPicList1[i] = STD_VIDEO_H264_NO_REFERENCE_PICTURE;
+    // Initialize only the active codec's slice, reference list, and picture structs.
+    union {
+        struct {
+            StdVideoEncodeH264SliceHeader slice_hdr;
+            VkVideoEncodeH264NaluSliceInfoKHR slice_info;
+            StdVideoEncodeH264ReferenceListsInfo reflists;
+            StdVideoEncodeH264PictureInfo std_pic;
+            VkVideoEncodeH264PictureInfoKHR pic;
+        } h264;
+        struct {
+            StdVideoEncodeH265SliceSegmentHeader slice_hdr;
+            VkVideoEncodeH265NaluSliceSegmentInfoKHR slice_info;
+            StdVideoEncodeH265ReferenceListsInfo reflists;
+            StdVideoH265ShortTermRefPicSet st_rps;
+            StdVideoEncodeH265PictureInfo std_pic;
+            VkVideoEncodeH265PictureInfoKHR pic;
+        } h265;
+    } pic_u;
+    void *codec_pic_ptr;
+    if (s->codec_id == 2) {
+        pic_u.h265.slice_hdr = (StdVideoEncodeH265SliceSegmentHeader){
+            .flags = {
+                .first_slice_segment_in_pic_flag = 1,
+                .slice_sao_luma_flag = 0,
+                .slice_sao_chroma_flag = 0,
+            },
+            .slice_type = is_idr ? STD_VIDEO_H265_SLICE_TYPE_I : STD_VIDEO_H265_SLICE_TYPE_P,
+            .MaxNumMergeCand = 5,
+        };
+        pic_u.h265.slice_info = (VkVideoEncodeH265NaluSliceSegmentInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_NALU_SLICE_SEGMENT_INFO_KHR,
+            .pStdSliceSegmentHeader = &pic_u.h265.slice_hdr,
+        };
+        pic_u.h265.reflists = (StdVideoEncodeH265ReferenceListsInfo){0};
+        memset(pic_u.h265.reflists.RefPicList0, STD_VIDEO_H265_NO_REFERENCE_PICTURE, sizeof(pic_u.h265.reflists.RefPicList0));
+        memset(pic_u.h265.reflists.RefPicList1, STD_VIDEO_H265_NO_REFERENCE_PICTURE, sizeof(pic_u.h265.reflists.RefPicList1));
+        if (!is_idr) {
+            pic_u.h265.reflists.num_ref_idx_l0_active_minus1 = 0;
+            pic_u.h265.reflists.RefPicList0[0] = (uint8_t)ref_slot;
+        }
+        pic_u.h265.st_rps = (StdVideoH265ShortTermRefPicSet){
+            .num_negative_pics = 1,
+            .num_positive_pics = 0,
+            .used_by_curr_pic_flag = 1,
+            .used_by_curr_pic_s0_flag = 1,
+            .delta_poc_s0_minus1 = {0},
+        };
+        pic_u.h265.std_pic = (StdVideoEncodeH265PictureInfo){
+            .flags = {
+                .is_reference = 1u,
+                .IrapPicFlag = is_idr ? 1u : 0u,
+                .pic_output_flag = 1u,
+                .short_term_ref_pic_set_sps_flag = 0u,
+            },
+            .pic_type = is_idr ? STD_VIDEO_H265_PICTURE_TYPE_IDR : STD_VIDEO_H265_PICTURE_TYPE_P,
+            .sps_video_parameter_set_id = 0,
+            .pps_seq_parameter_set_id = 0,
+            .pps_pic_parameter_set_id = 0,
+            .short_term_ref_pic_set_idx = 0,
+            .PicOrderCntVal = poc,
+            .TemporalId = 0,
+            .pRefLists = &pic_u.h265.reflists,
+            .pShortTermRefPicSet = &pic_u.h265.st_rps,
+        };
+        pic_u.h265.pic = (VkVideoEncodeH265PictureInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PICTURE_INFO_KHR,
+            .naluSliceSegmentEntryCount = 1,
+            .pNaluSliceSegmentEntries = &pic_u.h265.slice_info,
+            .pStdPictureInfo = &pic_u.h265.std_pic,
+        };
+        codec_pic_ptr = &pic_u.h265.pic;
+    } else {
+        pic_u.h264.slice_hdr = (StdVideoEncodeH264SliceHeader){
+            .slice_type = is_idr ? STD_VIDEO_H264_SLICE_TYPE_I : STD_VIDEO_H264_SLICE_TYPE_P,
+            .disable_deblocking_filter_idc = STD_VIDEO_H264_DISABLE_DEBLOCKING_FILTER_IDC_DISABLED,
+        };
+        pic_u.h264.slice_info = (VkVideoEncodeH264NaluSliceInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_NALU_SLICE_INFO_KHR,
+            .pStdSliceHeader = &pic_u.h264.slice_hdr,
+        };
+        pic_u.h264.reflists = (StdVideoEncodeH264ReferenceListsInfo){0};
+        memset(pic_u.h264.reflists.RefPicList0, STD_VIDEO_H264_NO_REFERENCE_PICTURE, sizeof(pic_u.h264.reflists.RefPicList0));
+        memset(pic_u.h264.reflists.RefPicList1, STD_VIDEO_H264_NO_REFERENCE_PICTURE, sizeof(pic_u.h264.reflists.RefPicList1));
+        if (!is_idr) {
+            pic_u.h264.reflists.num_ref_idx_l0_active_minus1 = 0;
+            pic_u.h264.reflists.RefPicList0[0] = (uint8_t)ref_slot;
+        }
+        pic_u.h264.std_pic = (StdVideoEncodeH264PictureInfo){
+            .flags = {
+                .IdrPicFlag = is_idr ? 1u : 0u,
+                .is_reference = 1u,
+            },
+            .seq_parameter_set_id = 0,
+            .pic_parameter_set_id = 0,
+            .idr_pic_id = is_idr ? (s->idr_pic_id++) : 0u,
+            .primary_pic_type = is_idr ? STD_VIDEO_H264_PICTURE_TYPE_IDR : STD_VIDEO_H264_PICTURE_TYPE_P,
+            .frame_num = fn,
+            .PicOrderCnt = (int32_t)(fn * 2u),
+            .pRefLists = &pic_u.h264.reflists,
+        };
+        pic_u.h264.pic = (VkVideoEncodeH264PictureInfoKHR){
+            .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PICTURE_INFO_KHR,
+            .naluSliceEntryCount = 1,
+            .pNaluSliceEntries = &pic_u.h264.slice_info,
+            .pStdPictureInfo = &pic_u.h264.std_pic,
+        };
+        codec_pic_ptr = &pic_u.h264.pic;
     }
-    if (!is_idr) {
-        h264_reflists.num_ref_idx_l0_active_minus1 = 0;
-        h264_reflists.RefPicList0[0] = (uint8_t)ref_slot;
-    }
-    StdVideoEncodeH264PictureInfo h264_std_pic = {
-        .flags = {
-            .IdrPicFlag = is_idr ? 1u : 0u,
-            .is_reference = 1u,
-        },
-        .seq_parameter_set_id = 0,
-        .pic_parameter_set_id = 0,
-        .idr_pic_id = is_idr ? (s->idr_pic_id++) : 0u,
-        .primary_pic_type = is_idr ? STD_VIDEO_H264_PICTURE_TYPE_IDR : STD_VIDEO_H264_PICTURE_TYPE_P,
-        .frame_num = fn,
-        .PicOrderCnt = (int32_t)(fn * 2u),
-        .pRefLists = &h264_reflists,
-    };
-    VkVideoEncodeH264PictureInfoKHR h264_pic = {
-        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H264_PICTURE_INFO_KHR,
-        .naluSliceEntryCount = 1,
-        .pNaluSliceEntries = &h264_slice_info,
-        .pStdPictureInfo = &h264_std_pic,
-    };
-
-    // H.265 picture info
-    StdVideoEncodeH265SliceSegmentHeader h265_slice_hdr = {
-        .flags = {
-            .first_slice_segment_in_pic_flag = 1,
-            .slice_sao_luma_flag = 0,
-            .slice_sao_chroma_flag = 0,
-        },
-        .slice_type = is_idr ? STD_VIDEO_H265_SLICE_TYPE_I : STD_VIDEO_H265_SLICE_TYPE_P,
-        .MaxNumMergeCand = 5,
-    };
-    VkVideoEncodeH265NaluSliceSegmentInfoKHR h265_slice_info = {
-        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_NALU_SLICE_SEGMENT_INFO_KHR,
-        .pStdSliceSegmentHeader = &h265_slice_hdr,
-    };
-    StdVideoEncodeH265ReferenceListsInfo h265_reflists = {0};
-    for (uint32_t i = 0; i < STD_VIDEO_H265_MAX_NUM_LIST_REF; i++) {
-        h265_reflists.RefPicList0[i] = STD_VIDEO_H265_NO_REFERENCE_PICTURE;
-        h265_reflists.RefPicList1[i] = STD_VIDEO_H265_NO_REFERENCE_PICTURE;
-    }
-    if (!is_idr) {
-        h265_reflists.num_ref_idx_l0_active_minus1 = 0;
-        h265_reflists.RefPicList0[0] = (uint8_t)ref_slot;
-    }
-    StdVideoH265ShortTermRefPicSet st_rps = {
-        .num_negative_pics = 1,
-        .num_positive_pics = 0,
-        .used_by_curr_pic_flag = 1,
-        .used_by_curr_pic_s0_flag = 1,
-        .delta_poc_s0_minus1 = {0},
-    };
-    StdVideoEncodeH265PictureInfo h265_std_pic = {
-        .flags = {
-            .is_reference = 1u,
-            .IrapPicFlag = is_idr ? 1u : 0u,
-            .pic_output_flag = 1u,
-            .short_term_ref_pic_set_sps_flag = 0u,
-        },
-        .pic_type = is_idr ? STD_VIDEO_H265_PICTURE_TYPE_IDR : STD_VIDEO_H265_PICTURE_TYPE_P,
-        .sps_video_parameter_set_id = 0,
-        .pps_seq_parameter_set_id = 0,
-        .pps_pic_parameter_set_id = 0,
-        .short_term_ref_pic_set_idx = 0,
-        .PicOrderCntVal = poc,
-        .TemporalId = 0,
-        .pRefLists = &h265_reflists,
-        .pShortTermRefPicSet = &st_rps,
-    };
-    VkVideoEncodeH265PictureInfoKHR h265_pic = {
-        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_H265_PICTURE_INFO_KHR,
-        .naluSliceSegmentEntryCount = 1,
-        .pNaluSliceSegmentEntries = &h265_slice_info,
-        .pStdPictureInfo = &h265_std_pic,
-    };
-
-    void *codec_pic_ptr = (s->codec_id == 2) ? (void *)&h265_pic : (void *)&h264_pic;
 
     uint32_t ir_idx = (s->ir_cycle > 0 && s->gop_count > 0) ? ((s->gop_count - 1u) % s->ir_cycle) : 0u;
     VkVideoEncodeIntraRefreshInfoKHR ir_info = {
