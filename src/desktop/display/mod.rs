@@ -18,7 +18,8 @@ use anyhow::Result;
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, DisplayType, Resolution};
 
 pub use geometry::{
-    LogicalMonitorRect, cached_logical_rects, detect_logical_rects, detect_logical_rects_bounded,
+    LogicalMonitorRect, cached_logical_rects, cached_logical_rects_gen,
+    cached_logical_rects_if_newer, detect_logical_rects, detect_logical_rects_bounded,
     fill_missing_display_rects, register_virtual_output, request_logical_rects_refresh,
     virtual_output_rects,
 };

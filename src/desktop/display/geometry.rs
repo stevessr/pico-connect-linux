@@ -123,17 +123,36 @@ static LAYOUT_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 static LAYOUT_REFRESHING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn store_layout(rects: &HashMap<String, LogicalMonitorRect>) {
-    if let Ok(mut g) = layout_cache().lock() {
-        *g = rects.clone();
+    let mut g = layout_cache().lock().unwrap_or_else(|e| e.into_inner());
+    *g = rects.clone();
+    LAYOUT_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Current layout cache generation counter (lock-free fast check).
+pub fn cached_logical_rects_gen() -> u64 {
+    LAYOUT_GEN.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Return the cached layout only when its generation differs from `known_gen`.
+pub fn cached_logical_rects_if_newer(
+    known_gen: u64,
+) -> Option<(u64, HashMap<String, LogicalMonitorRect>)> {
+    if cached_logical_rects_gen() == known_gen {
+        return None;
     }
-    LAYOUT_GEN.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    let g = layout_cache().lock().unwrap_or_else(|e| e.into_inner());
+    let gen_ = LAYOUT_GEN.load(std::sync::atomic::Ordering::Acquire);
+    if gen_ == known_gen {
+        return None;
+    }
+    Some((gen_, g.clone()))
 }
 
 /// The cached layout and its generation (see [`request_logical_rects_refresh`]).
 pub fn cached_logical_rects() -> (u64, HashMap<String, LogicalMonitorRect>) {
+    let g = layout_cache().lock().unwrap_or_else(|e| e.into_inner());
     let gen_ = LAYOUT_GEN.load(std::sync::atomic::Ordering::Acquire);
-    let rects = layout_cache().lock().map(|g| g.clone()).unwrap_or_default();
-    (gen_, rects)
+    (gen_, g.clone())
 }
 
 /// Query the layout in the background (at most one query at a time); the result lands in the

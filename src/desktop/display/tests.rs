@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, Resolution};
 
 use super::geometry::{
-    LogicalMonitorRect, fill_missing_display_rects, register_virtual_output,
-    update_virtual_output_rects,
+    LogicalMonitorRect, cached_logical_rects_gen, cached_logical_rects_if_newer,
+    fill_missing_display_rects, register_virtual_output, update_virtual_output_rects,
 };
 
 fn display(id: &str, name: &str, x: f32, y: f32, w: f32, h: f32) -> DisplayInfo {
@@ -105,4 +105,13 @@ fn unknown_display_falls_back_to_its_own_geometry() {
     ];
     fill_missing_display_rects(&mut rects, &displays);
     assert_eq!(rects["PICO Virtual (PW#9)"], rect(2560, 0, 1920, 1080));
+}
+
+#[test]
+fn cached_logical_rects_if_newer_skips_unchanged_generation() {
+    let current = cached_logical_rects_gen();
+    assert!(cached_logical_rects_if_newer(current).is_none());
+    let (gen_, _) = cached_logical_rects_if_newer(current.wrapping_sub(1))
+        .expect("older generation should return cached layout");
+    assert!(gen_ >= current);
 }

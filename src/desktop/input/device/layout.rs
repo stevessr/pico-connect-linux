@@ -71,7 +71,7 @@ impl VirtualInputDevice {
         } else {
             // Runs on the session event loop: never let a slow kscreen-doctor stall it.
             self.rects = crate::desktop::display::detect_logical_rects_bounded(Duration::from_millis(400));
-            self.layout_gen = crate::desktop::display::cached_logical_rects().0;
+            self.layout_gen = crate::desktop::display::cached_logical_rects_gen();
             self.layout_displays = displays.to_vec();
             self.layout_checked = Some(std::time::Instant::now());
             fill_missing_display_rects(&mut self.rects, displays);

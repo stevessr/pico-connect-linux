@@ -344,3 +344,19 @@ fn native_touch_hover_does_not_cancel_contact() {
         assert_eq!(dev.touch.as_ref().unwrap().down, expected_down);
     }
 }
+
+#[cfg(test)]
+#[test]
+fn hover_aim_and_reaim_reuse_last_aim_string() {
+    let (mut dev, ops) = niri_test_device();
+    dev.hover("1", 0.25, 0.5);
+    let ptr = dev.last_aim.as_ref().unwrap().0.as_ptr();
+    dev.hover("1", 0.75, 0.25);
+    assert_eq!(dev.last_aim.as_ref().unwrap().0.as_ptr(), ptr);
+    assert!(dev.aim("1", 0.5, 0.5));
+    assert_eq!(dev.last_aim.as_ref().unwrap().0.as_ptr(), ptr);
+    assert!(dev.reaim_last_position());
+    assert_eq!(dev.last_aim.as_ref().unwrap().0.as_ptr(), ptr);
+    dev.sync();
+    assert_eq!(ops.lock().unwrap().len(), 2);
+}

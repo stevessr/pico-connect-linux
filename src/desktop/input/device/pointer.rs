@@ -77,6 +77,19 @@ impl VirtualInputDevice {
     }
 
     /// All three headset event formats report passive ray positions. Remember
+    fn set_last_aim(&mut self, id: &str, x: f32, y: f32) {
+        if let Some((prev_id, px, py)) = &mut self.last_aim {
+            if prev_id != id {
+                prev_id.clear();
+                prev_id.push_str(id);
+            }
+            *px = x;
+            *py = y;
+        } else {
+            self.last_aim = Some((id.to_owned(), x, y));
+        }
+    }
+
     /// them even without moving the mouse: button and stick events have no XY.
     pub(in crate::desktop::input) fn hover(&mut self, id: &str, x: f32, y: f32) {
         if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
@@ -92,7 +105,7 @@ impl VirtualInputDevice {
             } else if self.mapped_aim(id, x, y).is_some() {
                 // Keep the latest ray for independent wheel handling without
                 // moving the cursor until the press has been classified.
-                self.last_aim = Some((id.to_owned(), x, y));
+                self.set_last_aim(id, x, y);
             }
             return;
         }
@@ -107,7 +120,7 @@ impl VirtualInputDevice {
                 self.sync();
             }
         } else if self.outputs.contains_key(id) || !self.pointer.native() {
-            self.last_aim = Some((id.to_owned(), x, y));
+            self.set_last_aim(id, x, y);
         }
     }
 
@@ -122,12 +135,12 @@ impl VirtualInputDevice {
             self.layout_checked = Some(now);
             crate::desktop::display::request_logical_rects_refresh();
         }
-        let (gen_, rects) = crate::desktop::display::cached_logical_rects();
-        if gen_ == self.layout_gen {
+        let Some((gen_, mut rects)) =
+            crate::desktop::display::cached_logical_rects_if_newer(self.layout_gen)
+        else {
             return;
-        }
+        };
         self.layout_gen = gen_;
-        let mut rects = rects;
         fill_missing_display_rects(&mut rects, &self.layout_displays);
         if rects != self.rects {
             debug!(?rects, "{}", crate::i18n::tr("desktop layout changed; remapping pointer input", "桌面布局已变化，正在重新映射指针输入"));
@@ -156,13 +169,13 @@ impl VirtualInputDevice {
             // empty or the output rect wasn't mapped (e.g. X11 or early events).
             if !self.pointer.native() && x.is_finite() && y.is_finite() {
                 self.move_abs_norm(x, y);
-                self.last_aim = Some((id.to_owned(), x, y));
+                self.set_last_aim(id, x, y);
                 return true;
             }
             return false;
         };
         self.pointer.absolute(&mut self.pending, px, py, w, h);
-        self.last_aim = Some((id.to_owned(), x, y));
+        self.set_last_aim(id, x, y);
         true
     }
 
@@ -172,10 +185,23 @@ impl VirtualInputDevice {
     /// Re-aiming on every scroll tick keeps the host cursor tracking the headset ray even
     /// when only following during input (niri default).
     pub(in crate::desktop::input) fn reaim_last_position(&mut self) -> bool {
-        let Some((id, x, y)) = self.last_aim.clone() else {
+        if self.last_aim.is_none() {
+            return false;
+        }
+        self.sync_layout();
+        let Some((id, x, y)) = self.last_aim.as_ref() else {
             return false;
         };
-        self.aim(&id, x, y)
+        let (x, y) = (*x, *y);
+        if let Some((px, py, w, h)) = self.mapped_aim(id, x, y) {
+            self.pointer.absolute(&mut self.pending, px, py, w, h);
+            true
+        } else if !self.pointer.native() && x.is_finite() && y.is_finite() {
+            self.move_abs_norm(x, y);
+            true
+        } else {
+            false
+        }
     }
 
     // Keyboard reports carry no coordinates. In OnInput mode commit the latest
