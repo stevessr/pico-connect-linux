@@ -119,9 +119,9 @@ vec3 srgb_to_linear(vec3 c) {
 
 // RGBA: alpha matters for overlay layers, which are blended over the scene.
 vec4 fetch_linear(vec2 uv) {
-    vec4 rgba = clamp(texture(u_eye_tex, uv), vec4(0.0), vec4(1.0));
+    vec4 rgba = texture(u_eye_tex, uv);
     if (pc.decode_srgb != 0) {
-        rgba.rgb = srgb_to_linear(rgba.rgb);
+        rgba.rgb = srgb_to_linear(clamp(rgba.rgb, vec3(0.0), vec3(1.0)));
     }
     return rgba;
 }
@@ -166,36 +166,40 @@ void main() {
     vec2 dx = dFdx(sample_uv);
     vec2 dy = dFdy(sample_uv);
     vec2 tex_sz = vec2(textureSize(u_eye_tex, 0));
-    vec2 dx_px = dx * tex_sz;
-    vec2 dy_px = dy * tex_sz;
-    float max_span_sq = max(dot(dx_px, dx_px), dot(dy_px, dy_px));
+    float span_x = abs(dx.x) * tex_sz.x + abs(dy.x) * tex_sz.x;
+    float span_y = abs(dx.y) * tex_sz.y + abs(dy.y) * tex_sz.y;
+    int nx = span_x <= 1.25 ? 1 : (span_x <= 2.75 ? 2 : 4);
+    int ny = span_y <= 1.25 ? 1 : (span_y <= 2.75 ? 2 : 4);
 
     vec4 acc = vec4(0.0);
-    if (max_span_sq <= 1.5625) {
-        // Near 1:1 native sampling in fovea center: single hardware bilinear tap preserves maximum sharpness
+    if (nx == 1 && ny == 1) {
+        // Near 1:1 native sampling in fovea center: single hardware bilinear tap preserves maximum sharpness.
         acc = fetch_linear(sample_uv);
-    } else if (max_span_sq <= 7.5625) {
-        // Moderate minification (1.25x..2.75x): 2x2 stratified supersampling (+/-0.25 px)
-        const float o[2] = float[2](-0.25, 0.25);
-        for (int j = 0; j < 2; ++j) {
-            for (int i = 0; i < 2; ++i) {
-                acc += premul(fetch_linear(clamp(sample_uv + dx * o[i] + dy * o[j], vec2(0.0), vec2(1.0))));
+    } else if (pc.overlay != 0) {
+        float inv_nx = 1.0 / float(nx);
+        float inv_ny = 1.0 / float(ny);
+        for (int j = 0; j < ny; ++j) {
+            float oy = (float(j) + 0.5) * inv_ny - 0.5;
+            for (int i = 0; i < nx; ++i) {
+                float ox = (float(i) + 0.5) * inv_nx - 0.5;
+                vec4 s = fetch_linear(clamp(sample_uv + dx * ox + dy * oy, vec2(0.0), vec2(1.0)));
+                acc += vec4(s.rgb * s.a, s.a);
             }
         }
-        acc *= 0.25;
-    } else {
-        // Strong minification in outer periphery/floor (2.75x..16x): 4x4 stratified box filter
-        const float o[4] = float[4](-0.375, -0.125, 0.125, 0.375);
-        for (int j = 0; j < 4; ++j) {
-            for (int i = 0; i < 4; ++i) {
-                acc += premul(fetch_linear(clamp(sample_uv + dx * o[i] + dy * o[j], vec2(0.0), vec2(1.0))));
-            }
-        }
-        acc *= 0.0625;
-    }
-    if (pc.overlay != 0 && max_span_sq > 1.5625) {
+        acc *= inv_nx * inv_ny;
         // Back to straight alpha for the SRC_ALPHA / ONE_MINUS_SRC_ALPHA blend.
         acc.rgb = acc.a > 1e-5 ? acc.rgb / acc.a : vec3(0.0);
+    } else {
+        float inv_nx = 1.0 / float(nx);
+        float inv_ny = 1.0 / float(ny);
+        for (int j = 0; j < ny; ++j) {
+            float oy = (float(j) + 0.5) * inv_ny - 0.5;
+            for (int i = 0; i < nx; ++i) {
+                float ox = (float(i) + 0.5) * inv_nx - 0.5;
+                acc += fetch_linear(clamp(sample_uv + dx * ox + dy * oy, vec2(0.0), vec2(1.0)));
+            }
+        }
+        acc *= inv_nx * inv_ny;
     }
 
     out_color = acc;
