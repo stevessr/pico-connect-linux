@@ -76,9 +76,11 @@ fn aliases(section: &str) -> &'static str {
         "dp-clarity" => "清晰度 clarity",
         "dp-panel" => "面板 旋转 panel rotation",
         "tuning-preset" => "调优 预设 省电 均衡 性能 续航 power saving balanced performance preset tuning",
-        "tuning-nvenc" => "nvidia nvenc cuda blocking spin yield auto io stream ada ptx vulkan dma-buf timeline fp16 阻塞 自旋 调度 省电 性能",
-        "tuning-adaptive" => "自适应 限帧 省电 动态刷新率 nvml adaptive gpu refresh power",
-        "tuning-other" => "intel qsv 流水线 双线程 vulkan video vkraw async 异步 pipeline",
+        "tuning-nvenc" => "nvidia nvenc cuda blocking spin yield auto io stream ada ptx vulkan dma-buf timeline fp16 p1 p2 aq multipass gdr intra refresh 渐进解码刷新 阻塞 自旋 调度 省电 性能 画质 速度",
+        "tuning-adaptive" => "自适应 限帧 省电 动态刷新率 nvml adaptive gpu refresh power damage 脏区域 timerfd 精准定时 帧定时",
+        "tuning-other" => "intel qsv vpl oneVPL vaapi va-api vdenc 低功耗 tiled 平铺 异步深度 队列深度 流水线 双线程 vulkan video vkraw async 异步 pipeline",
+        "tuning-vr" => "SteamVR VR 性能 预设 legacy balanced latency 低延迟 均衡 兼容 vr-perf-profile",
+        "tuning-system" => "P-Core 大核 绑核 混合架构 实时优先级 RT nice SCHED_RR TCP SO_BUSY_POLL busy poll 忙轮询 低缓冲 low buffer 队列 延迟",
         _ => "",
     }
 }

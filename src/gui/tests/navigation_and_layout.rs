@@ -281,7 +281,8 @@ fn gui_switches_newly_localized_labels_between_zh_and_en() {
 #[test]
 fn tuning_page_switches_presets_toggles_and_is_searchable() {
     use pico_connect_linux::media::encoder::{
-        CrossGpuDmabufMode, CudaSchedMode, PerformanceTuning,
+        CrossGpuDmabufMode, CudaSchedMode, NvencQualityMode, PerformanceTuning, TcpBusyPollMode,
+        VrPerfProfile,
     };
     use rune::Key;
 
@@ -295,18 +296,51 @@ fn tuning_page_switches_presets_toggles_and_is_searchable() {
     assert_eq!(rt.state.cfg.tuning, PerformanceTuning::performance());
     assert_eq!(rt.state.cfg.tuning.cross_gpu_dmabuf, CrossGpuDmabufMode::Vulkan);
     assert!(rt.state.cfg.tuning.vkraw_async);
+    assert_eq!(rt.state.cfg.tuning.nvenc_quality, NvencQualityMode::Speed);
+    assert_eq!(rt.state.cfg.tuning.vr_perf_profile, VrPerfProfile::Latency);
+    assert_eq!(rt.state.cfg.tuning.tcp_busy_poll, TcpBusyPollMode::Aggressive);
+    assert!(rt.state.cfg.tuning.pin_pcores);
+    assert!(rt.state.cfg.tuning.rt_priority);
+    assert!(rt.state.cfg.tuning.precise_frame_wait);
 
     rt.click("tuning-preset-power");
     settle(&mut rt);
     assert_eq!(rt.state.cfg.tuning, PerformanceTuning::power_saving());
     assert_eq!(rt.state.cfg.tuning.cross_gpu_dmabuf, CrossGpuDmabufMode::AdaPtx);
     assert!(!rt.state.cfg.tuning.vkraw_async);
+    assert_eq!(rt.state.cfg.tuning.nvenc_quality, NvencQualityMode::Speed);
+    assert_eq!(rt.state.cfg.tuning.vr_perf_profile, VrPerfProfile::Balanced);
+    assert_eq!(rt.state.cfg.tuning.tcp_busy_poll, TcpBusyPollMode::Off);
+    assert!(!rt.state.cfg.tuning.pin_pcores);
+    assert!(!rt.state.cfg.tuning.rt_priority);
+    assert!(!rt.state.cfg.tuning.precise_frame_wait);
 
+    rt.update(|_, tx| tx.scroll_center("tuning-io-streams"));
+    settle(&mut rt);
     rt.click("tuning-io-streams");
     settle(&mut rt);
     assert!(!rt.state.cfg.tuning.nvenc_io_streams);
     assert_eq!(rt.state.cfg.tuning.matched_preset(), None);
 
+    for (key, check) in [
+        ("tuning-intra-refresh", (|t: &PerformanceTuning| !t.intra_refresh) as fn(&PerformanceTuning) -> bool),
+        ("tuning-damage-tracking", |t| !t.desktop_damage_tracking),
+        ("tuning-precise-wait", |t| t.precise_frame_wait),
+        ("tuning-intel-tiled", |t| !t.intel_tiled_dmabuf),
+        ("tuning-vaapi-low-power", |t| !t.vaapi_low_power),
+        ("tuning-pin-pcores", |t| t.pin_pcores),
+        ("tuning-rt-priority", |t| t.rt_priority),
+        ("tuning-low-buffer", |t| !t.desktop_low_buffer),
+    ] {
+        rt.update(|_, tx| tx.scroll_center(key));
+        settle(&mut rt);
+        rt.click(key);
+        settle(&mut rt);
+        assert!(check(&rt.state.cfg.tuning), "toggle {key} did not flip expected field");
+    }
+
+    rt.update(|_, tx| tx.scroll_center("tuning-reset"));
+    settle(&mut rt);
     rt.click("tuning-reset");
     settle(&mut rt);
     assert_eq!(rt.state.cfg.tuning, PerformanceTuning::balanced());
@@ -321,8 +355,12 @@ fn tuning_page_switches_presets_toggles_and_is_searchable() {
     assert_eq!(rt.state.page, Page::Tuning);
     assert!(!rt.state.finder.open);
 
-    rt.click("find-settings");
-    settle(&mut rt);
-    press(&mut rt, Key::Text("Ada PTX".into()));
-    assert!(rt.find("find-result-0").is_some());
+    for query in ["Ada PTX", "SteamVR", "SO_BUSY_POLL", "P-Core", "timerfd", "GDR"] {
+        rt.click("find-settings");
+        settle(&mut rt);
+        press(&mut rt, Key::Text(query.into()));
+        assert!(rt.find("find-result-0").is_some(), "expected search result for {query:?}");
+        press(&mut rt, Key::Escape);
+        settle(&mut rt);
+    }
 }

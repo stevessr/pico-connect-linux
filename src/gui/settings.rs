@@ -419,6 +419,27 @@ mod tests {
         assert!(s.qsv_low_power);
         assert_eq!(s.qsv_color, Default::default());
         assert_eq!(s.tuning, Default::default());
+        let legacy_tuning: Settings = serde_json::from_str(
+            r#"{"tuning": {"cross_gpu_dmabuf": "vulkan", "vkraw_async": true}}"#,
+        )
+        .unwrap();
+        assert!(legacy_tuning.tuning.vkraw_async);
+        assert_eq!(
+            legacy_tuning.tuning.cross_gpu_dmabuf,
+            pico_connect_linux::media::encoder::CrossGpuDmabufMode::Vulkan
+        );
+        assert_eq!(
+            legacy_tuning.tuning.vr_perf_profile,
+            pico_connect_linux::media::encoder::VrPerfProfile::Balanced
+        );
+        assert_eq!(
+            legacy_tuning.tuning.tcp_busy_poll,
+            pico_connect_linux::media::encoder::TcpBusyPollMode::Balanced
+        );
+        assert!(legacy_tuning.tuning.pin_pcores);
+        assert!(legacy_tuning.tuning.rt_priority);
+        assert!(legacy_tuning.tuning.precise_frame_wait);
+        assert!(legacy_tuning.tuning.intra_refresh);
         assert!(s.auto_bitrate);
         assert!(!serde_json::from_str::<Settings>(r#"{"auto_bitrate":false}"#).unwrap().auto_bitrate);
         assert!(!s.desktop_clipboard);
