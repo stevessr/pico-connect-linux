@@ -57,6 +57,7 @@ unsafe extern "C" {
         modifier: u64,
         error: *mut c_char,
     ) -> i32;
+    fn pico_vaapi_sync_slot(s: *mut c_void, slot: i32, error: *mut c_char) -> i32;
     fn pico_vaapi_encode_slot(
         s: *mut c_void,
         slot: i32,
@@ -177,6 +178,17 @@ impl VaapiEncoder {
         Ok(())
     }
 
+    fn sync_slot(&mut self, slot: usize) -> Result<()> {
+        let mut error = [0 as c_char; 256];
+        let rc = unsafe { pico_vaapi_sync_slot(self.0, slot as i32, error.as_mut_ptr()) };
+        ensure!(
+            rc == 0,
+            "{}",
+            unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
+        );
+        Ok(())
+    }
+
     fn encode_slot(&mut self, slot: Option<usize>, idr: bool) -> Result<Option<(i64, &[u8])>> {
         let mut error = [0 as c_char; 256];
         let mut data = std::ptr::null();
@@ -230,6 +242,14 @@ pub(super) fn run(
         measuring || !cfg.tuning.effective_damage_tracking(),
         cfg.tuning.effective_intel_tiled_dmabuf(),
     )?;
+    let output_refresh_mhz = super::niri::Layout::query()
+        .ok()
+        .and_then(|l| l.output_refresh_mhz(output));
+    cap.set_output_refresh_mhz(output_refresh_mhz);
+    let capture_budget = Duration::from_nanos(
+        1_000_000_000 / u64::from(cfg.fps.clamp(1, crate::refresh_rate::MAX_DESKTOP_FPS)),
+    )
+    .min(Duration::from_millis(50));
     let low_power = cfg.codec != VideoCodecType::KAv1 && cfg.tuning.effective_vaapi_low_power();
     let mut enc = match VaapiEncoder::open(cfg, pad, rotation, low_power) {
         Ok(e) => e,
@@ -243,6 +263,7 @@ pub(super) fn run(
     let mut abr = super::desktop_adaptation::DesktopAbrState::new(cfg.bitrate_kbps);
     let mut bound = DmabufSlotCache::<8>::new();
     let mut next_slot = 0usize;
+    let mut ring_to_va: [Option<usize>; 2] = [None; 2];
     let mut frame = PwFrame::empty();
     let mut started = false;
     let mut need_idr = true;
@@ -287,10 +308,33 @@ pub(super) fn run(
                 if channel.load(Ordering::Acquire) != ch { continue; }
             }
         }
-        let (encoded, encode_us) = if cap.next_with_timeout(&mut frame, 15)? {
-            ensure!(frame.fd >= 0, "native VA-API requires DMA-BUF");
+        let got_frame = {
+            use std::os::fd::AsRawFd;
+            cap.next_qsv_fenced(capture_budget, |ring_slot| {
+                if let Some(va_slot) = ring_to_va[ring_slot] {
+                    enc.sync_slot(va_slot)?;
+                }
+                Ok(())
+            })?
+            .map(|qf| {
+                let raw_fd = qf.fd.as_raw_fd();
+                frame.width = qf.width;
+                frame.height = qf.height;
+                frame.stride = qf.stride;
+                frame.fourcc = qf.fourcc;
+                frame.modifier = qf.modifier;
+                frame.offset = 0;
+                frame.fd = raw_fd;
+                frame.num_planes = 1;
+                frame.plane_fds = [raw_fd, -1, -1, -1];
+                frame.plane_strides = [qf.stride, 0, 0, 0];
+                frame.plane_offsets = [0; 4];
+                qf.slot
+            })
+        };
+        let (encoded, encode_us) = if let Some(ring_slot) = got_frame {
             let key = DmabufPlaneKey::from_frame(&frame)?;
-            let slot = if let Some(s) = bound.get(key) {
+            let va_slot = if let Some(s) = bound.get(key) {
                 s
             } else {
                 ensure!(next_slot < 8, "VA-API DMA-BUF pool exceeded");
@@ -300,20 +344,42 @@ pub(super) fn run(
                 bound.insert(key, s);
                 s
             };
+            ring_to_va[ring_slot] = Some(va_slot);
+            if cap.next_copy_delay().is_some_and(|d| d.is_zero()) {
+                if let Some(other_va) = ring_to_va[1 - ring_slot] {
+                    enc.sync_slot(other_va)?;
+                }
+                cap.kick_next_copy()?;
+            }
             let t0 = Instant::now();
-            let res = enc.encode_slot(Some(slot), need_idr)?;
-            (res, t0.elapsed().as_micros().max(1) as u64)
+            let res = enc.encode_slot(Some(va_slot), need_idr)?;
+            let us = t0.elapsed().as_micros().max(1) as u64;
+            let packaged = res.map(|(_, au)| {
+                let is_key = is_desktop_keyframe_au(cfg.codec, au);
+                let pkt = package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, us);
+                (pkt, is_key)
+            });
+            if cap.next_copy_delay().is_some_and(|d| d.is_zero()) {
+                if let Some(other_va) = ring_to_va[1 - ring_slot] {
+                    enc.sync_slot(other_va)?;
+                }
+                cap.kick_next_copy()?;
+            }
+            (packaged, us)
         } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
             let t0 = Instant::now();
             let res = enc.encode_slot(None, need_idr)?;
-            (res, t0.elapsed().as_micros().max(1) as u64)
+            let us = t0.elapsed().as_micros().max(1) as u64;
+            let packaged = res.map(|(_, au)| {
+                let is_key = is_desktop_keyframe_au(cfg.codec, au);
+                let pkt = package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, us);
+                (pkt, is_key)
+            });
+            (packaged, us)
         } else {
             (None, 0)
         };
-        if let Some((_, au)) = encoded {
-            let is_key = is_desktop_keyframe_au(cfg.codec, au);
-            let pkt =
-                package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, encode_us);
+        if let Some((pkt, is_key)) = encoded {
             *index = index.wrapping_add(1);
             sender.record_desktop_encode_us(ch, encode_us);
             let ok = sender.try_send_native_desktop_frame(ch, pkt, is_key, cfg.fps);
@@ -420,19 +486,34 @@ pub(super) fn run_pipewire(
             let t0 = Instant::now();
             let res = enc.encode_slot(Some(slot), need_idr);
             let us = t0.elapsed().as_micros().max(1) as u64;
+            let packaged = match res {
+                Ok(Some((_, au))) => {
+                    let is_key = is_desktop_keyframe_au(cfg.codec, au);
+                    let pkt = package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, us);
+                    Ok(Some((pkt, is_key)))
+                }
+                Ok(None) => Ok(None),
+                Err(e) => Err(e),
+            };
+            let sync_res = enc.sync_slot(slot);
             unsafe { pico_pw_release(cap.0) };
-            (res?, us)
+            let encoded = packaged?;
+            sync_res?;
+            (encoded, us)
         } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
             let t0 = Instant::now();
             let res = enc.encode_slot(None, need_idr)?;
-            (res, t0.elapsed().as_micros().max(1) as u64)
+            let us = t0.elapsed().as_micros().max(1) as u64;
+            let packaged = res.map(|(_, au)| {
+                let is_key = is_desktop_keyframe_au(cfg.codec, au);
+                let pkt = package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, us);
+                (pkt, is_key)
+            });
+            (packaged, us)
         } else {
             (None, 0)
         };
-        if let Some((_, au)) = encoded {
-            let is_key = is_desktop_keyframe_au(cfg.codec, au);
-            let pkt =
-                package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, encode_us);
+        if let Some((pkt, is_key)) = encoded {
             *index = index.wrapping_add(1);
             sender.record_desktop_encode_us(ch, encode_us);
             let ok = sender.try_send_native_desktop_frame(ch, pkt, is_key, cfg.fps);

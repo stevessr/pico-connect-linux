@@ -271,6 +271,9 @@ int pico_vaapi_encode_slot(PicoVaapi *s, int slot, int idr,
                            const uint8_t **data, int64_t *pts, char *error) {
     if (slot >= 0) {
         REQUIRE(slot < PICO_VA_SLOTS && s->pipelines[slot] != VA_INVALID_ID);
+        if (s->slot_fence_dst[slot] != VA_INVALID_ID && pico_vaapi_sync_slot(s, slot, error) < 0) {
+            goto fail;
+        }
         av_frame_unref(s->work);
         CHECK_AV(av_hwframe_get_buffer(s->pool, s->work, 0));
         VASurfaceID dst = (VASurfaceID)(uintptr_t)s->work->data[3];
@@ -296,7 +299,6 @@ int pico_vaapi_encode_slot(PicoVaapi *s, int slot, int idr,
     s->cached->pts = s->pts++;
     s->cached->pict_type = idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     CHECK_AV(avcodec_send_frame(s->codec, s->cached));
-    if (slot >= 0 && pico_vaapi_sync_slot(s, slot, error) < 0) goto fail;
     av_packet_unref(s->packet);
     int received = avcodec_receive_packet(s->codec, s->packet);
     if (received == AVERROR(EAGAIN)) return 0;
