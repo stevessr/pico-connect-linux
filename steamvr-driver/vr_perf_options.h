@@ -22,6 +22,7 @@ struct PerfOptions {
         if(balanced||latency){
             o.name=latency?"latency":"balanced";
             o.fused=o.async=o.timing=o.lut=o.specialize=o.joint=true;
+            o.axis=true;
             o.nonblocking=o.deferred=latency;
             o.cuda_sched=latency?0:4; // blocking sync on balanced avoids ~34% P-core RT spin
         }

@@ -70,7 +70,7 @@ pub struct VrTrackingHub {
     osc_tx: mpsc::Sender<()>,
     osc_stop_tx: watch::Sender<bool>,
     pub(super) bridge_notify: Arc<Notify>,
-    pub(super) osc_enabled: AtomicBool,
+    pub(super) osc_enabled: Arc<AtomicBool>,
     osc_cfg: RwLock<OscConfig>,
     osc_cfg_gen: AtomicU64,
     pub steamvr_frames_captured: AtomicU64,
@@ -84,6 +84,7 @@ pub struct VrTrackingHub {
         crate::headset::HeadsetModel,
         crate::vr::controller_offset::ControllerModel,
     )>,
+    controller_model_code: std::sync::atomic::AtomicU8,
     /// The peer session whose headset this hub currently describes (0 = none). A session that is
     /// shutting down after a newer one took over must not reset the newer session's state.
     pub(super) owner_session: AtomicU64,
@@ -144,7 +145,7 @@ impl VrTrackingHub {
             osc_tx,
             osc_stop_tx,
             bridge_notify: Arc::new(Notify::new()),
-            osc_enabled: AtomicBool::new(true),
+            osc_enabled: Arc::new(AtomicBool::new(true)),
             osc_cfg: RwLock::new(OscConfig {
                 target: default_osc,
                 mode: VrcftOutputMode::VrcftStandalone,
@@ -158,6 +159,7 @@ impl VrTrackingHub {
                 crate::headset::HeadsetModel::Unknown,
                 crate::vr::controller_offset::ControllerModel::Pico4S,
             )),
+            controller_model_code: std::sync::atomic::AtomicU8::new(3),
             owner_session: AtomicU64::new(0),
             enc_bitrate_kbps: AtomicU32::new(initial_bitrate),
             dp_driver_status: AtomicU32::new(DP_STATUS_UNKNOWN),
@@ -172,11 +174,17 @@ impl VrTrackingHub {
         if let Some(rt) = rt_handle {
             let hub_weak = Arc::downgrade(&hub);
             let osc_refresh = Arc::clone(&hub.osc_refresh);
+            let osc_enabled = Arc::clone(&hub.osc_enabled);
             let mut fwd_stop = osc_stop_rx.clone();
             let ipc_stop_rx = osc_stop_rx.clone();
             rt.spawn(async move {
                 let discovery = Arc::new(RwLock::new(OscQueryDiscoveryState::default()));
-                spawn_vrcft_oscquery_service(osc_stop_rx, Arc::clone(&discovery), osc_refresh);
+                spawn_vrcft_oscquery_service(
+                    osc_stop_rx,
+                    Arc::clone(&discovery),
+                    osc_refresh,
+                    osc_enabled,
+                );
                 let mut fwd = OscFaceForwarder::new(default_osc, true, discovery);
                 let mut face = crate::vr::face_tracking::FaceTrackingSnapshot::default();
                 let mut last_cfg_gen = 0u64;
@@ -409,6 +417,13 @@ impl VrTrackingHub {
         {
             info!(device_name, ?headset, ?controllers, "{}", crate::i18n::tr("headset recognised", "已识别头显"));
             *h = (headset, controllers);
+            let code = match controllers {
+                crate::vr::controller_offset::ControllerModel::Neo2 => 0,
+                crate::vr::controller_offset::ControllerModel::Neo3 => 1,
+                crate::vr::controller_offset::ControllerModel::Pico4 => 2,
+                crate::vr::controller_offset::ControllerModel::Pico4S => 3,
+            };
+            self.controller_model_code.store(code, Ordering::Release);
             if let Err(e) = crate::vr::steamvr_install::write_headset_model(headset.display_name())
             {
                 warn!("{}", crate::tr_fmt!("could not save the headset model for the SteamVR driver: {e}", "无法为 SteamVR 驱动保存头显型号：{e}"));
@@ -421,10 +436,12 @@ impl VrTrackingHub {
     }
 
     pub fn controller_model(&self) -> crate::vr::controller_offset::ControllerModel {
-        self.headset
-            .read()
-            .map(|h| h.1)
-            .unwrap_or(crate::vr::controller_offset::ControllerModel::Pico4S)
+        match self.controller_model_code.load(Ordering::Acquire) {
+            0 => crate::vr::controller_offset::ControllerModel::Neo2,
+            1 => crate::vr::controller_offset::ControllerModel::Neo3,
+            2 => crate::vr::controller_offset::ControllerModel::Pico4,
+            _ => crate::vr::controller_offset::ControllerModel::Pico4S,
+        }
     }
 
     pub fn update_clock_offset(&self, offset_us: i64) {

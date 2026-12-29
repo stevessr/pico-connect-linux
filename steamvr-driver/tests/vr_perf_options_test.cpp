@@ -14,8 +14,10 @@ int main(){
     });};
     auto o=load();assert(!o.fused&&!o.async&&!o.half&&o.pipeline_cache&&o.tune_cache);
     env["PICO_VR_PERF_PROFILE"]="balanced";o=load();
-    assert(o.fused&&o.async&&o.lut&&o.specialize&&o.joint&&o.tune&&!o.deferred&&!o.half&&!o.external);
-    env["PICO_VR_PERF_PROFILE"]="latency";o=load();assert(o.deferred&&o.early&&o.nonblocking);
+    assert(o.fused&&o.async&&o.lut&&o.specialize&&o.joint&&o.tune&&o.axis&&o.cuda_sched==4&&!o.deferred&&!o.half&&!o.external);
+    env["PICO_VR_PERF_PROFILE"]="latency";o=load();assert(o.deferred&&o.early&&o.nonblocking&&o.axis&&o.cuda_sched==0);
+    env["PICO_VR_CUDA_SCHED"]="yield";o=load();assert(o.cuda_sched==2);
+    env.erase("PICO_VR_CUDA_SCHED");
     env["PICO_VR_DEFERRED_CAPTURE"]="0";env["PICO_VR_ASYNC_NVENC"]="0";env["PICO_VR_AUTOTUNE_VARIANTS"]="0";
     o=load();assert(!o.deferred&&!o.early&&!o.async&&!o.joint&&!o.tune);
     env["PICO_VR_FP16_SAMPLING"]="1";env["PICO_VR_TUNE_CACHE"]="0";

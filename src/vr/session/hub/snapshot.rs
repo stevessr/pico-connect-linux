@@ -403,46 +403,61 @@ impl VrTrackingHub {
             right_lin_acc: st.right_controller_pose.linear_acceleration,
             gaze_valid: u32::from(steamvr_gaze.is_some()),
             gaze_dir: steamvr_gaze.unwrap_or([0.0, 0.0, -1.0]),
-            body_trackers: std::array::from_fn(|slot| {
-                let j_idx = BODY_TRACKER_JOINTS[slot];
-                let enabled = (st.body_tracking.enabled_tracker_mask & (1u32 << slot)) != 0;
-                let mapped = st.motion_trackers.roles[slot];
-                let j = if let Some(id) = mapped {
-                    let mut pose = st.motion_trackers.pose_at(id, now).unwrap_or_default();
-                    if pose.valid && apply_cal {
-                        eff_cal.apply_with_yaw_quat(
-                            q_yaw,
-                            &mut pose.pos,
-                            Some(&mut pose.rot),
-                            Some(&mut pose.lin_vel),
-                        );
-                    }
-                    pose
+            body_trackers: {
+                let any_role = st.motion_trackers.roles.iter().any(Option::is_some);
+                if !body_active && !body_expired && !any_role {
+                    std::array::from_fn(|slot| BridgeBodyTrackerData {
+                        active: 0,
+                        joint_type: BODY_TRACKER_JOINTS[slot] as u32,
+                        pos: [0.0; 3],
+                        rot: [0.0, 0.0, 0.0, 1.0],
+                        lin_vel: [0.0; 3],
+                        ang_vel: [0.0; 3],
+                        pad: 0,
+                    })
                 } else {
-                    let mut pose = st.body_tracking.joints[j_idx];
-                    if body_expired {
-                        pose.valid = false;
-                    } else if body_active && pose.valid && apply_cal {
-                        eff_cal.apply_with_yaw_quat(
-                            q_yaw,
-                            &mut pose.pos,
-                            Some(&mut pose.rot),
-                            Some(&mut pose.lin_vel),
-                        );
-                    }
-                    pose
-                };
-                let active = enabled && j.valid && (mapped.is_some() || body_active);
-                BridgeBodyTrackerData {
-                    active: u32::from(active),
-                    joint_type: j_idx as u32,
-                    pos: j.pos,
-                    rot: j.rot,
-                    lin_vel: j.lin_vel,
-                    ang_vel: j.ang_vel,
-                    pad: 0,
+                    std::array::from_fn(|slot| {
+                        let j_idx = BODY_TRACKER_JOINTS[slot];
+                        let enabled = (st.body_tracking.enabled_tracker_mask & (1u32 << slot)) != 0;
+                        let mapped = st.motion_trackers.roles[slot];
+                        let j = if let Some(id) = mapped {
+                            let mut pose = st.motion_trackers.pose_at(id, now).unwrap_or_default();
+                            if pose.valid && apply_cal {
+                                eff_cal.apply_with_yaw_quat(
+                                    q_yaw,
+                                    &mut pose.pos,
+                                    Some(&mut pose.rot),
+                                    Some(&mut pose.lin_vel),
+                                );
+                            }
+                            pose
+                        } else {
+                            let mut pose = st.body_tracking.joints[j_idx];
+                            if body_expired {
+                                pose.valid = false;
+                            } else if body_active && pose.valid && apply_cal {
+                                eff_cal.apply_with_yaw_quat(
+                                    q_yaw,
+                                    &mut pose.pos,
+                                    Some(&mut pose.rot),
+                                    Some(&mut pose.lin_vel),
+                                );
+                            }
+                            pose
+                        };
+                        let active = enabled && j.valid && (mapped.is_some() || body_active);
+                        BridgeBodyTrackerData {
+                            active: u32::from(active),
+                            joint_type: j_idx as u32,
+                            pos: j.pos,
+                            rot: j.rot,
+                            lin_vel: j.lin_vel,
+                            ang_vel: j.ang_vel,
+                            pad: 0,
+                        }
+                    })
                 }
-            }),
+            },
         }
     }
 

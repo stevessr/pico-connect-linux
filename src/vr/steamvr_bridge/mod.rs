@@ -133,9 +133,14 @@ pub(crate) fn spawn_bridge_at(
                                 // controller / FOV / IDR update (50ms keepalive when idle).
                                 // Eliminates 120Hz/90Hz async polling beat-frequency jitter!
                                 let notify = hub_c.bridge_notify();
+                                let keepalive = tokio::time::sleep(Duration::from_millis(50));
+                                tokio::pin!(keepalive);
                                 let mut first_send = true;
                                 loop {
                                     if !first_send {
+                                        keepalive.as_mut().reset(
+                                            tokio::time::Instant::now() + Duration::from_millis(50),
+                                        );
                                         tokio::select! {
                                             res = conn_stop.changed() => {
                                                 if res.is_err() || *conn_stop.borrow() {
@@ -143,7 +148,7 @@ pub(crate) fn spawn_bridge_at(
                                                 }
                                             }
                                             _ = notify.notified() => {}
-                                            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                            _ = &mut keepalive => {}
                                         }
                                     } else {
                                         first_send = false;

@@ -21,6 +21,7 @@ pub fn spawn_vrcft_oscquery_service(
     mut stop_rx: watch::Receiver<bool>,
     discovery: SharedOscQueryDiscovery,
     manual_refresh: Arc<Notify>,
+    osc_enabled: Arc<std::sync::atomic::AtomicBool>,
 ) {
     tokio::spawn(async move {
         let listener = match TcpListener::bind("127.0.0.1:0").await {
@@ -175,6 +176,9 @@ pub fn spawn_vrcft_oscquery_service(
                 let mut gen_counter: u64 = 0;
                 let mut fingerprint: Option<u64> = None;
                 let mut dead_polls = 0u32;
+                let mut neg_cache = std::collections::HashMap::new();
+                let mut probe_backoff = Duration::from_secs(5);
+                let mut next_probe_at = std::time::Instant::now();
                 let mut tick = tokio::time::interval(Duration::from_secs(5));
                 loop {
                     let manual = tokio::select! {
@@ -192,17 +196,31 @@ pub fn spawn_vrcft_oscquery_service(
                         _ = manual_refresh.notified() => {
                             debug!("{}", crate::i18n::tr("VRCFT OSCQuery refresh requested", "收到 VRCFT OSCQuery 刷新请求"));
                             fingerprint = None;
+                            neg_cache.clear();
+                            probe_backoff = Duration::from_secs(5);
+                            next_probe_at = std::time::Instant::now();
                             true
                         }
                         _ = tick.tick() => false,
                     };
+                    if !osc_enabled.load(std::sync::atomic::Ordering::Acquire) && !manual {
+                        continue;
+                    }
                     let current = vrchat_slot.read().unwrap().clone();
-                    // Without an instance (or on a manual refresh), look for VRChat ourselves.
-                    if (current.is_none() || manual)
-                        && let Some(found) = probe_local_vrchat_oscquery().await
-                        && current.as_ref().map(|c| c.http) != Some(found.http)
-                    {
-                        follow_vrchat(&vrchat_slot, &disc_q, found, "local port probe");
+                    // Without an instance (or on a manual refresh), look for VRChat ourselves
+                    // with exponential backoff (5s -> 10s -> 20s -> 30s) and negative-cached ports.
+                    let now = std::time::Instant::now();
+                    if (current.is_none() && now >= next_probe_at) || manual {
+                        if let Some(found) = probe_local_vrchat_oscquery(&mut neg_cache).await {
+                            probe_backoff = Duration::from_secs(5);
+                            next_probe_at = now;
+                            if current.as_ref().map(|c| c.http) != Some(found.http) {
+                                follow_vrchat(&vrchat_slot, &disc_q, found, "local port probe");
+                            }
+                        } else if !manual {
+                            next_probe_at = now + probe_backoff;
+                            probe_backoff = (probe_backoff * 2).min(Duration::from_secs(30));
+                        }
                     }
                     let Some(inst) = vrchat_slot.read().unwrap().clone() else {
                         if manual {

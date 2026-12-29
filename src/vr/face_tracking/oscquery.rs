@@ -310,8 +310,13 @@ async fn log_osc_port_conflicts(vrchat_port: u16) {
 }
 
 /// Find VRChat's OSCQuery server without mDNS: probe the TCP ports the VRChat / Wine processes
-/// listen on and keep the one whose `HOST_INFO` names a VRChat client.
-pub(super) async fn probe_local_vrchat_oscquery() -> Option<VrchatInstance> {
+/// listen on and keep the one whose `HOST_INFO` names a VRChat client. Negative-caches non-VRChat
+/// ports for 60s to avoid repeatedly probing Wine's internal RPC sockets.
+pub(super) async fn probe_local_vrchat_oscquery(
+    neg_cache: &mut std::collections::HashMap<u16, std::time::Instant>,
+) -> Option<VrchatInstance> {
+    let now = std::time::Instant::now();
+    neg_cache.retain(|_, until| *until > now);
     let ports = tokio::task::spawn_blocking(|| {
         let listening = proc_net_sockets("tcp", Some("0A"));
         let inodes = listening.iter().map(|(_, i)| *i).collect();
@@ -333,6 +338,9 @@ pub(super) async fn probe_local_vrchat_oscquery() -> Option<VrchatInstance> {
     .await
     .unwrap_or_default();
     for port in ports {
+        if neg_cache.contains_key(&port) {
+            continue;
+        }
         let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port);
         if let Some(hi) = oscquery_http_get_json(addr, "/?HOST_INFO").await
             && let Some(name) = hi.get("NAME").and_then(|n| n.as_str())
@@ -343,6 +351,7 @@ pub(super) async fn probe_local_vrchat_oscquery() -> Option<VrchatInstance> {
                 name: name.to_string(),
             });
         }
+        neg_cache.insert(port, now + Duration::from_secs(60));
     }
     None
 }
