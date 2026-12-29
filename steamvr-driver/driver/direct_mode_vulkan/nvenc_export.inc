@@ -6,27 +6,6 @@ LinuxDirectModeVulkan::EncodeFrameResult LinuxDirectModeVulkan::RunEncodedFrame(
                      const float used_gaze_l[2],const float used_gaze_r[2],
                      int64_t cap_ns,int64_t vk_aadt_us,unsigned encode_slot,int64_t* out_nvenc_us,
                      uint64_t ready_value) {
-    if(ready_value && !nvenc_.WaitStereoTimeline(encode_slot,ready_value)) {
-        ++encode_failures_;return EncodeFrameResult::Failed;
-    }
-    const auto result=RunEncodedFrameImpl(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
-        used_gaze_l,used_gaze_r,cap_ns,vk_aadt_us,encode_slot,out_nvenc_us);
-    // Both NVENC inputs have been retired on success, or never consumed.
-    // Do not publish a return dependency if CUDA/NVENC failed.
-    if(ready_value && result!=EncodeFrameResult::Failed) {
-        const uint64_t done=ready_value+1u;
-        if(!nvenc_.SignalStereoTimeline(encode_slot,done) ||
-           !encode_timeline_state_[encode_slot].Returned(done)) {
-            ++encode_failures_;return EncodeFrameResult::Failed;
-        }
-    }
-    return result;
-}
-
-LinuxDirectModeVulkan::EncodeFrameResult LinuxDirectModeVulkan::RunEncodedFrameImpl(const EncodeJob& job,uint32_t eye_w,uint32_t eye_h,
-                     uint32_t cur_enc_codec,uint32_t cur_idr_seq,
-                     const float used_gaze_l[2],const float used_gaze_r[2],
-                     int64_t cap_ns,int64_t vk_aadt_us,unsigned encode_slot,int64_t* out_nvenc_us) {
         // Recheck at consumer entry. Dropping an unencoded frame preserves reference state.
         if(IsEncodeJobStale(job)) { ++late_encode_drops_; return EncodeFrameResult::Skipped; }
         // Connection unavailability is not an encoder failure.
@@ -69,13 +48,32 @@ LinuxDirectModeVulkan::EncodeFrameResult LinuxDirectModeVulkan::RunEncodedFrameI
             if (idr_r) idr_r_cnt_.fetch_add(1, std::memory_order_relaxed);
             if (sent) ++sent_pairs_; else ++socket_skips_;
         };
-        bool ok=false;
+        const uint64_t done = ready_value ? (ready_value + 1u) : 0;
+        bool encode_ok = false;
         if(perf_options_.copy) {
-            ok=nvenc_.EncodeStereo(need_idr,nal_buf_l_,nal_buf_r_,idr_l,idr_r,encode_slot);
-            if(ok)send_pair({nal_buf_l_.data(),nal_buf_l_.size(),idr_l},
-                            {nal_buf_r_.data(),nal_buf_r_.size(),idr_r});
+            nal_buf_l_.clear();
+            nal_buf_r_.clear();
+            idr_l = idr_r = false;
+            encode_ok = nvenc_.WithStereoBitstreamsTimeline(
+                need_idr, encode_slot, ready_value, done,
+                [&](pico_nvenc::DirectStereoNvenc::BitstreamView l,
+                    pico_nvenc::DirectStereoNvenc::BitstreamView r) {
+                    nal_buf_l_.assign(l.data, l.data + l.size);
+                    nal_buf_r_.assign(r.data, r.data + r.size);
+                    idr_l = l.idr;
+                    idr_r = r.idr;
+                });
+            if (encode_ok) {
+                send_pair({nal_buf_l_.data(), nal_buf_l_.size(), idr_l},
+                          {nal_buf_r_.data(), nal_buf_r_.size(), idr_r});
+            }
         } else {
-            ok=nvenc_.WithStereoBitstreams(need_idr,encode_slot,send_pair);
+            encode_ok = nvenc_.WithStereoBitstreamsTimeline(
+                need_idr, encode_slot, ready_value, done, send_pair);
+        }
+        bool ok = encode_ok;
+        if (ready_value != 0 && encode_ok && !encode_timeline_state_[encode_slot].Returned(done)) {
+            ok = false;
         }
         if(!sent)enc_sock_reconnected_=true;
         if(!ok) {
@@ -97,6 +95,14 @@ LinuxDirectModeVulkan::EncodeFrameResult LinuxDirectModeVulkan::RunEncodedFrameI
             }
         }
         return !ok ? EncodeFrameResult::Failed : (sent ? EncodeFrameResult::Encoded : EncodeFrameResult::Skipped);
+}
+
+LinuxDirectModeVulkan::EncodeFrameResult LinuxDirectModeVulkan::RunEncodedFrameImpl(const EncodeJob& job,uint32_t eye_w,uint32_t eye_h,
+                     uint32_t cur_enc_codec,uint32_t cur_idr_seq,
+                     const float used_gaze_l[2],const float used_gaze_r[2],
+                     int64_t cap_ns,int64_t vk_aadt_us,unsigned encode_slot,int64_t* out_nvenc_us) {
+    return RunEncodedFrame(job,eye_w,eye_h,cur_enc_codec,cur_idr_seq,
+        used_gaze_l,used_gaze_r,cap_ns,vk_aadt_us,encode_slot,out_nvenc_us,0);
 }
 
 bool LinuxDirectModeVulkan::DrainAsyncNvencLocked() {

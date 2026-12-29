@@ -116,6 +116,13 @@ public:
     template<class Consumer>
     bool WithStereoBitstreams(bool force_idr,unsigned slot,Consumer&& consume);
 
+    // Zero-copy stereo path with optional Vulkan<->CUDA timeline sync in a single PushCtx.
+    // Signals `signal_val` only when both eyes encode, consume, and retire cleanly.
+    template<class Consumer>
+    bool WithStereoBitstreamsTimeline(bool force_idr,unsigned slot,
+                                      uint64_t wait_val,uint64_t signal_val,
+                                      Consumer&& consume);
+
     // Compatibility API for callers requiring an owning byte buffer.
     bool EncodeStereo(bool force_idr,std::vector<uint8_t>& left,std::vector<uint8_t>& right,
                       bool& idr_l,bool& idr_r,unsigned slot=0);

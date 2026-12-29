@@ -139,7 +139,8 @@
             acquire.dstQueueFamilyIndex = queue_family_;
             acquire.buffer = target_buf;
             acquire.size = VK_WHOLE_SIZE;
-            pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            // Match the COMPUTE_SHADER_BIT timeline wait stage on the QFOT acquire.
+            pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &acquire, 0, nullptr);
         }
         // Per-(slot, eye) LRU descriptor pool: keeps all 3 rotating SteamVR swapchain views

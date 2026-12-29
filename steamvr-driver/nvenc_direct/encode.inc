@@ -23,6 +23,62 @@ inline bool DirectStereoNvenc::WithStereoBitstreams(bool force_idr,unsigned slot
     return ok && retired_l && retired_r;
 }
 
+template<class Consumer>
+inline bool DirectStereoNvenc::WithStereoBitstreamsTimeline(
+    bool force_idr,unsigned slot,
+    uint64_t wait_val,uint64_t signal_val,
+    Consumer&& consume) {
+    if(!ready_ || desktop_pitch_ || slot>1 || (slot && !stereo_second_ptr_) || !PushCtx())
+        return false;
+    void* sem = (slot < 2) ? stereo_timeline_[slot] : nullptr;
+    void* stream = (sem && EnsureTimelineStream()) ? timeline_stream_ : nullptr;
+    bool ok = true;
+    if (wait_val > 0) {
+        if (!sem || !timeline_wait_ || !timeline_sync_) {
+            PopCtx();
+            return false;
+        }
+        TimelineWaitParams params{};
+        params.params.value = wait_val;
+        static const bool force_host_sync = [] {
+            const char* env = std::getenv("PICO_NVENC_TIMELINE_HOST_SYNC");
+            return env && std::strcmp(env, "1") == 0;
+        }();
+        const bool gpu_ordered = io_streams_bound_ && stream != nullptr &&
+                                 stream == timeline_stream_ && !force_host_sync;
+        ok = timeline_wait_(&sem, &params, 1, stream) == CUDA_SUCCESS &&
+             (gpu_ordered || timeline_sync_(stream) == CUDA_SUCCESS);
+    }
+    PendingEye l{}, r{};
+    LockedEye left{}, right{};
+    if (ok) {
+        const bool submitted_l = SubmitEye(0, force_idr, l, false, slot);
+        const bool submitted_r = SubmitEye(1, force_idr, r, false, slot);
+        const bool ok_l = LockEye(0, submitted_l, left);
+        const bool ok_r = LockEye(1, submitted_r, right);
+        ok = ok_l && ok_r;
+        if (ok) {
+            try { consume(left.view, right.view); }
+            catch (...) { ok = false; }
+        }
+    }
+    // Always retire both eyes on every exit path.
+    const bool retired_l = RetireEye(0, l, left);
+    const bool retired_r = RetireEye(1, r, right);
+    bool signaled = true;
+    if (signal_val > 0 && ok && retired_l && retired_r) {
+        if (!sem || !timeline_signal_) {
+            signaled = false;
+        } else {
+            TimelineSignalParams params{};
+            params.params.value = signal_val;
+            signaled = timeline_signal_(&sem, &params, 1, stream) == CUDA_SUCCESS;
+        }
+    }
+    PopCtx();
+    return ok && retired_l && retired_r && signaled;
+}
+
 inline bool DirectStereoNvenc::EncodeStereo(
     bool force_idr,std::vector<uint8_t>& left,std::vector<uint8_t>& right,
     bool& idr_l,bool& idr_r,unsigned slot) {
