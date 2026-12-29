@@ -418,39 +418,54 @@ pub(crate) fn vaapi_gst_args(
     Some(a)
 }
 
-#[derive(Default)]
 pub(crate) struct GdpFrames {
     pending: BytesMut,
 }
 
+impl Default for GdpFrames {
+    fn default() -> Self {
+        Self {
+            pending: BytesMut::with_capacity(512 * 1024),
+        }
+    }
+}
+
 impl GdpFrames {
+    const HEADER_LEN: usize = 62;
+    const BUFFER_TYPE: u16 = 1;
+    const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
+
     pub(crate) fn read_buf_mut(&mut self, min_spare: usize) -> &mut BytesMut {
-        if self.pending.capacity() - self.pending.len() < min_spare {
-            self.pending.reserve(min_spare);
+        let mut want = min_spare;
+        if self.pending.len() >= 10 && self.pending[..2] == [1, 0] {
+            let size = u32::from_be_bytes(self.pending[6..10].try_into().unwrap()) as usize;
+            if size <= Self::MAX_PAYLOAD {
+                let total = Self::HEADER_LEN.saturating_add(size);
+                want = want.max(total.saturating_sub(self.pending.len()));
+            }
+        }
+        if self.pending.capacity() - self.pending.len() < want {
+            self.pending.reserve(want);
         }
         &mut self.pending
     }
 
     pub(crate) fn drain_into(&mut self, frames: &mut Vec<Bytes>) -> std::io::Result<()> {
-        const HEADER_LEN: usize = 62;
-        const BUFFER_TYPE: u16 = 1;
-        const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
-
         frames.clear();
-        while self.pending.len() >= HEADER_LEN {
+        while self.pending.len() >= Self::HEADER_LEN {
             let kind = u16::from_be_bytes(self.pending[4..6].try_into().unwrap());
             let size = u32::from_be_bytes(self.pending[6..10].try_into().unwrap()) as usize;
-            if self.pending[..2] != [1, 0] || size > MAX_PAYLOAD {
+            if self.pending[..2] != [1, 0] || size > Self::MAX_PAYLOAD {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "invalid GStreamer Data Protocol header",
                 ));
             }
-            if self.pending.len() < HEADER_LEN + size {
+            if self.pending.len() < Self::HEADER_LEN + size {
                 break;
             }
-            self.pending.advance(HEADER_LEN);
-            if kind == BUFFER_TYPE && size != 0 {
+            self.pending.advance(Self::HEADER_LEN);
+            if kind == Self::BUFFER_TYPE && size != 0 {
                 frames.push(self.pending.split_to(size).freeze());
             } else {
                 self.pending.advance(size);

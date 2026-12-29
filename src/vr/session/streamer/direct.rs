@@ -53,10 +53,18 @@ pub(super) fn spawn_direct_receiver(
             };
             let mut order = DriverOrder::default();
             let mut pending_left = None::<(EncodedEyePacketHeader, [u8; 2], EyePacket)>;
-            let mut rx_slab = BytesMut::with_capacity(256 * 1024);
+            const RX_SLAB_INIT_BYTES: usize = 1024 * 1024;
+            const RX_SLAB_REPLENISH_THRESHOLD: usize = 512 * 1024;
+            let mut rx_slab = BytesMut::with_capacity(RX_SLAB_INIT_BYTES);
             const HDR_LEN: usize = std::mem::size_of::<EncodedEyePacketHeader>();
 
             loop {
+                if pending_left.is_none()
+                    && rx_slab.is_empty()
+                    && rx_slab.capacity() < RX_SLAB_REPLENISH_THRESHOLD
+                {
+                    rx_slab = BytesMut::with_capacity(RX_SLAB_INIT_BYTES);
+                }
                 if ensure_bytes_mut(&mut stream, &mut rx_slab, HDR_LEN)
                     .await
                     .is_err()
@@ -188,11 +196,17 @@ pub(in crate::vr::session) async fn ensure_bytes_mut<R: tokio::io::AsyncRead + U
     buf: &mut BytesMut,
     needed: usize,
 ) -> std::io::Result<()> {
+    const SLAB_TARGET_BYTES: usize = 1024 * 1024;
     while buf.len() < needed {
         let deficit = needed - buf.len();
         let min_spare = deficit.max(64 * 1024);
         if buf.capacity() - buf.len() < min_spare {
-            buf.reserve(min_spare.max(256 * 1024));
+            if buf.is_empty() {
+                *buf = BytesMut::with_capacity(min_spare.max(SLAB_TARGET_BYTES));
+            } else {
+                let target_cap = (buf.len() + min_spare).max(SLAB_TARGET_BYTES);
+                buf.reserve(target_cap - buf.len());
+            }
         }
         let n = reader.read_buf(buf).await?;
         if n == 0 {

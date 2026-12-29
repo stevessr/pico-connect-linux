@@ -88,18 +88,12 @@ pub struct VideoEncoderConfig {
 /// Whether an Annex-B access unit holds a random-access picture (H.264 IDR, H.265 IRAP).
 /// `None` for codecs this does not parse (AV1): the caller should not gate on it.
 pub fn annexb_is_keyframe(codec: VideoCodecType, au: &[u8]) -> Option<bool> {
-    let is_key = |header: u8| match codec {
-        VideoCodecType::KH264 => header & 0x1f == 5,
-        VideoCodecType::KH265 => (16..=21).contains(&((header >> 1) & 0x3f)),
-        _ => false,
-    };
-    if !matches!(codec, VideoCodecType::KH264 | VideoCodecType::KH265) {
-        return None;
+    match codec {
+        VideoCodecType::KH264 | VideoCodecType::KH265 => {
+            Some(splitters::classify_annexb_sync(codec, au, false))
+        }
+        _ => None,
     }
-    Some(
-        au.windows(4)
-            .any(|w| w[0] == 0 && w[1] == 0 && w[2] == 1 && is_key(w[3])),
-    )
 }
 
 impl Default for VideoEncoderConfig {

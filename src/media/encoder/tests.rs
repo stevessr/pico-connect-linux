@@ -874,6 +874,70 @@ mod keyframe_tests {
             Some(false)
         );
         assert_eq!(annexb_is_keyframe(VideoCodecType::KAv1, &h264_idr), None);
+        // Parameter sets alone must not pass as a keyframe, and a P-slice early-exits
+        // even if later slice payload bytes happen to contain start-code-like patterns.
+        let h264_sps_only = [0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3, 4];
+        let h265_vps_only = [0, 0, 0, 1, 0x40, 1, 0, 0, 0, 1, 0x42, 1];
+        let h264_p_with_fake = [0, 0, 0, 1, 0x41, 0x9A, 0x00, 0x00, 0x01, 0x65, 0x88];
+        let h265_p_with_fake = [0, 0, 0, 1, 0x02, 0x01, 0x80, 0x00, 0x00, 0x01, 0x26, 0x01];
+        assert_eq!(annexb_is_keyframe(VideoCodecType::KH264, &h264_sps_only), Some(false));
+        assert_eq!(annexb_is_keyframe(VideoCodecType::KH265, &h265_vps_only), Some(false));
+        assert!(!is_vr_keyframe_au(VideoCodecType::KH264, &h264_sps_only));
+        assert!(!is_vr_keyframe_au(VideoCodecType::KH265, &h265_vps_only));
+        assert_eq!(annexb_is_keyframe(VideoCodecType::KH264, &h264_p_with_fake), Some(false));
+        assert_eq!(annexb_is_keyframe(VideoCodecType::KH265, &h265_p_with_fake), Some(false));
+    }
+
+    #[test]
+    fn annexb_splitter_zero_copy_handles_leading_garbage_degenerate_nals_and_trailing_sc() {
+        // Multi-NAL IDR with leading garbage and degenerate short NAL between SPS and IDR.
+        let mut s = AnnexBAuSplitter::new(VideoCodecType::KH264);
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]); // leading garbage
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E]); // SPS
+        stream.extend_from_slice(&[0, 0, 1, 0x00]); // degenerate 1-byte NAL (dropped)
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80]); // PPS
+        stream.extend_from_slice(&[0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21]); // IDR
+        stream.extend_from_slice(&[0, 0, 0, 1]); // trailing incomplete start code of next AU
+
+        let aus = s.push(&stream);
+        assert!(aus.is_empty(), "IDR awaits next NAL header to know if it starts a new AU");
+        assert!(s.has_pending());
+        // Flush releases the complete IDR AU and preserves the trailing start code for the next read.
+        let idr = s.flush_pending().expect("IDR flushed");
+        assert_eq!(
+            &idr[..],
+            &[
+                0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E,
+                0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80,
+                0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21,
+            ]
+        );
+        assert!(!s.has_pending());
+
+        // Appending the remaining bytes of the next P-slice completes it using the preserved start code.
+        let aus2 = s.push(&[0x41, 0x9A, 0x11, 0x22]);
+        assert!(aus2.is_empty());
+        assert!(s.has_pending());
+        let p = s.flush_pending().expect("P-slice flushed");
+        assert_eq!(&p[..], &[0, 0, 0, 1, 0x41, 0x9A, 0x11, 0x22]);
+        assert!(!s.has_pending());
+
+        // Verify multi-NAL IDR zero-copy slice comes directly from splitter's buffer allocation.
+        let mut s2 = AnnexBAuSplitter::new(VideoCodecType::KH265);
+        let mut hevc = Vec::new();
+        hevc.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01, 0x0C]);
+        hevc.extend_from_slice(&[0, 0, 0, 1, 0x42, 0x01, 0x01]);
+        hevc.extend_from_slice(&[0, 0, 0, 1, 0x26, 0x01, 0x80, 0xAA, 0xBB]);
+        hevc.extend_from_slice(&[0, 0, 0, 1, 0x02, 0x01, 0x80, 0xCC]);
+        let rb = s2.read_buf_mut(hevc.len());
+        let base_ptr = rb.as_ptr();
+        rb.extend_from_slice(&hevc);
+        let mut out = Vec::new();
+        s2.drain_into(&mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].as_ptr(), base_ptr, "multi-NAL IDR should be zero-copy from buf");
+        assert_eq!(&out[0][..], &hevc[..hevc.len() - 8]);
     }
 
     #[test]

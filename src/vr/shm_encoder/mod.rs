@@ -14,7 +14,7 @@ use pipeline::{OutputRx, Progress, Worker, drain_to_newest_pair, run, start};
 
 use super::{EyePacket, FramePoseMeta};
 use crate::{
-    media::encoder::{EncoderBackend, VideoEncoderConfig, annexb_is_keyframe, is_vr_keyframe_au},
+    media::encoder::{EncoderBackend, VideoEncoderConfig, is_vr_keyframe_au},
     proto::ps_rpc::video_codec_config::VideoCodecType,
 };
 use bytes::Bytes;
@@ -140,10 +140,7 @@ static NATIVE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(
 fn is_vr_encoded_keyframe(codec: VideoCodecType, au: &[u8]) -> bool {
     if codec == VideoCodecType::KAv1 {
         crate::media::encoder::is_desktop_keyframe_au(codec, au)
-    } else if codec == VideoCodecType::KH265 {
-        // is_vr_keyframe_au already enforces annexb_is_keyframe == Some(true) for HEVC.
-        is_vr_keyframe_au(codec, au)
     } else {
-        is_vr_keyframe_au(codec, au) && annexb_is_keyframe(codec, au) == Some(true)
+        is_vr_keyframe_au(codec, au)
     }
 }

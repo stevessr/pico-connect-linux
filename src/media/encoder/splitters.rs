@@ -24,7 +24,11 @@ impl EncoderPipe {
         }
         Self {
             plain: (!framed).then(|| VideoFrameSplitter::new(codec)),
-            buf: BytesMut::new(),
+            buf: if framed {
+                BytesMut::with_capacity(512 * 1024)
+            } else {
+                BytesMut::new()
+            },
             remaining: None,
         }
     }
@@ -33,8 +37,11 @@ impl EncoderPipe {
         if let Some(plain) = &mut self.plain {
             return plain.read_buf_mut(min_spare);
         }
-        if self.buf.capacity() - self.buf.len() < min_spare {
-            self.buf.reserve(min_spare);
+        let want = self
+            .remaining
+            .map_or(min_spare, |rem| rem.saturating_sub(self.buf.len()).max(min_spare));
+        if self.buf.capacity() - self.buf.len() < want {
+            self.buf.reserve(want);
         }
         &mut self.buf
     }
@@ -215,7 +222,8 @@ impl Default for IvfFrameSplitter {
 pub struct AnnexBAuSplitter {
     codec: VideoCodecType,
     buf: BytesMut,
-    pending_au: BytesMut,
+    /// End byte offset of already-classified NALs belonging to the current pending AU (`buf[..au_end]`).
+    au_end: usize,
     has_vcl_in_pending: bool,
     /// Offset in `buf` where the next start-code search should resume, avoiding O(N^2) rescans.
     scan_offset: usize,
@@ -226,7 +234,7 @@ impl AnnexBAuSplitter {
         Self {
             codec,
             buf: BytesMut::with_capacity(512 * 1024),
-            pending_au: BytesMut::with_capacity(256 * 1024),
+            au_end: 0,
             has_vcl_in_pending: false,
             scan_offset: 0,
         }
@@ -234,7 +242,11 @@ impl AnnexBAuSplitter {
 
     #[inline]
     pub(super) fn take_pending_au(&mut self) -> Bytes {
-        self.pending_au.split().freeze()
+        let end = self.au_end;
+        self.au_end = 0;
+        self.has_vcl_in_pending = false;
+        self.scan_offset = self.scan_offset.saturating_sub(end);
+        self.buf.split_to(end).freeze()
     }
 
     pub fn read_buf_mut(&mut self, min_spare: usize) -> &mut BytesMut {
@@ -263,78 +275,85 @@ impl AnnexBAuSplitter {
             2
         };
 
-        while let Some((first_pos, first_len)) = find_start_code(&self.buf, 0) {
-            if first_pos > 0 {
-                self.buf.advance(first_pos);
-                self.scan_offset = 0;
+        while let Some((first_pos, first_len)) = find_start_code(&self.buf, self.au_end) {
+            if first_pos > self.au_end {
+                if self.au_end == 0 {
+                    // Discard leading garbage before the first start code.
+                    self.buf.advance(first_pos);
+                    self.scan_offset = 0;
+                } else {
+                    let gap = first_pos - self.au_end;
+                    let len = self.buf.len();
+                    self.buf.copy_within(first_pos..len, self.au_end);
+                    self.buf.truncate(len - gap);
+                    self.scan_offset = self.au_end;
+                }
+                continue;
             }
-            let search_from = self.scan_offset.max(first_len);
+            let nal_start = first_pos + first_len;
+            let search_from = self.scan_offset.max(nal_start);
             let Some((next_pos, next_sc_len)) = find_start_code(&self.buf, search_from) else {
-                if self.has_vcl_in_pending && self.buf.len() >= first_len + min_peek {
-                    let b0 = self.buf[first_len];
-                    let b1 = self.buf[first_len + 1];
-                    let b2 = self.buf.get(first_len + 2).copied();
+                if self.has_vcl_in_pending && self.buf.len() >= nal_start + min_peek {
+                    let b0 = self.buf[nal_start];
+                    let b1 = self.buf[nal_start + 1];
+                    let b2 = self.buf.get(nal_start + 2).copied();
                     let (starts_new_au, _) = self.classify_nal(b0, b1, b2);
-                    if starts_new_au && !self.pending_au.is_empty() {
+                    if starts_new_au && self.au_end > 0 {
                         out.push(self.take_pending_au());
-                        self.has_vcl_in_pending = false;
+                        self.scan_offset = self.buf.len().saturating_sub(3).max(first_len);
+                        break;
                     }
                 }
-                self.scan_offset = self.buf.len().saturating_sub(3).max(first_len);
+                self.scan_offset = self.buf.len().saturating_sub(3).max(nal_start);
                 break;
             };
 
-            if next_pos <= first_len + 1 {
-                self.buf.advance(next_pos);
-                self.scan_offset = 0;
+            if next_pos <= nal_start + 1 {
+                // Degenerate short NAL (0 or 1 byte payload): excise without copying valid AUs.
+                if self.au_end == 0 {
+                    self.buf.advance(next_pos);
+                    self.scan_offset = 0;
+                } else {
+                    let drop_len = next_pos - self.au_end;
+                    let len = self.buf.len();
+                    self.buf.copy_within(next_pos..len, self.au_end);
+                    self.buf.truncate(len - drop_len);
+                    self.scan_offset = self.au_end;
+                }
                 continue;
             }
-            let b2 = if first_len + 2 < next_pos {
-                Some(self.buf[first_len + 2])
+            let b2 = if nal_start + 2 < next_pos {
+                Some(self.buf[nal_start + 2])
             } else {
                 None
             };
             let (starts_new_au, is_vcl) =
-                self.classify_nal(self.buf[first_len], self.buf[first_len + 1], b2);
+                self.classify_nal(self.buf[nal_start], self.buf[nal_start + 1], b2);
 
-            if self.has_vcl_in_pending && starts_new_au && !self.pending_au.is_empty() {
+            if self.has_vcl_in_pending && starts_new_au && self.au_end > 0 {
+                let emitted = self.au_end;
                 out.push(self.take_pending_au());
-                self.has_vcl_in_pending = false;
-            }
-
-            // Fast path for single-NAL access units (typical P-frame): skip copying into pending_au.
-            if self.pending_au.is_empty()
-                && is_vcl
-                && self.buf.len() >= next_pos + next_sc_len + min_peek
-            {
-                let (next_starts, _) = self.classify_nal(
-                    self.buf[next_pos + next_sc_len],
-                    self.buf[next_pos + next_sc_len + 1],
-                    self.buf.get(next_pos + next_sc_len + 2).copied(),
-                );
-                if next_starts {
-                    out.push(self.buf.split_to(next_pos).freeze());
-                    self.scan_offset = 0;
-                    continue;
+                self.au_end = next_pos - emitted;
+                self.has_vcl_in_pending = is_vcl;
+                self.scan_offset = self.au_end;
+            } else {
+                self.au_end = next_pos;
+                if is_vcl {
+                    self.has_vcl_in_pending = true;
                 }
+                self.scan_offset = self.au_end;
             }
 
-            self.pending_au.extend_from_slice(&self.buf[..next_pos]);
-            if is_vcl {
-                self.has_vcl_in_pending = true;
-            }
-            self.buf.advance(next_pos);
-            self.scan_offset = 0;
-
-            if self.has_vcl_in_pending && self.buf.len() >= next_sc_len + min_peek {
+            let next_nal_start = self.au_end + next_sc_len;
+            if self.has_vcl_in_pending && self.buf.len() >= next_nal_start + min_peek {
                 let (next_starts, _) = self.classify_nal(
-                    self.buf[next_sc_len],
-                    self.buf[next_sc_len + 1],
-                    self.buf.get(next_sc_len + 2).copied(),
+                    self.buf[next_nal_start],
+                    self.buf[next_nal_start + 1],
+                    self.buf.get(next_nal_start + 2).copied(),
                 );
-                if next_starts && !self.pending_au.is_empty() {
+                if next_starts && self.au_end > 0 {
                     out.push(self.take_pending_au());
-                    self.has_vcl_in_pending = false;
+                    self.scan_offset = 0;
                 }
             }
         }
@@ -370,7 +389,7 @@ impl AnnexBAuSplitter {
     }
 
     pub fn has_pending(&self) -> bool {
-        if self.has_vcl_in_pending && !self.pending_au.is_empty() {
+        if self.has_vcl_in_pending && self.au_end > 0 {
             return true;
         }
         let min_peek = if self.codec == VideoCodecType::KH265 {
@@ -378,7 +397,7 @@ impl AnnexBAuSplitter {
         } else {
             2
         };
-        if let Some((pos, sc_len)) = find_start_code(&self.buf, 0)
+        if let Some((pos, sc_len)) = find_start_code(&self.buf, self.au_end)
             && self.buf.len() >= pos + sc_len + min_peek
         {
             let (_, is_vcl) = self.classify_nal(
@@ -399,44 +418,51 @@ impl AnnexBAuSplitter {
         } else {
             2
         };
-        if let Some((first_pos, first_len)) = find_start_code(&self.buf, 0) {
-            if first_pos > 0 {
-                self.buf.advance(first_pos);
-                self.scan_offset = 0;
+        if let Some((first_pos, first_len)) = find_start_code(&self.buf, self.au_end) {
+            if first_pos > self.au_end {
+                if self.au_end == 0 {
+                    self.buf.advance(first_pos);
+                    self.scan_offset = 0;
+                } else {
+                    let gap = first_pos - self.au_end;
+                    let len = self.buf.len();
+                    self.buf.copy_within(first_pos..len, self.au_end);
+                    self.buf.truncate(len - gap);
+                    self.scan_offset = self.au_end;
+                }
             }
-            if self.buf.len() < first_len + min_peek {
+            let nal_start = self.au_end + first_len;
+            if self.buf.len() < nal_start + min_peek {
                 // Idle is not EOF. Release the complete AU but keep the
                 // following start code and partial header for the next read.
-                if self.has_vcl_in_pending && !self.pending_au.is_empty() {
-                    self.has_vcl_in_pending = false;
+                if self.has_vcl_in_pending && self.au_end > 0 {
+                    let out = self.take_pending_au();
                     self.scan_offset = 0;
-                    return Some(self.take_pending_au());
+                    return Some(out);
                 }
                 return None;
             }
             let (starts_new_au, is_vcl) = self.classify_nal(
-                self.buf[first_len],
-                self.buf[first_len + 1],
-                self.buf.get(first_len + 2).copied(),
+                self.buf[nal_start],
+                self.buf[nal_start + 1],
+                self.buf.get(nal_start + 2).copied(),
             );
-            if self.has_vcl_in_pending && starts_new_au && !self.pending_au.is_empty() {
-                self.has_vcl_in_pending = false;
-                return Some(self.take_pending_au());
+            if self.has_vcl_in_pending && starts_new_au && self.au_end > 0 {
+                let out = self.take_pending_au();
+                self.scan_offset = 0;
+                return Some(out);
             }
             if self.has_vcl_in_pending || is_vcl {
+                self.au_end = 0;
                 self.has_vcl_in_pending = false;
                 self.scan_offset = 0;
-                if self.pending_au.is_empty() {
-                    return Some(self.buf.split().freeze());
-                }
-                self.pending_au.extend_from_slice(&self.buf);
-                self.buf.clear();
-                return Some(self.take_pending_au());
+                return Some(self.buf.split().freeze());
             }
             None
-        } else if self.has_vcl_in_pending && !self.pending_au.is_empty() {
-            self.has_vcl_in_pending = false;
-            Some(self.take_pending_au())
+        } else if self.has_vcl_in_pending && self.au_end > 0 {
+            let out = self.take_pending_au();
+            self.scan_offset = 0;
+            Some(out)
         } else {
             None
         }
@@ -481,11 +507,10 @@ pub(crate) fn find_start_code(buf: &[u8], from: usize) -> Option<(usize, usize)>
     None
 }
 
-/// The VR decoder needs an actual HEVC IRAP, not just parameter sets.
-/// Keep the fast first-slice rejection for P pictures and desktop semantics.
+/// The VR decoder needs an actual H.264 IDR / H.265 IRAP, not just parameter sets.
+/// Single-pass SWAR start-code scan with early exit on the first non-sync VCL slice.
 pub(crate) fn is_vr_keyframe_au(codec: VideoCodecType, au: &[u8]) -> bool {
-    is_keyframe_au(codec, au)
-        && (codec != VideoCodecType::KH265 || annexb_is_keyframe(codec, au) == Some(true))
+    classify_annexb_sync(codec, au, false)
 }
 
 /// Return true if an encoded Access Unit starts a keyframe / sync point (IDR / VPS+SPS).
