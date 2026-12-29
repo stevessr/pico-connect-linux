@@ -243,7 +243,7 @@ impl PeerSession {
             let mut ev = std::mem::take(&mut self.decode_scratch.vr_motion_tracker);
             ev.clear();
             if ev.merge(em.contents.as_slice()).is_ok() {
-                self.record_telemetry(|st| st.record_tracker_locations(&ev));
+                self.record_motion_tracker_locations_throttled(&ev);
                 if self.app_connected && self.cfg.enable_body_tracking && self.active_vr.is_some() { self.vr_hub.on_motion_tracker_locations(&ev); }
             }
             self.decode_scratch.vr_motion_tracker = ev;

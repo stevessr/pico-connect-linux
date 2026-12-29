@@ -95,6 +95,7 @@ impl PeerSession {
             audio_paused: Arc::new(AtomicBool::new(false)),
             cursor_observer: None,
             decode_scratch: EventDecodeScratch::default(),
+            last_motion_tracker_ui_at: None,
             video_tx_channels: HashMap::new(),
             audio_tx_channels: HashMap::new(),
             remote_mic_channel: None,

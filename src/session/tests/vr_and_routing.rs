@@ -473,4 +473,60 @@ async fn decode_scratch_reuses_buffers_across_high_rate_events() {
     assert_eq!(session.decode_scratch.vr_motion_tracker.tracker_locations.as_ptr(), mt_ptr);
     let tracker_pose = session.vr_hub.snapshot().motion_trackers.poses[&7];
     assert!((tracker_pose.pos[0] - 0.5).abs() < 1e-6);
+
+    // VIEW_LOCATIONS reuses its scratch Vec<DevicePose>.
+    let view_msg = |x: f32| {
+        make_event_message(
+            event_types::VIEW_LOCATIONS,
+            &ViewLocationsEvent {
+                timestamp_ns: 1,
+                pose_arr: vec![crate::proto::ps_rpc::DevicePose {
+                    position: Some(crate::proto::ps_rpc::Vector { x, y: 1.5, z: 0.0 }),
+                    rotation: Some(crate::proto::ps_rpc::Quaternion {
+                        x: 0.0,
+                        y: 0.0,
+                        z: 0.0,
+                        w: 1.0,
+                    }),
+                    ..Default::default()
+                }],
+            },
+        )
+    };
+    session.dispatch_vr_event_message(&view_msg(0.1));
+    let view_ptr = session.decode_scratch.vr_view_locations.pose_arr.as_ptr();
+    session.dispatch_vr_event_message(&view_msg(0.2));
+    assert_eq!(
+        session.decode_scratch.vr_view_locations.pose_arr.as_ptr(),
+        view_ptr
+    );
+
+    // Motion tracker UI telemetry is throttled locally without locking RuntimeState.
+    let status = Arc::new(RwLock::new(RuntimeState::default()));
+    {
+        let mut st = status.write().unwrap();
+        st.connected_peer = Some(ConnectedPeerInfo {
+            session_id: session.session_id,
+            hmd_name: "PICO 4 Pro".into(),
+            hmd_model: crate::headset::HeadsetModel::from_device_name("PICO 4 Pro"),
+            protocol_version: "20.6.7".into(),
+            protocol: crate::headset::PeerProtocol::Modern,
+            hmd_os: "Android".into(),
+            peer_addr: "127.0.0.1:0".into(),
+            is_usb: false,
+            desktop_streaming: false,
+            vr_streaming: true,
+        });
+    }
+    session.status = Some(Arc::clone(&status));
+    let rev_before = status.read().unwrap().state_revision;
+    session.dispatch_vr_event_message(&mt_msg(7, 0.75));
+    assert!(session.last_motion_tracker_ui_at.is_some());
+    let rev_after_first = status.read().unwrap().state_revision;
+    assert_eq!(rev_after_first, rev_before.wrapping_add(1));
+
+    session.dispatch_vr_event_message(&mt_msg(7, 0.9));
+    assert_eq!(status.read().unwrap().state_revision, rev_after_first);
+    let tracker_pose = session.vr_hub.snapshot().motion_trackers.poses[&7];
+    assert!((tracker_pose.pos[0] - 0.9).abs() < 1e-6);
 }

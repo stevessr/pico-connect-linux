@@ -166,6 +166,7 @@ fn cap_refresh_rates(displays: &[DisplayInfo], fps: u32) -> Vec<DisplayInfo> {
 pub(super) struct EventDecodeScratch {
     vr_event: EventMessage,
     vr_pose: DevicePoseEvent,
+    vr_view_locations: ViewLocationsEvent,
     vr_face: FacialSimulationDataEvent,
     vr_hand: HandJointLocationsEvent,
     vr_body: BodyJointLocationsEvent,
@@ -267,6 +268,7 @@ pub struct PeerSession {
     audio_paused: Arc<AtomicBool>,
     cursor_observer: Option<CursorStyleObserver>,
     decode_scratch: EventDecodeScratch,
+    last_motion_tracker_ui_at: Option<Instant>,
     /// Remote TX channel handles keyed by `stream_id`, updated when `SetStreamingSessionParamResponse`
     /// returns the HMD's allocated remote RX channel numbers.
     video_tx_channels: HashMap<Vec<u8>, (Arc<AtomicU8>, mpsc::Sender<()>)>,

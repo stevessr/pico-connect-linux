@@ -28,6 +28,30 @@ impl PeerSession {
         Ok(())
     }
 
+    pub(super) fn record_motion_tracker_locations_throttled(
+        &mut self,
+        ev: &crate::proto::ps_rpc::LocateMotionTrackerData,
+    ) {
+        let now = Instant::now();
+        if self
+            .last_motion_tracker_ui_at
+            .is_some_and(|prev| now.saturating_duration_since(prev) < Duration::from_millis(100))
+        {
+            return;
+        }
+        let mut updated = false;
+        self.record_telemetry_if(|st| {
+            let before = st.motion_tracker_locations.len();
+            st.record_tracker_locations(ev);
+            updated = st.motion_tracker_locations.len() != before
+                || !st.motion_tracker_locations.is_empty();
+            updated
+        });
+        if updated {
+            self.last_motion_tracker_ui_at = Some(now);
+        }
+    }
+
     pub(super) fn dispatch_vr_event_message(&mut self, em: &EventMessage) {
         let raw_etype = String::from_utf8_lossy(&em.event_type);
         let etype = raw_etype.rsplit('.').next().unwrap_or(raw_etype.as_ref());
@@ -59,24 +83,7 @@ impl PeerSession {
                 if ev.merge(em.contents.as_slice()).is_ok() {
                     // Throttle GUI RuntimeState clones and state_revision bumps to <=10 Hz;
                     // the live SteamVR hub below still receives every sample.
-                    self.record_telemetry_if(|st| {
-                        let now = Instant::now();
-                        let due = st
-                            .motion_tracker_locations
-                            .values()
-                            .map(|(at, _)| *at)
-                            .max()
-                            .is_none_or(|prev| {
-                                now.saturating_duration_since(prev) >= Duration::from_millis(100)
-                            });
-                        if !due {
-                            return false;
-                        }
-                        let before = st.motion_tracker_locations.len();
-                        st.record_tracker_locations(&ev);
-                        st.motion_tracker_locations.len() != before
-                            || !st.motion_tracker_locations.is_empty()
-                    });
+                    self.record_motion_tracker_locations_throttled(&ev);
                     if self.app_connected && self.cfg.enable_body_tracking && self.active_vr.is_some() { self.vr_hub.on_motion_tracker_locations(&ev); }
                 }
                 self.decode_scratch.vr_motion_tracker = ev;
@@ -104,8 +111,9 @@ impl PeerSession {
                 }
             }
             event_types::VIEW_LOCATIONS => {
-                if let Ok(ev) = ViewLocationsEvent::decode(em.contents.as_slice()) {
-                    self.vr_hub.on_view_locations(&ev);
+                self.decode_scratch.vr_view_locations.clear();
+                if self.decode_scratch.vr_view_locations.merge(em.contents.as_slice()).is_ok() {
+                    self.vr_hub.on_view_locations(&self.decode_scratch.vr_view_locations);
                 }
             }
             event_types::CONTROLLER_BUTTON => {
