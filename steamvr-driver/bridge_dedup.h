@@ -140,4 +140,118 @@ private:
     T last_{};
 };
 
+struct HandInputDelta {
+    bool idx_val = false;
+    bool idx_click = false;
+    bool trig_touch = false;
+    bool mid_val = false;
+    bool mid_click = false;
+    bool rng_val = false;
+    bool rng_click = false;
+    bool pnk_val = false;
+    bool pnk_click = false;
+    bool grp_val = false;
+    bool grp_click = false;
+    bool idx_point = false;
+};
+
+class HandInputDedup {
+public:
+    HandInputDelta Update(float idx_v, bool idx_c, bool trig_touch,
+                          float mid_v, bool mid_c,
+                          float rng_v, bool rng_c,
+                          float pnk_v, bool pnk_c,
+                          float grp_v, bool grp_c,
+                          bool idx_point) {
+        if (!has_input_) {
+            has_input_ = true;
+            idx_v_ = idx_v;
+            idx_c_ = idx_c;
+            trig_touch_ = trig_touch;
+            mid_v_ = mid_v;
+            mid_c_ = mid_c;
+            rng_v_ = rng_v;
+            rng_c_ = rng_c;
+            pnk_v_ = pnk_v;
+            pnk_c_ = pnk_c;
+            grp_v_ = grp_v;
+            grp_c_ = grp_c;
+            idx_point_ = idx_point;
+            return {true, true, true, true, true, true, true, true, true, true, true, true};
+        }
+        HandInputDelta d{};
+        if (!BitEq(idx_v, idx_v_)) { idx_v_ = idx_v; d.idx_val = true; }
+        if (idx_c != idx_c_) { idx_c_ = idx_c; d.idx_click = true; }
+        if (trig_touch != trig_touch_) { trig_touch_ = trig_touch; d.trig_touch = true; }
+        if (!BitEq(mid_v, mid_v_)) { mid_v_ = mid_v; d.mid_val = true; }
+        if (mid_c != mid_c_) { mid_c_ = mid_c; d.mid_click = true; }
+        if (!BitEq(rng_v, rng_v_)) { rng_v_ = rng_v; d.rng_val = true; }
+        if (rng_c != rng_c_) { rng_c_ = rng_c; d.rng_click = true; }
+        if (!BitEq(pnk_v, pnk_v_)) { pnk_v_ = pnk_v; d.pnk_val = true; }
+        if (pnk_c != pnk_c_) { pnk_c_ = pnk_c; d.pnk_click = true; }
+        if (!BitEq(grp_v, grp_v_)) { grp_v_ = grp_v; d.grp_val = true; }
+        if (grp_c != grp_c_) { grp_c_ = grp_c; d.grp_click = true; }
+        if (idx_point != idx_point_) { idx_point_ = idx_point; d.idx_point = true; }
+        return d;
+    }
+
+    void Reset() { has_input_ = false; }
+
+private:
+    bool has_input_ = false;
+    float idx_v_ = 0.0f;
+    float mid_v_ = 0.0f;
+    float rng_v_ = 0.0f;
+    float pnk_v_ = 0.0f;
+    float grp_v_ = 0.0f;
+    bool idx_c_ = false;
+    bool trig_touch_ = false;
+    bool mid_c_ = false;
+    bool rng_c_ = false;
+    bool pnk_c_ = false;
+    bool grp_c_ = false;
+    bool idx_point_ = false;
+};
+
+struct BridgeStateSnapshot {
+    int64_t timestamp_ns = 0;
+    uint32_t dp_mode = 0;
+    uint32_t dp_rotation = 0;
+    uint32_t enc_codec = 0;
+    uint32_t enc_bitrate_kbps = 0;
+    uint32_t fps = 0;
+    uint32_t enc_force_idr_seq = 0;
+    uint32_t enc_aadt_mode = 0;
+    uint32_t valid_hmd_quat = 0;
+    float left_fov[4]{};
+    float right_fov[4]{};
+    float left_gaze[2]{};
+    float right_gaze[2]{};
+    float hmd_rot[4]{};
+    float hmd_pos[3]{};
+    float hmd_ang_vel[3]{};
+};
+static_assert(sizeof(BridgeStateSnapshot) == 128, "BridgeStateSnapshot must have no padding bytes");
+
+class BridgeStateDedup {
+public:
+    bool ShouldEmit(const BridgeStateSnapshot& snap) {
+        if (has_last_ && std::memcmp(&snap, &last_, sizeof(snap)) == 0) {
+            return false;
+        }
+        has_last_ = true;
+        last_ = snap;
+        return true;
+    }
+
+    void Reset() {
+        has_last_ = false;
+        last_ = {};
+    }
+
+private:
+    bool has_last_ = false;
+    BridgeStateSnapshot last_{};
+};
+
 } // namespace pico_bridge

@@ -119,12 +119,89 @@ void TestBodyTrackerDedup() {
     assert(bt.ShouldEmit(true, t));
 }
 
+void TestHandInputDedup() {
+    pico_bridge::HandInputDedup h;
+    auto d = h.Update(0.0f, false, false, 0.0f, false, 0.0f, false, 0.0f, false, 0.0f, false, false);
+    assert(d.idx_val && d.idx_click && d.trig_touch && d.mid_val && d.mid_click &&
+           d.rng_val && d.rng_click && d.pnk_val && d.pnk_click && d.grp_val && d.grp_click && d.idx_point);
+
+    d = h.Update(0.0f, false, false, 0.0f, false, 0.0f, false, 0.0f, false, 0.0f, false, false);
+    assert(!d.idx_val && !d.idx_click && !d.trig_touch && !d.mid_val && !d.mid_click &&
+           !d.rng_val && !d.rng_click && !d.pnk_val && !d.pnk_click && !d.grp_val && !d.grp_click && !d.idx_point);
+
+    d = h.Update(0.4f, false, true, 0.0f, false, 0.0f, false, 0.0f, false, 0.0f, false, true);
+    assert(d.idx_val && !d.idx_click && d.trig_touch && !d.mid_val && !d.mid_click &&
+           !d.rng_val && !d.rng_click && !d.pnk_val && !d.pnk_click && !d.grp_val && !d.grp_click && d.idx_point);
+
+    d = h.Update(0.4f, true, true, 0.7f, true, 0.8f, true, 0.9f, true, 1.0f, true, false);
+    assert(!d.idx_val && d.idx_click && !d.trig_touch && d.mid_val && d.mid_click &&
+           d.rng_val && d.rng_click && d.pnk_val && d.pnk_click && d.grp_val && d.grp_click && d.idx_point);
+
+    // NaN stays bit-equal and does not re-emit every tick.
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    d = h.Update(qnan, true, true, 0.7f, true, 0.8f, true, 0.9f, true, 1.0f, true, false);
+    assert(d.idx_val && !d.idx_click && !d.grp_val);
+    d = h.Update(qnan, true, true, 0.7f, true, 0.8f, true, 0.9f, true, 1.0f, true, false);
+    assert(!d.idx_val && !d.idx_click && !d.grp_val);
+
+    h.Reset();
+    d = h.Update(qnan, true, true, 0.7f, true, 0.8f, true, 0.9f, true, 1.0f, true, false);
+    assert(d.idx_val && d.idx_click && d.trig_touch && d.mid_val && d.mid_click &&
+           d.rng_val && d.rng_click && d.pnk_val && d.pnk_click && d.grp_val && d.grp_click && d.idx_point);
+}
+
+void TestBridgeStateDedup() {
+    pico_bridge::BridgeStateDedup bd;
+    pico_bridge::BridgeStateSnapshot s{};
+    s.timestamp_ns = 1000;
+    s.enc_codec = 2;
+    s.enc_bitrate_kbps = 100000;
+    s.fps = 90;
+    s.valid_hmd_quat = 1;
+    s.hmd_rot[3] = 1.0f;
+    s.left_gaze[0] = s.left_gaze[1] = 0.5f;
+    s.right_gaze[0] = s.right_gaze[1] = 0.5f;
+
+    assert(bd.ShouldEmit(s));
+    assert(!bd.ShouldEmit(s));
+
+    s.timestamp_ns = 2000;
+    assert(bd.ShouldEmit(s));
+    assert(!bd.ShouldEmit(s));
+
+    s.enc_force_idr_seq = 1;
+    assert(bd.ShouldEmit(s));
+    assert(!bd.ShouldEmit(s));
+
+    s.left_gaze[0] = 0.55f;
+    assert(bd.ShouldEmit(s));
+    assert(!bd.ShouldEmit(s));
+
+    s.hmd_pos[1] = 1.65f;
+    assert(bd.ShouldEmit(s));
+    assert(!bd.ShouldEmit(s));
+
+    s.enc_aadt_mode = 1;
+    assert(bd.ShouldEmit(s));
+    assert(!bd.ShouldEmit(s));
+
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    s.hmd_ang_vel[0] = qnan;
+    assert(bd.ShouldEmit(s));
+    assert(!bd.ShouldEmit(s));
+
+    bd.Reset();
+    assert(bd.ShouldEmit(s));
+}
+
 } // namespace
 
 int main() {
     TestControllerInputDedup();
     TestEyeTrackingDedup();
     TestBodyTrackerDedup();
+    TestHandInputDedup();
+    TestBridgeStateDedup();
     std::printf("bridge_dedup: all checks passed\n");
     return 0;
 }

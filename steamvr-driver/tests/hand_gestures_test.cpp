@@ -59,12 +59,24 @@ static void GeometryTests() {
     std::array<double, 4> curls{};
     check(FingerCurls(Hand(), curls) && curls[0] < 0.01 && curls[3] < 0.01, "straight fingers have no curl");
     check(FingerCurls(Hand(false, 1.1), curls) && curls[0] > 0.28 && curls[3] > 0.28, "bent fingers curl");
-    PinchGeometry g;
+    PinchGeometry g, g_pre;
     check(IndexPinchGeometry(Hand(), g) && g.indexDistance > ReleaseDistance && !g.fist, "open hand is not pinching");
+    check(FingerCurls(Hand(), curls) && IndexPinchGeometry(Hand(), curls, g_pre) &&
+              g_pre.indexDistance == g.indexDistance && g_pre.otherDistance == g.otherDistance &&
+              g_pre.fist == g.fist,
+          "precomputed curls overload matches IndexPinchGeometry on open hand");
     check(IndexPinchGeometry(Pinching(), g) && g.indexDistance < PressDistance, "thumb on index tip is a pinch");
+    check(FingerCurls(Pinching(), curls) && IndexPinchGeometry(Pinching(), curls, g_pre) &&
+              g_pre.indexDistance == g.indexDistance && g_pre.otherDistance == g.otherDistance &&
+              g_pre.fist == g.fist,
+          "precomputed curls overload matches IndexPinchGeometry on pinch");
+    check(FingerCurls(Hand(false, 1.1), curls) && IndexPinchGeometry(Hand(false, 1.1), curls, g_pre) && g_pre.fist,
+          "precomputed curls overload detects fist");
     Joints broken = Hand();
     broken[kLittleProximal] = broken[kIndexProximal];
     check(!IndexPinchGeometry(broken, g), "degenerate palm width is rejected");
+    check(FingerCurls(broken, curls) && !IndexPinchGeometry(broken, curls, g_pre),
+          "degenerate palm width is rejected with precomputed curls");
 
     double dot = 0;
     check(PalmUpDot(Hand(false), false, dot) && dot < -0.9, "right palm down");

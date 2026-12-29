@@ -111,6 +111,7 @@ public:
         direct_mode_enabled_ = false;
         object_id_ = vr::k_unTrackedDeviceIndexInvalid;
         eye_dedup_.Reset();
+        bridge_state_dedup_.Reset();
     }
 
     void EnterStandby() override {}
@@ -300,41 +301,61 @@ public:
             }
         }
         {
-            pico_dp::DpEyeMetadata ml{};
-            pico_dp::DpEyeMetadata mr{};
-            for (int i = 0; i < 4; ++i) {
-                ml.fov[i] = pkt.left_fov[i];
-                mr.fov[i] = pkt.right_fov[i];
-                if (valid_hmd_quat) {
-                    ml.orientation[i] = pkt.hmd_rot[i];
-                    mr.orientation[i] = pkt.hmd_rot[i];
-                }
-            }
-            if (valid_hmd_quat) {
-                for (int i = 0; i < 3; ++i) {
-                    ml.position[i] = pkt.hmd_pos[i];
-                    mr.position[i] = pkt.hmd_pos[i];
-                }
-            }
-            ml.gaze[0] = pkt.left_gaze[0];
-            ml.gaze[1] = pkt.left_gaze[1];
-            mr.gaze[0] = pkt.right_gaze[0];
-            mr.gaze[1] = pkt.right_gaze[1];
             direct_vk_.SetDpRelinkSeq(pkt.dp_relink_seq);
-            direct_vk_.SetBridgeState(
-                pkt.dp_mode,
-                pkt.dp_rotation,
-                ml,
-                mr,
-                pkt.enc_codec,
-                pkt.enc_bitrate_kbps,
-                static_cast<uint32_t>(std::lround(new_fps)),
-                pkt.enc_force_idr_seq,
-                pkt.hmd_rot,
-                pkt.hmd_pos,
-                pkt.hmd_ang_vel,
-                pkt.timestamp_ns,
-                pkt.enc_aadt_mode);
+            const uint32_t fps_u = static_cast<uint32_t>(std::lround(new_fps));
+            pico_bridge::BridgeStateSnapshot snap{};
+            snap.timestamp_ns = pkt.timestamp_ns;
+            snap.dp_mode = pkt.dp_mode;
+            snap.dp_rotation = pkt.dp_rotation;
+            snap.enc_codec = pkt.enc_codec;
+            snap.enc_bitrate_kbps = pkt.enc_bitrate_kbps;
+            snap.fps = fps_u;
+            snap.enc_force_idr_seq = pkt.enc_force_idr_seq;
+            snap.enc_aadt_mode = pkt.enc_aadt_mode;
+            snap.valid_hmd_quat = valid_hmd_quat ? 1u : 0u;
+            std::memcpy(snap.left_fov, pkt.left_fov, sizeof(snap.left_fov));
+            std::memcpy(snap.right_fov, pkt.right_fov, sizeof(snap.right_fov));
+            std::memcpy(snap.left_gaze, pkt.left_gaze, sizeof(snap.left_gaze));
+            std::memcpy(snap.right_gaze, pkt.right_gaze, sizeof(snap.right_gaze));
+            std::memcpy(snap.hmd_rot, pkt.hmd_rot, sizeof(snap.hmd_rot));
+            std::memcpy(snap.hmd_pos, pkt.hmd_pos, sizeof(snap.hmd_pos));
+            std::memcpy(snap.hmd_ang_vel, pkt.hmd_ang_vel, sizeof(snap.hmd_ang_vel));
+            if (bridge_state_dedup_.ShouldEmit(snap)) {
+                pico_dp::DpEyeMetadata ml{};
+                pico_dp::DpEyeMetadata mr{};
+                for (int i = 0; i < 4; ++i) {
+                    ml.fov[i] = pkt.left_fov[i];
+                    mr.fov[i] = pkt.right_fov[i];
+                    if (valid_hmd_quat) {
+                        ml.orientation[i] = pkt.hmd_rot[i];
+                        mr.orientation[i] = pkt.hmd_rot[i];
+                    }
+                }
+                if (valid_hmd_quat) {
+                    for (int i = 0; i < 3; ++i) {
+                        ml.position[i] = pkt.hmd_pos[i];
+                        mr.position[i] = pkt.hmd_pos[i];
+                    }
+                }
+                ml.gaze[0] = pkt.left_gaze[0];
+                ml.gaze[1] = pkt.left_gaze[1];
+                mr.gaze[0] = pkt.right_gaze[0];
+                mr.gaze[1] = pkt.right_gaze[1];
+                direct_vk_.SetBridgeState(
+                    pkt.dp_mode,
+                    pkt.dp_rotation,
+                    ml,
+                    mr,
+                    pkt.enc_codec,
+                    pkt.enc_bitrate_kbps,
+                    fps_u,
+                    pkt.enc_force_idr_seq,
+                    pkt.hmd_rot,
+                    pkt.hmd_pos,
+                    pkt.hmd_ang_vel,
+                    pkt.timestamp_ns,
+                    pkt.enc_aadt_mode);
+            }
         }
         if (ipd_changed) {
             vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_UserIpdMeters_Float, new_ipd);
@@ -566,6 +587,7 @@ private:
     float last_ipd_ = 0.064f;
     vr::VRInputComponentHandle_t eye_tracking_ = vr::k_ulInvalidInputComponentHandle;
     pico_bridge::EyeTrackingDedup eye_dedup_;
+    pico_bridge::BridgeStateDedup bridge_state_dedup_;
     AudioNodes audio_nodes_;
     std::chrono::steady_clock::time_point next_audio_check_{};
     bool has_eye_to_head_ = false;

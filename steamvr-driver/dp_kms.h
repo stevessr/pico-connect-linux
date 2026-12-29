@@ -9,6 +9,8 @@
 // Raw uapi ioctls only (no libdrm dependency inside SteamVR's runtime container).
 #pragma once
 
+#include "realtime_thread.h"
+
 #include <drm/drm.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_mode.h>
@@ -44,6 +46,9 @@ public:
         fd_ = fd;
         conn_id_ = conn_id;
         crtc_id_ = plane_id_ = mode_blob_ = 0;
+        prop_fb_id_ = prop_crtc_id_ = prop_src_x_id_ = prop_src_y_id_ = 0;
+        prop_src_w_id_ = prop_src_h_id_ = prop_crtc_x_id_ = prop_crtc_y_id_ = 0;
+        prop_crtc_w_id_ = prop_crtc_h_id_ = prop_in_fence_id_ = 0;
         retimed_ = false;
         no_mode_ = false;
         flip_pending_ = false;
@@ -137,6 +142,19 @@ public:
         for (const char* n : {"FB_ID", "CRTC_ID", "SRC_X", "SRC_Y", "SRC_W", "SRC_H", "CRTC_X", "CRTC_Y",
                               "CRTC_W", "CRTC_H"}) {
             if (!plane_props_.count(n)) return Fail("plane prop missing");
+        }
+        prop_fb_id_ = plane_props_["FB_ID"].id;
+        prop_crtc_id_ = plane_props_["CRTC_ID"].id;
+        prop_src_x_id_ = plane_props_["SRC_X"].id;
+        prop_src_y_id_ = plane_props_["SRC_Y"].id;
+        prop_src_w_id_ = plane_props_["SRC_W"].id;
+        prop_src_h_id_ = plane_props_["SRC_H"].id;
+        prop_crtc_x_id_ = plane_props_["CRTC_X"].id;
+        prop_crtc_y_id_ = plane_props_["CRTC_Y"].id;
+        prop_crtc_w_id_ = plane_props_["CRTC_W"].id;
+        prop_crtc_h_id_ = plane_props_["CRTC_H"].id;
+        if (auto it = plane_props_.find("IN_FENCE_FD"); it != plane_props_.end()) {
+            prop_in_fence_id_ = it->second.id;
         }
 
         // The HMD panel runs at exactly 90.000 Hz, but the EDID's only 5176x2804 timing is 89.939 Hz:
@@ -367,23 +385,53 @@ public:
         return true;
     }
 
-    bool HasInFence() const { return plane_props_.count("IN_FENCE_FD") != 0; }
+    bool HasInFence() const { return prop_in_fence_id_ != 0; }
 
     // Non-blocking page flip with completion event; returns false (errno set) on failure.
     // `in_fence_fd` (sync_file, optional): the display engine waits for it before latching the
     // new FB, so the CPU never has to wait for the GPU.
     bool Flip(uint32_t fb_id, uint64_t user_data, int in_fence_fd = -1) {
-        Atomic a;
-        AddPlaneProps(a, fb_id);
-        if (in_fence_fd >= 0) {
-            auto it = plane_props_.find("IN_FENCE_FD");
-            if (it != plane_props_.end()) a.Add(plane_id_, it->second.id, static_cast<uint64_t>(in_fence_fd));
+        const uint64_t w = mode_.hdisplay;
+        const uint64_t h = mode_.vdisplay;
+        const uint32_t obj_id = plane_id_;
+        uint32_t prop_ids[11] = {
+            prop_fb_id_,
+            prop_crtc_id_,
+            prop_src_x_id_,
+            prop_src_y_id_,
+            prop_src_w_id_,
+            prop_src_h_id_,
+            prop_crtc_x_id_,
+            prop_crtc_y_id_,
+            prop_crtc_w_id_,
+            prop_crtc_h_id_,
+            0,
+        };
+        uint64_t prop_vals[11] = {
+            fb_id,
+            crtc_id_,
+            0,
+            0,
+            w << 16,
+            h << 16,
+            0,
+            0,
+            w,
+            h,
+            0,
+        };
+        uint32_t prop_count = 10;
+        if (in_fence_fd >= 0 && prop_in_fence_id_ != 0) {
+            prop_ids[prop_count] = prop_in_fence_id_;
+            prop_vals[prop_count] = static_cast<uint64_t>(in_fence_fd);
+            ++prop_count;
         }
         {
             std::lock_guard<std::mutex> lk(mu_);
             flip_pending_ = true;
         }
-        if (!Commit(a, DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT, user_data)) {
+        if (!CommitRaw(&obj_id, &prop_count, 1, prop_ids, prop_vals,
+                       DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT, user_data)) {
             std::lock_guard<std::mutex> lk(mu_);
             flip_pending_ = false;
             return false;
@@ -520,6 +568,9 @@ public:
             Ioctl(DRM_IOCTL_MODE_DESTROYPROPBLOB, &db);
         }
         mode_blob_ = 0;
+        prop_fb_id_ = prop_crtc_id_ = prop_src_x_id_ = prop_src_y_id_ = 0;
+        prop_src_w_id_ = prop_src_h_id_ = prop_crtc_x_id_ = prop_crtc_y_id_ = 0;
+        prop_crtc_w_id_ = prop_crtc_h_id_ = prop_in_fence_id_ = 0;
         fd_ = -1;
     }
 
@@ -591,26 +642,27 @@ private:
 
     void AddPlaneProps(Atomic& a, uint32_t fb_id) {
         const uint64_t w = mode_.hdisplay, h = mode_.vdisplay;
-        a.Add(plane_id_, plane_props_["FB_ID"].id, fb_id);
-        a.Add(plane_id_, plane_props_["CRTC_ID"].id, crtc_id_);
-        a.Add(plane_id_, plane_props_["SRC_X"].id, 0);
-        a.Add(plane_id_, plane_props_["SRC_Y"].id, 0);
-        a.Add(plane_id_, plane_props_["SRC_W"].id, w << 16);
-        a.Add(plane_id_, plane_props_["SRC_H"].id, h << 16);
-        a.Add(plane_id_, plane_props_["CRTC_X"].id, 0);
-        a.Add(plane_id_, plane_props_["CRTC_Y"].id, 0);
-        a.Add(plane_id_, plane_props_["CRTC_W"].id, w);
-        a.Add(plane_id_, plane_props_["CRTC_H"].id, h);
+        a.Add(plane_id_, prop_fb_id_, fb_id);
+        a.Add(plane_id_, prop_crtc_id_, crtc_id_);
+        a.Add(plane_id_, prop_src_x_id_, 0);
+        a.Add(plane_id_, prop_src_y_id_, 0);
+        a.Add(plane_id_, prop_src_w_id_, w << 16);
+        a.Add(plane_id_, prop_src_h_id_, h << 16);
+        a.Add(plane_id_, prop_crtc_x_id_, 0);
+        a.Add(plane_id_, prop_crtc_y_id_, 0);
+        a.Add(plane_id_, prop_crtc_w_id_, w);
+        a.Add(plane_id_, prop_crtc_h_id_, h);
     }
 
-    bool Commit(Atomic& a, uint32_t flags, uint64_t user_data) {
+    bool CommitRaw(const uint32_t* objs, const uint32_t* counts, uint32_t obj_count,
+                   const uint32_t* props, const uint64_t* values, uint32_t flags, uint64_t user_data) {
         drm_mode_atomic at{};
         at.flags = flags;
-        at.count_objs = static_cast<uint32_t>(a.objs.size());
-        at.objs_ptr = reinterpret_cast<uintptr_t>(a.objs.data());
-        at.count_props_ptr = reinterpret_cast<uintptr_t>(a.counts.data());
-        at.props_ptr = reinterpret_cast<uintptr_t>(a.props.data());
-        at.prop_values_ptr = reinterpret_cast<uintptr_t>(a.values.data());
+        at.count_objs = obj_count;
+        at.objs_ptr = reinterpret_cast<uintptr_t>(objs);
+        at.count_props_ptr = reinterpret_cast<uintptr_t>(counts);
+        at.props_ptr = reinterpret_cast<uintptr_t>(props);
+        at.prop_values_ptr = reinterpret_cast<uintptr_t>(values);
         at.user_data = user_data;
         int r;
         do {
@@ -619,7 +671,13 @@ private:
         return r == 0;
     }
 
+    bool Commit(Atomic& a, uint32_t flags, uint64_t user_data) {
+        return CommitRaw(a.objs.data(), a.counts.data(), static_cast<uint32_t>(a.objs.size()),
+                         a.props.data(), a.values.data(), flags, user_data);
+    }
+
     void EventLoop() {
+        pico_rt::ConfigureRealtimeMediaThread("dp-kms-event");
         alignas(8) char buf[1024];
         while (!stop_.load()) {
             pollfd p{fd_, POLLIN, 0};
@@ -658,6 +716,10 @@ private:
 
     int fd_ = -1;
     uint32_t conn_id_ = 0, crtc_id_ = 0, plane_id_ = 0, mode_blob_ = 0;
+    uint32_t prop_fb_id_ = 0, prop_crtc_id_ = 0;
+    uint32_t prop_src_x_id_ = 0, prop_src_y_id_ = 0, prop_src_w_id_ = 0, prop_src_h_id_ = 0;
+    uint32_t prop_crtc_x_id_ = 0, prop_crtc_y_id_ = 0, prop_crtc_w_id_ = 0, prop_crtc_h_id_ = 0;
+    uint32_t prop_in_fence_id_ = 0;
     drm_mode_modeinfo mode_{};
     drm_mode_modeinfo edid_mode_{};
     bool retimed_ = false;

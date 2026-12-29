@@ -102,6 +102,7 @@ public:
         pose_handgrip_ = vr::k_ulInvalidInputComponentHandle;
         pose_tip_ = vr::k_ulInvalidInputComponentHandle;
         object_id_ = vr::k_unTrackedDeviceIndexInvalid;
+        hand_input_dedup_.Reset();
     }
     void EnterStandby() override {}
     void* GetComponent(const char*) override { return nullptr; }
@@ -231,7 +232,7 @@ public:
         }
         hg::PinchGeometry geo{};
         std::array<double, 4> curls{};
-        geo_ok = geo_ok && hg::IndexPinchGeometry(joints, geo) && hg::FingerCurls(joints, curls);
+        geo_ok = geo_ok && hg::FingerCurls(joints, curls) && hg::IndexPinchGeometry(joints, curls, geo);
 
         // Left palm up + index pinch held 1 s -> system button (SteamVR Dashboard).
         bool palm_up = false;
@@ -379,22 +380,30 @@ public:
         const bool rng_c = Latch(rng_latched_, rng_v, 0.70f, 0.50f);
         const bool pnk_c = Latch(pnk_latched_, pnk_v, 0.70f, 0.50f);
 
-        inp->UpdateScalarComponent(trigger_val_, idx_v, 0.0);
-        inp->UpdateBooleanComponent(trigger_click_, idx_c, 0.0);
         // Keep `/input/trigger/touch` active while aiming or pinching so overlays that move a
         // laser cursor on touch keep tracking it.
-        inp->UpdateBooleanComponent(trigger_touch_, aim_ok || idx_v >= 0.10f, 0.0);
-        inp->UpdateScalarComponent(index_pinch_, idx_v, 0.0);
-        inp->UpdateBooleanComponent(index_pinch_click_, idx_c, 0.0);
-        inp->UpdateScalarComponent(middle_pinch_, mid_v, 0.0);
-        inp->UpdateBooleanComponent(middle_pinch_click_, mid_c, 0.0);
-        inp->UpdateScalarComponent(ring_pinch_, rng_v, 0.0);
-        inp->UpdateBooleanComponent(ring_pinch_click_, rng_c, 0.0);
-        inp->UpdateScalarComponent(pinky_pinch_, pnk_v, 0.0);
-        inp->UpdateBooleanComponent(pinky_pinch_click_, pnk_c, 0.0);
-        inp->UpdateScalarComponent(grip_val_, grp_v, 0.0);
-        inp->UpdateBooleanComponent(grip_click_, grp_c, 0.0);
-        inp->UpdateBooleanComponent(index_point_, aim_ok && (idx_v < 0.25f) && (grp_v < 0.25f), 0.0);
+        const bool trig_touch = aim_ok || idx_v >= 0.10f;
+        const bool idx_point = aim_ok && (idx_v < 0.25f) && (grp_v < 0.25f);
+        const auto delta = hand_input_dedup_.Update(
+            idx_v, idx_c, trig_touch, mid_v, mid_c, rng_v, rng_c, pnk_v, pnk_c, grp_v, grp_c, idx_point);
+        if (delta.idx_val) {
+            inp->UpdateScalarComponent(trigger_val_, idx_v, 0.0);
+            inp->UpdateScalarComponent(index_pinch_, idx_v, 0.0);
+        }
+        if (delta.idx_click) {
+            inp->UpdateBooleanComponent(trigger_click_, idx_c, 0.0);
+            inp->UpdateBooleanComponent(index_pinch_click_, idx_c, 0.0);
+        }
+        if (delta.trig_touch) inp->UpdateBooleanComponent(trigger_touch_, trig_touch, 0.0);
+        if (delta.mid_val) inp->UpdateScalarComponent(middle_pinch_, mid_v, 0.0);
+        if (delta.mid_click) inp->UpdateBooleanComponent(middle_pinch_click_, mid_c, 0.0);
+        if (delta.rng_val) inp->UpdateScalarComponent(ring_pinch_, rng_v, 0.0);
+        if (delta.rng_click) inp->UpdateBooleanComponent(ring_pinch_click_, rng_c, 0.0);
+        if (delta.pnk_val) inp->UpdateScalarComponent(pinky_pinch_, pnk_v, 0.0);
+        if (delta.pnk_click) inp->UpdateBooleanComponent(pinky_pinch_click_, pnk_c, 0.0);
+        if (delta.grp_val) inp->UpdateScalarComponent(grip_val_, grp_v, 0.0);
+        if (delta.grp_click) inp->UpdateBooleanComponent(grip_click_, grp_c, 0.0);
+        if (delta.idx_point) inp->UpdateBooleanComponent(index_point_, idx_point, 0.0);
 
         // Full 31-bone OpenVR skeleton, attached to the smoothed wrist.
         if (skeleton_ != vr::k_ulInvalidInputComponentHandle) {
@@ -440,6 +449,7 @@ private:
             inp->UpdateBooleanComponent(grip_click_, false, 0.0);
         }
         trig_out_ = grip_out_ = false;
+        hand_input_dedup_.Reset();
     }
 
     // The first 200 gesture events per hand go to vrserver.txt (enough to check a session).
@@ -496,6 +506,7 @@ private:
         raw_ray_deg_ = out_ray_deg_ = 0;
         last_raw_hand_ = {};
         idx_latched_ = mid_latched_ = rng_latched_ = pnk_latched_ = grp_latched_ = false;
+        hand_input_dedup_.Reset();
     }
 
     bool is_left_;
@@ -511,6 +522,7 @@ private:
     bool sys_out_ = false, trig_out_ = false, grip_out_ = false;
     bool applied_smoothing_ = true;
     BridgeHandData last_raw_hand_{};
+    pico_bridge::HandInputDedup hand_input_dedup_;
     uint32_t object_id_ = vr::k_unTrackedDeviceIndexInvalid;
     vr::PropertyContainerHandle_t prop_container_ = vr::k_ulInvalidPropertyContainer;
     std::mutex mu_;

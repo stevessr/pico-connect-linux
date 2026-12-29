@@ -119,6 +119,7 @@ inline void LinuxDpDirectOutput::QueueKmsFlip(int buf, int sync_fd, uint64_t fra
 }
 
 inline void LinuxDpDirectOutput::KmsWatchLoop() {
+    pico_rt::ConfigureRealtimeMediaThread("dp-kms-watch");
     std::unique_lock<std::mutex> lk(kq_mu_);
     while (!kq_stop_) {
         if (kq_watch_.empty()) {
@@ -146,6 +147,7 @@ inline void LinuxDpDirectOutput::KmsWatchLoop() {
 }
 
 inline void LinuxDpDirectOutput::KmsFlipLoop() {
+    pico_rt::ConfigureRealtimeMediaThread("dp-kms-flip");
     const int64_t period_ns = kms_.ModePeriodNs();
     std::unique_lock<std::mutex> lk(kq_mu_);
     while (!kq_stop_) {

@@ -17,6 +17,7 @@
 #include <vulkan/vulkan.h>
 #include <openvr_driver.h>
 
+#include "realtime_thread.h"
 #include "dp_direct_output.h"
 #include "nvenc_direct.h"
 #include "bridge_dedup.h"

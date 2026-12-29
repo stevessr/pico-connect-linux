@@ -1,4 +1,5 @@
 #pragma once
+#include "realtime_thread.h"
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -48,6 +49,7 @@ public:
     }
 private:
     void Loop() {
+        pico_rt::ConfigureRealtimeMediaThread("vr-async-nvenc");
         std::unique_lock<std::mutex> lock(mu_);
         for(;;) {
             cv_.wait(lock,[this]{return busy_||stop_;});

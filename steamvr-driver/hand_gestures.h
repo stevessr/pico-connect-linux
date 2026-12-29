@@ -125,9 +125,7 @@ struct PinchGeometry {
     double indexDistance = 1, otherDistance = 0;  // thumb tip to finger tips, in palm widths
     bool fist = false;
 };
-inline bool IndexPinchGeometry(const Joints& p, PinchGeometry& out) {
-    std::array<double, 4> curls{};
-    if (!FingerCurls(p, curls)) return false;
+inline bool IndexPinchGeometry(const Joints& p, const std::array<double, 4>& curls, PinchGeometry& out) {
     // Proximal index-to-little width gives a stable scale independent of palm orientation.
     double width = Length(p[kIndexProximal] - p[kLittleProximal]);
     if (!std::isfinite(width) || width < 0.025 || width > 0.18) return false;
@@ -136,6 +134,11 @@ inline bool IndexPinchGeometry(const Joints& p, PinchGeometry& out) {
         std::min({Length(p[kThumbTip] - p[15]), Length(p[kThumbTip] - p[20]), Length(p[kThumbTip] - p[25])}) / width;
     out.fist = *std::min_element(curls.begin(), curls.end()) >= 0.28;
     return std::isfinite(out.indexDistance) && std::isfinite(out.otherDistance);
+}
+inline bool IndexPinchGeometry(const Joints& p, PinchGeometry& out) {
+    std::array<double, 4> curls{};
+    if (!FingerCurls(p, curls)) return false;
+    return IndexPinchGeometry(p, curls, out);
 }
 
 // Upward component (world +Y) of the unit vector leaving the palm, from the palm joint's
