@@ -102,15 +102,24 @@ fn legacy_profile_gates_wire_features_without_erasing_saved_settings() {
     cfg.pch_enabled = true;
     cfg.pch_edge_capture = true;
     cfg.stream_live_gaze = true;
+    cfg.gamma = 1.2;
+    cfg.color_mode = "vivid".into();
     // Clipboard sharing is opt-in; explicitly enable it to test legacy gating.
     assert!(!cfg.desktop_clipboard);
     cfg.desktop_clipboard = true;
     let json: serde_json::Value = serde_json::from_str(&cfg.connection_config_json_for(true, Some("swan"))).unwrap();
     assert_eq!(json["game"]["dpMode"], 0);
     assert_eq!(json["game"]["bitDepth"], 8);
+    assert_eq!(json["game"]["bright"], 1);
+    assert_eq!(json["game"]["saturation"], 1.0);
+    assert_eq!(json["game"]["contrast"], 1);
+    assert_eq!(json["game"]["gamma"], 1.0);
+    assert_eq!(json["game"]["colorMode"], "default");
     assert_eq!(json["connect"]["autoKmReverseControl"], false);
     assert_eq!(json["desktop"]["clipboard"], false);
     assert!(cfg.dpvr_mode && cfg.bit_depth_10 && cfg.pch_enabled && cfg.stream_live_gaze && cfg.desktop_clipboard);
+    assert_eq!(cfg.gamma, 1.2);
+    assert_eq!(cfg.color_mode, "vivid");
     let mut runtime = cfg.clone();
     runtime.restrict_protocol_features(Some("swan"));
     assert!(!runtime.desktop_clipboard && !runtime.dpvr_mode && !runtime.bit_depth_10 && !runtime.pch_enabled && !runtime.pch_edge_capture && !runtime.stream_live_gaze);
@@ -119,6 +128,14 @@ fn legacy_profile_gates_wire_features_without_erasing_saved_settings() {
     assert_eq!(json["connect"]["autoKmReverseControl"], true);
     assert_eq!(json["desktop"]["clipboard"], true);
     assert_ne!(json["game"]["dpMode"], 0);
+    assert_eq!(json["game"]["gamma"], 1.0);
+    assert_eq!(json["game"]["saturation"], 1.2);
+    assert_eq!(json["game"]["colorMode"], "default");
+    cfg.dpvr_mode = false;
+    let json: serde_json::Value = serde_json::from_str(&cfg.connection_config_json_for(true, Some("swan"))).unwrap();
+    assert!((json["game"]["gamma"].as_f64().unwrap() - 0.9 * (1.2_f32 as f64)).abs() < 1e-6);
+    assert_eq!(json["game"]["saturation"], 1.2);
+    assert_eq!(json["game"]["colorMode"], "vivid");
 }
 
 #[test]
@@ -133,18 +150,25 @@ fn full_config_push_carries_the_live_clipboard_switch() {
         device_name: "swan".into(),
         ..Default::default()
     });
-    let json = r#"{"desktop":{"sharpenRate":0.5,"clipboard":true}}"#;
+    let json = r#"{"game":{"bright":2,"saturation":1.2,"contrast":1.5,"gamma":0.9,"colorMode":"vivid"},"desktop":{"sharpenRate":0.5,"clipboard":true}}"#;
     for enabled in [false, true] {
         tx.send_replace(enabled);
         let v: serde_json::Value =
             serde_json::from_str(&s.sanitize_config_json(json.into())).unwrap();
         assert_eq!(v["desktop"]["clipboard"], enabled);
         assert_eq!(v["desktop"]["sharpenRate"], 0.5);
+        assert_eq!(v["game"]["gamma"], 0.9);
+        assert_eq!(v["game"]["colorMode"], "vivid");
     }
     s.cfg.app_version_name = Some("10.6.6".into());
     let v: serde_json::Value =
         serde_json::from_str(&s.sanitize_config_json(json.into())).unwrap();
     assert_eq!(v["desktop"]["clipboard"], false);
+    assert_eq!(v["game"]["bright"], 1);
+    assert_eq!(v["game"]["saturation"], 1.0);
+    assert_eq!(v["game"]["contrast"], 1);
+    assert_eq!(v["game"]["gamma"], 1.0);
+    assert_eq!(v["game"]["colorMode"], "default");
 }
 
 #[test]

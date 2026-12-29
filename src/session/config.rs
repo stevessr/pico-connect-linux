@@ -529,7 +529,8 @@ impl ServerConfig {
         };
         let (vr_w, vr_h) = self.effective_vr_resolution();
         let mbps = (self.vr_bitrate_kbps / 1000).clamp(20, self.max_vr_bitrate_kbps() / 1000);
-        let bit_depth = if self.protocol_profile(peer_name).modern() { self.effective_bit_depth() } else { 8 };
+        let modern = self.protocol_profile(peer_name).modern();
+        let bit_depth = if modern { self.effective_bit_depth() } else { 8 };
         let sharpen = (self.sharpen_rate.min(95) as f64) / 100.0;
         let gamma = if self.gamma.is_finite() {
             self.gamma.clamp(0.5, 1.5)
@@ -541,12 +542,21 @@ impl ServerConfig {
         } else {
             1.0
         };
-        let effective_gamma = if self.dpvr_mode {
+        // Verified in 10.6.6 libstreaming_server.so: AADTModuleGLES::UpdatePicConfig and
+        // OesCopyModuleImpl::UpdateImageProcessingParam only apply sharpening; bright/saturation/
+        // contrast/gamma are unused in shaders, and VideoRenderOpenXR::ParseImageParam ignores
+        // colorMode ("vivid"/"natural" do not exist). Keep legacy 10.x wire values neutral.
+        let effective_gamma = if !modern {
+            1.0
+        } else if self.dpvr_mode {
             dpvr_gamma as f64
         } else {
             0.9 * (gamma as f64)
         };
-        let effective_color = if self.dpvr_mode {
+        let effective_saturation = if modern { 1.2 } else { 1.0 };
+        let effective_color = if !modern {
+            "default"
+        } else if self.dpvr_mode {
             self.dpvr_color_mode.as_str()
         } else {
             self.color_mode.as_str()
@@ -579,7 +589,7 @@ impl ServerConfig {
             "codec": codec_str,
             "bitDepth": bit_depth,
             "bright": 1,
-            "saturation": 1.2,
+            "saturation": effective_saturation,
             "contrast": 1,
             "sharpenRate": sharpen,
             "colorMode": effective_color,

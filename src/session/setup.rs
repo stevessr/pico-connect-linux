@@ -259,6 +259,11 @@ impl PeerSession {
             if let Some(game) = json.get_mut("game").and_then(|v| v.as_object_mut()) {
                 game.insert("dpMode".into(), serde_json::json!(0));
                 game.insert("bitDepth".into(), serde_json::json!(8));
+                game.insert("bright".into(), serde_json::json!(1));
+                game.insert("saturation".into(), serde_json::json!(1.0));
+                game.insert("contrast".into(), serde_json::json!(1));
+                game.insert("gamma".into(), serde_json::json!(1.0));
+                game.insert("colorMode".into(), serde_json::json!("default"));
             }
             if let Some(connect) = json.get_mut("connect").and_then(|v| v.as_object_mut()) {
                 connect.insert("autoKmReverseControl".into(), serde_json::json!(false));

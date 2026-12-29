@@ -330,34 +330,50 @@ pub(super) fn vr_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
                     }
                 },
             ),
-            slider_item(
-                k,
-                "Gamma",
-                "gamma",
-                c.gamma,
-                0.5..=1.5,
-                0.05,
-                format!("{:.2}", c.gamma),
-                |s, v, done| {
-                    s.cfg.gamma = (v * 20.0).round() / 20.0;
-                    if done {
-                        s.push_config();
-                    }
-                },
-            ),
-            item(
-                k,
-                s.t("色彩", "Color"),
-                seg(
+            if s.modern_protocol() {
+                slider_item(
                     k,
-                    &COLOR_MODES.map(|(_, zh, en)| s.t(zh, en)),
-                    COLOR_MODES.iter().position(|m| m.0 == c.color_mode),
-                    |s, i| {
-                        s.cfg.color_mode = COLOR_MODES[i].0.to_owned();
-                        s.push_config();
+                    "Gamma",
+                    "gamma",
+                    c.gamma,
+                    0.5..=1.5,
+                    0.05,
+                    format!("{:.2}", c.gamma),
+                    |s, v, done| {
+                        s.cfg.gamma = (v * 20.0).round() / 20.0;
+                        if done {
+                            s.push_config();
+                        }
                     },
-                ),
-            ),
+                )
+            } else {
+                item(
+                    k,
+                    "Gamma",
+                    muted(k, s.t("10.6.x 协议不支持", "Not supported by 10.6.x protocol")),
+                )
+            },
+            if s.modern_protocol() {
+                item(
+                    k,
+                    s.t("色彩", "Color"),
+                    seg(
+                        k,
+                        &COLOR_MODES.map(|(_, zh, en)| s.t(zh, en)),
+                        COLOR_MODES.iter().position(|m| m.0 == c.color_mode),
+                        |s, i| {
+                            s.cfg.color_mode = COLOR_MODES[i].0.to_owned();
+                            s.push_config();
+                        },
+                    ),
+                )
+            } else {
+                item(
+                    k,
+                    s.t("色彩", "Color"),
+                    muted(k, s.t("10.6.x 协议不支持", "Not supported by 10.6.x protocol")),
+                )
+            },
         ],
     );
 
