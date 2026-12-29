@@ -44,6 +44,13 @@ unsafe extern "C" {
         user: *mut c_void,
         error: *mut c_char,
     ) -> i32;
+    #[cfg(native_desktop)]
+    fn pico_svt_hevc_poll_cb(
+        ctx: *mut c_void,
+        cb: PicoSvtHevcPktCb,
+        user: *mut c_void,
+        error: *mut c_char,
+    ) -> i32;
     #[cfg(test)]
     fn pico_svt_hevc_rgbx_to_yuv420_8_test(
         mode: i32,
@@ -55,6 +62,18 @@ unsafe extern "C" {
         y: *mut u8,
         u: *mut u8,
         v: *mut u8,
+    ) -> i32;
+    #[cfg(test)]
+    fn pico_svt_hevc_rgbx_to_yuv420_10_test(
+        mode: i32,
+        src: *const u8,
+        w: u32,
+        h: u32,
+        stride: u32,
+        fourcc: u32,
+        y: *mut u16,
+        u: *mut u16,
+        v: *mut u16,
     ) -> i32;
     #[cfg(test)]
     fn pico_svt_hevc_flush(
@@ -257,6 +276,7 @@ pub(super) fn run(
     frame_index: &mut u32,
 ) -> Result<()> {
     use std::sync::atomic::Ordering;
+    let _rt_guard = crate::thread_sched::enter_realtime_media_thread("desktop-svt-hevc");
     let mut capture = super::native_screencopy::Capture::open(output, cfg.fps, false, false)?;
     capture.enable_ring();
     if sender.benchmark_origin.is_some() || !cfg.tuning.effective_damage_tracking() {
@@ -264,14 +284,21 @@ pub(super) fn run(
     }
     let mut encoder = VrSvtHevc::open(cfg)?;
     let mut pw = super::native_desktop::PwFrame::empty();
+    let mut abr = super::desktop_adaptation::DesktopAbrState::new(cfg.bitrate_kbps);
+    let mut started = false;
     let mut awaiting_idr = true;
     let mut last_ch = 0u8;
+    let mut last_encode = std::time::Instant::now();
+    let heartbeat = std::time::Duration::from_secs(1);
+    let mut idle_stop = stop.clone();
+    let mut idle_runtime = tokio::runtime::Handle::try_current().ok();
     let mut pkt_slab = bytes::BytesMut::with_capacity(super::capture::DESKTOP_AU_SLAB_BYTES);
     while !*stop.borrow() && stop.has_changed().is_ok() {
         let ch = video_channel.load(Ordering::Acquire);
         if sender.defer_unbound_desktop(ch) {
             if last_ch != 0 {
                 last_ch = 0;
+                started = false;
                 awaiting_idr = true;
             }
             continue;
@@ -279,25 +306,40 @@ pub(super) fn run(
         if ch != last_ch {
             last_ch = ch;
             awaiting_idr = true;
+            abr.reset_channel();
         }
         let mut force_idr = awaiting_idr;
         while keyframes.try_recv().is_ok() {
             force_idr = true;
         }
-        if !capture.next_with_timeout(&mut pw, 20)? {
+        let (_, _, congested) = abr.poll(&sender, "svt-hevc", output, ch, &mut force_idr);
+        if congested {
+            abr.wait_for_writer(&sender, ch);
             continue;
         }
-        if capture.next_copy_delay().is_some_and(|d| d.is_zero()) {
-            capture.kick_next_copy()?;
+        if started && !force_idr && capture.idle_fd().is_some() {
+            let remaining = heartbeat.saturating_sub(last_encode.elapsed());
+            if !remaining.is_zero() && idle_runtime.is_some() {
+                super::native_screencopy::wait_for_idle(
+                    &capture,
+                    &mut idle_runtime,
+                    &mut idle_stop,
+                    keyframes,
+                    remaining,
+                    ch,
+                    &video_channel,
+                    &sender,
+                    &mut force_idr,
+                );
+                if *stop.borrow() || stop.has_changed().is_err() {
+                    break;
+                }
+                if video_channel.load(Ordering::Acquire) != ch {
+                    continue;
+                }
+            }
         }
-        if pw.pixels.is_null() || pw.len == 0 {
-            continue;
-        }
-        let slice = unsafe { std::slice::from_raw_parts(pw.pixels, pw.len) };
-        let needed = (pw.stride as usize).saturating_mul(pw.height as usize);
-        ensure!(slice.len() >= needed, "SVT-HEVC input buffer too small");
-        let idr = force_idr || encoder.next_frame % u64::from(encoder.gop) == 0;
-        encoder.next_frame += 1;
+        let got_frame = capture.next_with_timeout(&mut pw, 20)?;
         let mut cb_state = SvtCbState {
             slab: &mut pkt_slab,
             package: package_type,
@@ -311,19 +353,41 @@ pub(super) fn run(
             too_large: false,
         };
         let mut error = [0 as c_char; 256];
-        let n = unsafe {
-            pico_svt_hevc_encode_rgbx_cb(
-                encoder.raw,
-                slice.as_ptr(),
-                pw.width,
-                pw.height,
-                pw.stride,
-                pw.fourcc,
-                i32::from(idr),
-                on_svt_hevc_pkt,
-                (&raw mut cb_state).cast(),
-                error.as_mut_ptr(),
-            )
+        let n = if !got_frame {
+            unsafe {
+                pico_svt_hevc_poll_cb(
+                    encoder.raw,
+                    on_svt_hevc_pkt,
+                    (&raw mut cb_state).cast(),
+                    error.as_mut_ptr(),
+                )
+            }
+        } else {
+            if capture.next_copy_delay().is_some_and(|d| d.is_zero()) {
+                capture.kick_next_copy()?;
+            }
+            if pw.pixels.is_null() || pw.len == 0 {
+                continue;
+            }
+            let slice = unsafe { std::slice::from_raw_parts(pw.pixels, pw.len) };
+            let needed = (pw.stride as usize).saturating_mul(pw.height as usize);
+            ensure!(slice.len() >= needed, "SVT-HEVC input buffer too small");
+            let idr = force_idr || encoder.next_frame % u64::from(encoder.gop) == 0;
+            encoder.next_frame += 1;
+            unsafe {
+                pico_svt_hevc_encode_rgbx_cb(
+                    encoder.raw,
+                    slice.as_ptr(),
+                    pw.width,
+                    pw.height,
+                    pw.stride,
+                    pw.fourcc,
+                    i32::from(idr),
+                    on_svt_hevc_pkt,
+                    (&raw mut cb_state).cast(),
+                    error.as_mut_ptr(),
+                )
+            }
         };
         ensure!(
             n >= 0,
@@ -341,7 +405,10 @@ pub(super) fn run(
         awaiting_idr = false;
         let accepted = sender.try_send_desktop_frame(ch, pkt, cb_state.is_kf, cfg.fps);
         *frame_index = frame_index.wrapping_add(1);
-        if !accepted {
+        if accepted {
+            started = true;
+            last_encode = std::time::Instant::now();
+        } else {
             awaiting_idr = true;
         }
     }
@@ -462,6 +529,74 @@ mod tests {
                                 "V mismatch mode={mode} w={w} pad={pad_bytes} misalign={misalign} fourcc={fourcc:#x}"
                             );
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rgbx_to_yuv420_10_simd_matches_scalar() {
+        let fourccs = [0x34325258u32, 0x34325241u32, 0x34324258u32, 0x34324241u32, 0u32];
+        let widths = [2u32, 6, 14, 18, 30, 34, 62, 78];
+        let height = 8u32;
+        let mut modes = vec![3];
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("ssse3") {
+                modes.push(1);
+            }
+            if is_x86_feature_detected!("avx2") {
+                modes.push(2);
+            }
+        }
+        for &fourcc in &fourccs {
+            for &w in &widths {
+                for pad_bytes in [0u32, 16u32] {
+                    let stride = w * 4 + pad_bytes;
+                    let total = (stride as usize) * (height as usize);
+                    let mut src = vec![0u8; total];
+                    let mut seed = w.wrapping_mul(0x9E37_79B9) ^ fourcc ^ pad_bytes;
+                    for y in 0..height {
+                        for x in 0..w {
+                            let off = (y * stride + x * 4) as usize;
+                            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                            src[off] = (seed >> 24) as u8;
+                            src[off + 1] = (seed >> 16) as u8;
+                            src[off + 2] = (seed >> 8) as u8;
+                            src[off + 3] = 0xFE;
+                        }
+                    }
+                    let y_len = (w as usize) * (height as usize);
+                    let uv_len = ((w >> 1) as usize) * ((height >> 1) as usize);
+                    let mut ref_y = vec![0u16; y_len];
+                    let mut ref_u = vec![0u16; uv_len];
+                    let mut ref_v = vec![0u16; uv_len];
+                    assert_eq!(
+                        unsafe {
+                            pico_svt_hevc_rgbx_to_yuv420_10_test(
+                                0, src.as_ptr(), w, height, stride, fourcc,
+                                ref_y.as_mut_ptr(), ref_u.as_mut_ptr(), ref_v.as_mut_ptr(),
+                            )
+                        },
+                        0
+                    );
+                    for &mode in &modes {
+                        let mut got_y = vec![0xFFFFu16; y_len];
+                        let mut got_u = vec![0xFFFFu16; uv_len];
+                        let mut got_v = vec![0xFFFFu16; uv_len];
+                        assert_eq!(
+                            unsafe {
+                                pico_svt_hevc_rgbx_to_yuv420_10_test(
+                                    mode, src.as_ptr(), w, height, stride, fourcc,
+                                    got_y.as_mut_ptr(), got_u.as_mut_ptr(), got_v.as_mut_ptr(),
+                                )
+                            },
+                            0
+                        );
+                        assert_eq!(got_y, ref_y, "10-bit Y mismatch mode={mode} w={w} fourcc={fourcc:#x}");
+                        assert_eq!(got_u, ref_u, "10-bit U mismatch mode={mode} w={w} fourcc={fourcc:#x}");
+                        assert_eq!(got_v, ref_v, "10-bit V mismatch mode={mode} w={w} fourcc={fourcc:#x}");
                     }
                 }
             }

@@ -438,7 +438,14 @@ pub(super) fn run_pipewire(
             }
         }
     }
-    let mods = [0u64];
+    let tiled = cfg.tuning.effective_intel_tiled_dmabuf();
+    let tiled_mods = [
+        super::gbm::I915_FORMAT_MOD_4_TILED,
+        super::gbm::I915_FORMAT_MOD_Y_TILED,
+        super::gbm::DRM_FORMAT_MOD_LINEAR,
+    ];
+    let linear_mods = [super::gbm::DRM_FORMAT_MOD_LINEAR];
+    let mods: &[u64] = if tiled { &tiled_mods } else { &linear_mods };
     let fd = pw.pw_fd.take().map_or(-1, IntoRawFd::into_raw_fd);
     let cap = PwGuard(unsafe {
         pico_pw_open(fd, pw.node_id, cfg.fps, mods.as_ptr(), mods.len(), mods.as_ptr(), mods.len())
