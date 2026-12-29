@@ -260,7 +260,14 @@ static DmabufCacheEntry *get_or_import_dmabuf(DirectVkCompute *dc, unsigned num_
             dc->fence_submitted[i] = 0;
         }
     }
-    if (e->view) dc->destroy_view(dc->dev, e->view, NULL);
+    if (e->view) {
+        for (uint32_t i = 0; i < dc->dst_count; i++) {
+            if (dc->dst_cache[i].bound_src_view == e->view) {
+                dc->dst_cache[i].bound_src_view = VK_NULL_HANDLE;
+            }
+        }
+        dc->destroy_view(dc->dev, e->view, NULL);
+    }
     if (e->image) dc->destroy_image(dc->dev, e->image, NULL);
     if (e->mem) dc->free_mem(dc->dev, e->mem, NULL);
     memset(e, 0, sizeof(*e));
@@ -484,21 +491,24 @@ static int encode_direct_dmabuf(PicoVkVideo *s, unsigned num_planes,
     }
     dc->reset_fences(dc->dev, 1, &dc->fences[slot]);
 
-    // Update binding 0 with the current DMA-BUF source image view.
-    VkDescriptorImageInfo si = {
-        .sampler = dc->sampler,
-        .imageView = src->view,
-        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-    };
-    VkWriteDescriptorSet w0 = {
-        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-        .dstSet = dst->desc_set,
-        .dstBinding = 0,
-        .descriptorCount = 1,
-        .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        .pImageInfo = &si,
-    };
-    dc->update_ds(dc->dev, 1, &w0, 0, NULL);
+    // Update binding 0 only when the DMA-BUF source image view changed.
+    if (dst->bound_src_view != src->view) {
+        VkDescriptorImageInfo si = {
+            .sampler = dc->sampler,
+            .imageView = src->view,
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+        VkWriteDescriptorSet w0 = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = dst->desc_set,
+            .dstBinding = 0,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &si,
+        };
+        dc->update_ds(dc->dev, 1, &w0, 0, NULL);
+        dst->bound_src_view = src->view;
+    }
 
     // Optional GPU-only DMA-BUF implicit write fence import via sync_file.
     int wait_acq = 0;

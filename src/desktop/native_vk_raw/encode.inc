@@ -39,7 +39,14 @@ static RawDmabufEntry *raw_import_dmabuf(PicoVkRaw *s, unsigned num_planes,
             }
         }
     }
-    if (e->view) s->destroy_view(s->dev, e->view, NULL);
+    if (e->view) {
+        for (int i = 0; i < VKRAW_SLOTS; i++) {
+            if (s->slots[i].bound_src_view == e->view) {
+                s->slots[i].bound_src_view = VK_NULL_HANDLE;
+            }
+        }
+        s->destroy_view(s->dev, e->view, NULL);
+    }
     if (e->image) s->destroy_image(s->dev, e->image, NULL);
     if (e->mem) s->free_mem(s->dev, e->mem, NULL);
     memset(e, 0, sizeof(*e));
@@ -549,9 +556,12 @@ int pico_vkraw_encode_dmabuf(PicoVkRaw *s, unsigned num_planes,
         sl->comp_submitted = 0;
     }
 
-    VkDescriptorImageInfo si = {.sampler = s->sampler, .imageView = src->view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-    VkWriteDescriptorSet w0 = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sl->ds, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &si};
-    s->update_ds(s->dev, 1, &w0, 0, NULL);
+    if (sl->bound_src_view != src->view) {
+        VkDescriptorImageInfo si = {.sampler = s->sampler, .imageView = src->view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkWriteDescriptorSet w0 = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sl->ds, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &si};
+        s->update_ds(s->dev, 1, &w0, 0, NULL);
+        sl->bound_src_view = src->view;
+    }
 
     int wait_acq = 0;
     if (sl->acquire_sem && s->import_sem_fd) {

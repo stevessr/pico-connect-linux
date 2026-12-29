@@ -60,6 +60,7 @@ typedef struct {
     VkImage img1;
     VkImageView view_y;
     VkImageView view_uv;
+    VkImageView bound_src_view;
     VkDescriptorSet desc_set;
 } DstCacheEntry;
 

@@ -60,6 +60,7 @@ typedef struct {
     uint8_t *bs_mapped;
 
     VkDescriptorSet ds;
+    VkImageView bound_src_view;
     VkCommandBuffer comp_cb, enc_cb;
     VkSemaphore acquire_sem, comp_done_sem;
     VkFence comp_fence, enc_fence;
