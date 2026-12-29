@@ -4,14 +4,28 @@ use std::{
     fs::File,
     io::Read,
     os::fd::{AsRawFd, FromRawFd},
+    sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
+
+static PRECISE_WAIT_RUNTIME: AtomicBool = AtomicBool::new(true);
+
+pub(crate) fn set_precise_wait(enabled: bool) {
+    PRECISE_WAIT_RUNTIME.store(enabled, Ordering::Relaxed);
+}
+
+fn precise_wait_enabled() -> bool {
+    match std::env::var_os("PICO_DESKTOP_PRECISE_WAIT") {
+        Some(v) => v != "0",
+        None => PRECISE_WAIT_RUNTIME.load(Ordering::Relaxed),
+    }
+}
 
 pub(super) struct FrameTimer(Option<File>);
 
 impl FrameTimer {
     pub(super) fn new() -> Self {
-        if std::env::var_os("PICO_DESKTOP_PRECISE_WAIT").is_some_and(|v| v == "0") {
+        if !precise_wait_enabled() {
             return Self(None);
         }
         // SAFETY: no pointer arguments; only a newly owned fd is wrapped.
@@ -68,6 +82,16 @@ mod tests {
                 timer.wait_until(deadline);
                 assert!(Instant::now() >= deadline);
             }
+        }
+    }
+
+    #[test]
+    fn runtime_toggle_disables_and_reenables_timerfd() {
+        if std::env::var_os("PICO_DESKTOP_PRECISE_WAIT").is_none() {
+            set_precise_wait(false);
+            assert!(FrameTimer::new().0.is_none());
+            set_precise_wait(true);
+            assert!(FrameTimer::new().0.is_some());
         }
     }
 

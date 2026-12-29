@@ -13,7 +13,10 @@
 use std::time::Duration;
 
 mod tuning;
-pub use tuning::{CrossGpuDmabufMode, CudaSchedMode, PerformanceTuning, TuningPreset};
+pub use tuning::{
+    CrossGpuDmabufMode, CudaSchedMode, NvencQualityMode, PerformanceTuning, TcpBusyPollMode,
+    TuningPreset, VplAsyncDepth, VrPerfProfile,
+};
 
 use bytes::{Bytes, BytesMut};
 use tokio::process::Command;

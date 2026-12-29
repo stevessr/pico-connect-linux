@@ -7,6 +7,7 @@ use std::net::SocketAddr;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 use std::time::Duration;
 
+use std::sync::atomic::{AtomicU16, Ordering};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 
@@ -33,6 +34,24 @@ pub(super) use writer::{
     AdmissionWait, TcpTickGate, diagnostic_dynamic_index, diagnostic_dynamic_index_packet,
     run_writer_half, video_can_start,
 };
+
+#[cfg(target_os = "linux")]
+pub(super) fn effective_tcp_busy_poll_us() -> libc::c_int {
+    if let Some(v) = std::env::var("PICO_TCP_BUSY_POLL_US")
+        .ok()
+        .and_then(|v| v.parse::<libc::c_int>().ok())
+    {
+        return v.max(0);
+    }
+    libc::c_int::from(TCP_BUSY_POLL_US.load(Ordering::Relaxed))
+}
+
+static TCP_BUSY_POLL_US: AtomicU16 = AtomicU16::new(50);
+
+/// Update runtime `SO_BUSY_POLL` target duration (`PICO_TCP_BUSY_POLL_US` env var overrides).
+pub fn set_tcp_busy_poll_us(us: u16) {
+    TCP_BUSY_POLL_US.store(us, Ordering::Relaxed);
+}
 
 #[cfg(target_os = "linux")]
 fn set_busy_poll(fd: i32, us: libc::c_int) {
@@ -110,10 +129,7 @@ pub fn configure_tcp_stream(stream: &TcpStream) {
             }
             set_tcp_quickack(fd);
             // Best-effort busy-poll on ingress to trim pose/gaze receive jitter.
-            let busy_poll_us: libc::c_int = std::env::var("PICO_TCP_BUSY_POLL_US")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(50);
+            let busy_poll_us = effective_tcp_busy_poll_us();
             if busy_poll_us > 0 {
                 set_busy_poll(fd, busy_poll_us);
             }

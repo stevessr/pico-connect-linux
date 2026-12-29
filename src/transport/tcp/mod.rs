@@ -18,7 +18,7 @@ pub use sender::{PeerSender, UsbLinkSpeed};
 pub(crate) use sender::UsbVideoFeedback;
 pub use transport::{
     TcpReconnectRegistry, accept_tcp_with_reconnect, configure_tcp_stream, connect_tcp,
-    connect_tcp_with_prc1, peek_reconnect_hello, spawn_tcp_transport,
+    connect_tcp_with_prc1, peek_reconnect_hello, set_tcp_busy_poll_us, spawn_tcp_transport,
 };
 pub(crate) use transport::connect_tcp_on;
 #[cfg(test)]
@@ -67,11 +67,20 @@ pub(super) fn should_split_stereo_for_audio(
             || unsent_bytes > 0)
 }
 
-// Keep compatibility mode available for congested wireless links. Cache once so
-// the frame hot path does not read the process environment on every packet.
+// Keep compatibility mode available for congested wireless links. Cache env
+// override once so the frame hot path does not read the environment per packet.
+static DESKTOP_LOW_BUFFER_RUNTIME: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_desktop_low_buffer(enabled: bool) {
+    DESKTOP_LOW_BUFFER_RUNTIME.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub(crate) fn desktop_low_buffer() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("PICO_DESKTOP_LOW_BUFFER").is_none_or(|v| v != "0"))
+    static ENV_OVERRIDE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    ENV_OVERRIDE
+        .get_or_init(|| std::env::var_os("PICO_DESKTOP_LOW_BUFFER").map(|v| v != "0"))
+        .unwrap_or_else(|| DESKTOP_LOW_BUFFER_RUNTIME.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 pub(super) fn desktop_frame_age(fps: u32) -> Duration {

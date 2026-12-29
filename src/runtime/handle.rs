@@ -167,6 +167,7 @@ impl RuntimeHandle {
             guard.package_type = running_package;
             guard.experimental_1067_dynamic_extension = running_experimental;
             guard.restrict_protocol_features(None);
+            crate::apply_runtime_tuning(guard.tuning);
         }
     }
 

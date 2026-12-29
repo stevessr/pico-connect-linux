@@ -11,7 +11,7 @@ use tracing::{debug, trace, warn};
 
 use super::bump_resync;
 #[cfg(target_os = "linux")]
-use super::set_busy_poll;
+use super::{effective_tcp_busy_poll_us, set_busy_poll};
 use super::super::queue::QueuedVideoPacket;
 use super::super::{
     AUDIO_VIDEO_UNSENT_LIMIT, QueuedVideoQueue, STALE_VIDEO_AGE, TCP_INFO_POLL_INTERVAL,
@@ -52,6 +52,7 @@ impl TcpTickGate {
 pub(in crate::transport::tcp) struct BusyPoll {
     pub(in crate::transport::tcp) adaptive: bool,
     pub(in crate::transport::tcp) active: bool,
+    pub(in crate::transport::tcp) target_us: i32,
     pub(in crate::transport::tcp) last_media: Instant,
 }
 
@@ -63,7 +64,7 @@ impl BusyPoll {
         let active = now.saturating_duration_since(self.last_media) < Duration::from_secs(2);
         if active == self.active { return None; }
         self.active = active;
-        Some(if active { 50 } else { 0 })
+        Some(if active { self.target_us } else { 0 })
     }
 }
 
@@ -198,9 +199,12 @@ pub(in crate::transport::tcp) async fn run_writer_half(
     let now = Instant::now();
     let mut tick_gate = TcpTickGate::new(now);
     #[cfg(target_os = "linux")]
+    let target_us = effective_tcp_busy_poll_us();
+    #[cfg(target_os = "linux")]
     let mut busy = BusyPoll {
-        adaptive: std::env::var_os("PICO_TCP_BUSY_POLL_US").is_none(),
-        active: true,
+        adaptive: std::env::var_os("PICO_TCP_BUSY_POLL_US").is_none() && target_us > 0,
+        active: target_us > 0,
+        target_us,
         last_media: now,
     };
     let mut timings = HashMap::<u8, [crate::media::timing::Samples; 3]>::new();

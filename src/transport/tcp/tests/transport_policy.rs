@@ -195,15 +195,29 @@ fn video_admission_reserves_socket_headroom_for_active_audio() {
 #[cfg(target_os = "linux")]
 fn busy_poll_changes_only_on_media_transitions() {
     let now = Instant::now();
-    let mut busy = BusyPoll { adaptive: true, active: true, last_media: now };
-    let later = now + Duration::from_secs(2);
-    assert_eq!(busy.update(now, false), None);
-    assert_eq!(busy.update(later, false), Some(0));
-    assert_eq!(busy.update(later, false), None);
-    assert_eq!(busy.update(later, true), Some(50));
-    assert_eq!(busy.update(later, true), None);
-    busy.adaptive = false;
-    assert_eq!(busy.update(later + Duration::from_secs(5), false), None);
+    for target_us in [50, 100] {
+        let mut busy = BusyPoll { adaptive: true, active: true, target_us, last_media: now };
+        let later = now + Duration::from_secs(2);
+        assert_eq!(busy.update(now, false), None);
+        assert_eq!(busy.update(later, false), Some(0));
+        assert_eq!(busy.update(later, false), None);
+        assert_eq!(busy.update(later, true), Some(target_us));
+        assert_eq!(busy.update(later, true), None);
+        busy.adaptive = false;
+        assert_eq!(busy.update(later + Duration::from_secs(5), false), None);
+    }
+    let mut off = BusyPoll { adaptive: false, active: false, target_us: 0, last_media: now };
+    assert_eq!(off.update(now + Duration::from_secs(2), true), None);
+}
+
+#[test]
+fn desktop_low_buffer_runtime_toggle() {
+    if std::env::var_os("PICO_DESKTOP_LOW_BUFFER").is_none() {
+        crate::transport::tcp::set_desktop_low_buffer(false);
+        assert!(!crate::transport::tcp::desktop_low_buffer());
+        crate::transport::tcp::set_desktop_low_buffer(true);
+        assert!(crate::transport::tcp::desktop_low_buffer());
+    }
 }
 
 #[test]

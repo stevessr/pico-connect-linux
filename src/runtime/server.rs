@@ -194,6 +194,7 @@ pub async fn start_server_runtime(
     let mut cfg = cfg;
     // Keep saved GUI preferences intact; enforce the selected legacy profile on the runtime copy.
     cfg.restrict_protocol_features(None);
+    crate::apply_runtime_tuning(cfg.tuning);
     resolve_runtime_encoders(&mut cfg).await?;
     // Undo audio default-device switching left behind by a server that exited while streaming.
     crate::media::audio::recover_audio_routing().await;

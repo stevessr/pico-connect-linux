@@ -54,6 +54,94 @@ pub enum CrossGpuDmabufMode {
     Vulkan,
 }
 
+/// Desktop NVENC preset/AQ policy.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NvencQualityMode {
+    /// P2 + quarter-res 2-pass + Spatial/Temporal AQ on single <=60 Hz <=2560x1600 streams; P1 otherwise.
+    #[default]
+    Auto,
+    /// Always prefer P1 single-pass (lowest power & encode latency).
+    Speed,
+    /// Always prefer P2 + quarter-res 2-pass + Spatial/Temporal AQ.
+    Quality,
+}
+
+/// Intel oneVPL async pipeline queue depth.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VplAsyncDepth {
+    /// Single frame in flight (lowest single-frame latency).
+    One,
+    /// Two frames overlapped (higher sustained throughput).
+    #[default]
+    Two,
+}
+
+impl VplAsyncDepth {
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::One => 1,
+            Self::Two => 2,
+        }
+    }
+}
+
+/// SteamVR driver `vr-perf-profile` preset (takes effect on next SteamVR startup).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VrPerfProfile {
+    /// Serial legacy pipeline (no fused NV12 or async NVENC overlap).
+    Legacy,
+    /// Overlapped capture + NVENC (`fused` + `async` + `lut` + `specialize` + `autotune`).
+    #[default]
+    Balanced,
+    /// Balanced plus nonblocking encode and deferred capture (lowest VR motion-to-photon latency).
+    Latency,
+}
+
+impl VrPerfProfile {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Legacy => "legacy",
+            Self::Balanced => "balanced",
+            Self::Latency => "latency",
+        }
+    }
+
+    pub fn from_env_str(s: &str) -> Option<Self> {
+        match s.trim() {
+            "legacy" => Some(Self::Legacy),
+            "balanced" => Some(Self::Balanced),
+            "latency" => Some(Self::Latency),
+            _ => None,
+        }
+    }
+}
+
+/// Linux `SO_BUSY_POLL` target duration for TCP media sockets.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TcpBusyPollMode {
+    /// Disable busy polling (0 us; lowest idle CPU).
+    Off,
+    /// Adaptive 50 us busy polling while media is active.
+    #[default]
+    Balanced,
+    /// Adaptive 100 us busy polling while media is active (lowest receive jitter).
+    Aggressive,
+}
+
+impl TcpBusyPollMode {
+    pub const fn as_us(self) -> u16 {
+        match self {
+            Self::Off => 0,
+            Self::Balanced => 50,
+            Self::Aggressive => 100,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuningPreset {
     PowerSaving,
@@ -73,6 +161,18 @@ pub struct PerformanceTuning {
     pub desktop_dynamic_refresh: bool,
     pub qsv_pipeline: bool,
     pub vkraw_async: bool,
+    pub nvenc_quality: NvencQualityMode,
+    pub intra_refresh: bool,
+    pub desktop_damage_tracking: bool,
+    pub precise_frame_wait: bool,
+    pub intel_tiled_dmabuf: bool,
+    pub vpl_async_depth: VplAsyncDepth,
+    pub vaapi_low_power: bool,
+    pub vr_perf_profile: VrPerfProfile,
+    pub pin_pcores: bool,
+    pub rt_priority: bool,
+    pub tcp_busy_poll: TcpBusyPollMode,
+    pub desktop_low_buffer: bool,
 }
 
 impl Default for PerformanceTuning {
@@ -102,6 +202,18 @@ impl PerformanceTuning {
             desktop_dynamic_refresh: true,
             qsv_pipeline: true,
             vkraw_async: false,
+            nvenc_quality: NvencQualityMode::Auto,
+            intra_refresh: true,
+            desktop_damage_tracking: true,
+            precise_frame_wait: true,
+            intel_tiled_dmabuf: true,
+            vpl_async_depth: VplAsyncDepth::Two,
+            vaapi_low_power: true,
+            vr_perf_profile: VrPerfProfile::Balanced,
+            pin_pcores: true,
+            rt_priority: true,
+            tcp_busy_poll: TcpBusyPollMode::Balanced,
+            desktop_low_buffer: true,
         }
     }
 
@@ -116,6 +228,18 @@ impl PerformanceTuning {
             desktop_dynamic_refresh: true,
             qsv_pipeline: true,
             vkraw_async: false,
+            nvenc_quality: NvencQualityMode::Speed,
+            intra_refresh: true,
+            desktop_damage_tracking: true,
+            precise_frame_wait: false,
+            intel_tiled_dmabuf: true,
+            vpl_async_depth: VplAsyncDepth::Two,
+            vaapi_low_power: true,
+            vr_perf_profile: VrPerfProfile::Balanced,
+            pin_pcores: false,
+            rt_priority: false,
+            tcp_busy_poll: TcpBusyPollMode::Off,
+            desktop_low_buffer: true,
         }
     }
 
@@ -132,6 +256,18 @@ impl PerformanceTuning {
             desktop_dynamic_refresh: false,
             qsv_pipeline: true,
             vkraw_async: true,
+            nvenc_quality: NvencQualityMode::Speed,
+            intra_refresh: true,
+            desktop_damage_tracking: true,
+            precise_frame_wait: true,
+            intel_tiled_dmabuf: true,
+            vpl_async_depth: VplAsyncDepth::Two,
+            vaapi_low_power: true,
+            vr_perf_profile: VrPerfProfile::Latency,
+            pin_pcores: true,
+            rt_priority: true,
+            tcp_busy_poll: TcpBusyPollMode::Aggressive,
+            desktop_low_buffer: true,
         }
     }
 
@@ -192,6 +328,60 @@ impl PerformanceTuning {
     pub fn effective_vkraw_async(self) -> bool {
         env_bool_override("PICO_VKRAW_ASYNC").unwrap_or(self.vkraw_async)
     }
+
+    pub fn effective_intra_refresh(self) -> bool {
+        env_bool_override("PICO_INTRA_REFRESH").unwrap_or(self.intra_refresh)
+    }
+
+    pub fn effective_damage_tracking(self) -> bool {
+        env_bool_override("PICO_DESKTOP_DAMAGE").unwrap_or(self.desktop_damage_tracking)
+    }
+
+    pub fn effective_precise_frame_wait(self) -> bool {
+        env_bool_override("PICO_DESKTOP_PRECISE_WAIT").unwrap_or(self.precise_frame_wait)
+    }
+
+    pub fn effective_intel_tiled_dmabuf(self) -> bool {
+        env_bool_override("PICO_QSV_TILED").unwrap_or(self.intel_tiled_dmabuf)
+    }
+
+    pub fn effective_vpl_async_depth(self) -> u32 {
+        std::env::var("PICO_VPL_ASYNC_DEPTH")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|d| d.clamp(1, 2))
+            .unwrap_or_else(|| self.vpl_async_depth.as_u32())
+    }
+
+    pub fn effective_vaapi_low_power(self) -> bool {
+        env_bool_override("PICO_VAAPI_LOW_POWER").unwrap_or(self.vaapi_low_power)
+    }
+
+    pub fn effective_vr_perf_profile(self) -> VrPerfProfile {
+        std::env::var("PICO_VR_PERF_PROFILE")
+            .ok()
+            .and_then(|v| VrPerfProfile::from_env_str(&v))
+            .unwrap_or(self.vr_perf_profile)
+    }
+
+    pub fn effective_pin_pcores(self) -> bool {
+        env_bool_override("PICO_PIN_PCORES").unwrap_or(self.pin_pcores)
+    }
+
+    pub fn effective_rt_priority(self) -> bool {
+        env_bool_override("PICO_RT_PRIORITY").unwrap_or(self.rt_priority)
+    }
+
+    pub fn effective_tcp_busy_poll_us(self) -> u16 {
+        std::env::var("PICO_TCP_BUSY_POLL_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .unwrap_or_else(|| self.tcp_busy_poll.as_us())
+    }
+
+    pub fn effective_desktop_low_buffer(self) -> bool {
+        env_bool_override("PICO_DESKTOP_LOW_BUFFER").unwrap_or(self.desktop_low_buffer)
+    }
 }
 
 #[cfg(test)]
@@ -218,10 +408,52 @@ mod tests {
         assert_eq!(CudaSchedMode::Auto.as_ctx_flag(), 0);
         assert_eq!(CudaSchedMode::Spin.as_ctx_flag(), 1);
         assert_eq!(CudaSchedMode::Yield.as_ctx_flag(), 2);
+        assert_eq!(VplAsyncDepth::One.as_u32(), 1);
+        assert_eq!(VplAsyncDepth::Two.as_u32(), 2);
+        assert_eq!(VrPerfProfile::Legacy.as_str(), "legacy");
+        assert_eq!(VrPerfProfile::Balanced.as_str(), "balanced");
+        assert_eq!(VrPerfProfile::Latency.as_str(), "latency");
+        assert_eq!(VrPerfProfile::from_env_str(" latency "), Some(VrPerfProfile::Latency));
+        assert_eq!(VrPerfProfile::from_env_str("invalid"), None);
+        assert_eq!(TcpBusyPollMode::Off.as_us(), 0);
+        assert_eq!(TcpBusyPollMode::Balanced.as_us(), 50);
+        assert_eq!(TcpBusyPollMode::Aggressive.as_us(), 100);
     }
 
     #[test]
-    fn partial_json_falls_back_to_balanced_defaults() {
+    fn partial_and_legacy_json_fall_back_to_balanced_defaults() {
+        let empty: PerformanceTuning = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, PerformanceTuning::balanced());
+
+        let legacy: PerformanceTuning = serde_json::from_str(
+            r#"{
+                "cuda_sched": "blocking",
+                "nvenc_io_streams": true,
+                "cross_gpu_dmabuf": "vulkan",
+                "desktop_fp16_shader": true,
+                "nvenc_timeline_sync": true,
+                "desktop_gpu_adaptive": false,
+                "desktop_dynamic_refresh": false,
+                "qsv_pipeline": true,
+                "vkraw_async": true
+            }"#,
+        )
+        .unwrap();
+        assert!(legacy.vkraw_async);
+        assert_eq!(legacy.cross_gpu_dmabuf, CrossGpuDmabufMode::Vulkan);
+        assert_eq!(legacy.nvenc_quality, NvencQualityMode::Auto);
+        assert!(legacy.intra_refresh);
+        assert!(legacy.desktop_damage_tracking);
+        assert!(legacy.precise_frame_wait);
+        assert!(legacy.intel_tiled_dmabuf);
+        assert_eq!(legacy.vpl_async_depth, VplAsyncDepth::Two);
+        assert!(legacy.vaapi_low_power);
+        assert_eq!(legacy.vr_perf_profile, VrPerfProfile::Balanced);
+        assert!(legacy.pin_pcores);
+        assert!(legacy.rt_priority);
+        assert_eq!(legacy.tcp_busy_poll, TcpBusyPollMode::Balanced);
+        assert!(legacy.desktop_low_buffer);
+
         let parsed: PerformanceTuning = serde_json::from_str(r#"{"vkraw_async": true}"#).unwrap();
         assert!(parsed.vkraw_async);
         assert_eq!(parsed.cuda_sched, CudaSchedMode::Blocking);
@@ -232,6 +464,50 @@ mod tests {
         assert!(parsed.desktop_gpu_adaptive);
         assert!(parsed.desktop_dynamic_refresh);
         assert!(parsed.qsv_pipeline);
+    }
+
+    #[test]
+    fn effective_helpers_reflect_struct_fields_when_env_unset() {
+        let p = PerformanceTuning::power_saving();
+        if std::env::var_os("PICO_INTRA_REFRESH").is_none() {
+            assert!(p.effective_intra_refresh());
+        }
+        if std::env::var_os("PICO_DESKTOP_DAMAGE").is_none() {
+            assert!(p.effective_damage_tracking());
+        }
+        if std::env::var_os("PICO_DESKTOP_PRECISE_WAIT").is_none() {
+            assert!(!p.effective_precise_frame_wait());
+        }
+        if std::env::var_os("PICO_QSV_TILED").is_none() {
+            assert!(p.effective_intel_tiled_dmabuf());
+        }
+        if std::env::var_os("PICO_VPL_ASYNC_DEPTH").is_none() {
+            assert_eq!(p.effective_vpl_async_depth(), 2);
+        }
+        if std::env::var_os("PICO_VAAPI_LOW_POWER").is_none() {
+            assert!(p.effective_vaapi_low_power());
+        }
+        if std::env::var_os("PICO_VR_PERF_PROFILE").is_none() {
+            assert_eq!(p.effective_vr_perf_profile(), VrPerfProfile::Balanced);
+            assert_eq!(
+                PerformanceTuning::performance().effective_vr_perf_profile(),
+                VrPerfProfile::Latency
+            );
+        }
+        if std::env::var_os("PICO_PIN_PCORES").is_none() {
+            assert!(!p.effective_pin_pcores());
+        }
+        if std::env::var_os("PICO_RT_PRIORITY").is_none() {
+            assert!(!p.effective_rt_priority());
+        }
+        if std::env::var_os("PICO_TCP_BUSY_POLL_US").is_none() {
+            assert_eq!(p.effective_tcp_busy_poll_us(), 0);
+            assert_eq!(PerformanceTuning::balanced().effective_tcp_busy_poll_us(), 50);
+            assert_eq!(PerformanceTuning::performance().effective_tcp_busy_poll_us(), 100);
+        }
+        if std::env::var_os("PICO_DESKTOP_LOW_BUFFER").is_none() {
+            assert!(p.effective_desktop_low_buffer());
+        }
     }
 
     #[test]

@@ -5,8 +5,36 @@
 //! tail-latency spikes under load. This module detects P-cores from `cpuinfo_max_freq` and
 //! applies best-effort affinity and priority without requiring elevated privileges.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
+
+static PIN_PCORES_RUNTIME: AtomicBool = AtomicBool::new(true);
+static RT_PRIORITY_RUNTIME: AtomicBool = AtomicBool::new(true);
+
+/// Update runtime default for hybrid P-core pinning (`PICO_PIN_PCORES` env var overrides).
+pub fn set_pin_pcores(enabled: bool) {
+    PIN_PCORES_RUNTIME.store(enabled, Ordering::Relaxed);
+}
+
+/// Update runtime default for media thread priority boost (`PICO_RT_PRIORITY` env var overrides).
+pub fn set_rt_priority(enabled: bool) {
+    RT_PRIORITY_RUNTIME.store(enabled, Ordering::Relaxed);
+}
+
+fn pin_pcores_enabled() -> bool {
+    match std::env::var_os("PICO_PIN_PCORES") {
+        Some(v) => v != "0",
+        None => PIN_PCORES_RUNTIME.load(Ordering::Relaxed),
+    }
+}
+
+fn rt_priority_enabled() -> bool {
+    match std::env::var_os("PICO_RT_PRIORITY") {
+        Some(v) => v != "0",
+        None => RT_PRIORITY_RUNTIME.load(Ordering::Relaxed),
+    }
+}
 
 /// Classify P-core CPU indices from `(cpu_id, max_freq_khz)` pairs.
 ///
@@ -76,7 +104,7 @@ pub fn detect_pcores() -> Option<&'static [usize]> {
 
 /// Pin the calling thread to detected P-cores unless `PICO_PIN_PCORES=0`.
 pub fn pin_current_thread_to_pcores(role: &str) -> bool {
-    if std::env::var_os("PICO_PIN_PCORES").is_some_and(|v| v == "0") {
+    if !pin_pcores_enabled() {
         return false;
     }
     #[cfg(target_os = "linux")]
@@ -116,7 +144,7 @@ pub fn pin_current_thread_to_pcores(role: &str) -> bool {
 ///
 /// Tries `SCHED_RR` priority 10 first; falls back to `nice(-5)` when lacking `CAP_SYS_NICE`.
 pub fn boost_current_thread_priority(role: &str) -> &'static str {
-    if std::env::var_os("PICO_RT_PRIORITY").is_some_and(|v| v == "0") {
+    if !rt_priority_enabled() {
         return "default";
     }
     #[cfg(target_os = "linux")]
@@ -181,6 +209,22 @@ mod tests {
         let pcores = detect_pcores();
         if let Some(list) = pcores {
             assert!(!list.is_empty());
+        }
+    }
+
+    #[test]
+    fn runtime_toggles_control_pin_and_priority_when_env_unset() {
+        if std::env::var_os("PICO_PIN_PCORES").is_none() {
+            set_pin_pcores(false);
+            assert!(!pin_pcores_enabled());
+            set_pin_pcores(true);
+            assert!(pin_pcores_enabled());
+        }
+        if std::env::var_os("PICO_RT_PRIORITY").is_none() {
+            set_rt_priority(false);
+            assert!(!rt_priority_enabled());
+            set_rt_priority(true);
+            assert!(rt_priority_enabled());
         }
     }
 }
