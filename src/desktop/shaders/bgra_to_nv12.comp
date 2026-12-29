@@ -183,15 +183,36 @@ void main() {
     if ((p.transform & 1u) != 0u) active_size = active_size.yx;
     bool exact = all(equal(uvec2(size), active_size));
 
-    F16VEC3 r00 = sample_rgb(x0 + 0u, y0, size, exact, swap_rb, limited_in, hdr_mode);
-    F16VEC3 r01 = sample_rgb(x0 + 1u, y0, size, exact, swap_rb, limited_in, hdr_mode);
-    F16VEC3 r02 = sample_rgb(x0 + 2u, y0, size, exact, swap_rb, limited_in, hdr_mode);
-    F16VEC3 r03 = sample_rgb(x0 + 3u, y0, size, exact, swap_rb, limited_in, hdr_mode);
+    F16VEC3 r00, r01, r02, r03, r10, r11, r12, r13;
+    if (exact && !limited_in && hdr_mode == 0u && (p.transform & 7u) == 0u && p.y_invert == 0u
+        && x0 + 3u < p.dst_w && y0 + 1u < p.dst_h) {
+        // Hoisted upright-exact SDR fast path (common desktop case): zero per-pixel branching.
+        vec4 c00 = texelFetch(srcTex, ivec2(x0 + 0u, y0), 0);
+        vec4 c01 = texelFetch(srcTex, ivec2(x0 + 1u, y0), 0);
+        vec4 c02 = texelFetch(srcTex, ivec2(x0 + 2u, y0), 0);
+        vec4 c03 = texelFetch(srcTex, ivec2(x0 + 3u, y0), 0);
+        vec4 c10 = texelFetch(srcTex, ivec2(x0 + 0u, y0 + 1u), 0);
+        vec4 c11 = texelFetch(srcTex, ivec2(x0 + 1u, y0 + 1u), 0);
+        vec4 c12 = texelFetch(srcTex, ivec2(x0 + 2u, y0 + 1u), 0);
+        vec4 c13 = texelFetch(srcTex, ivec2(x0 + 3u, y0 + 1u), 0);
+        if (swap_rb) {
+            r00 = F16VEC3(c00.bgr); r01 = F16VEC3(c01.bgr); r02 = F16VEC3(c02.bgr); r03 = F16VEC3(c03.bgr);
+            r10 = F16VEC3(c10.bgr); r11 = F16VEC3(c11.bgr); r12 = F16VEC3(c12.bgr); r13 = F16VEC3(c13.bgr);
+        } else {
+            r00 = F16VEC3(c00.rgb); r01 = F16VEC3(c01.rgb); r02 = F16VEC3(c02.rgb); r03 = F16VEC3(c03.rgb);
+            r10 = F16VEC3(c10.rgb); r11 = F16VEC3(c11.rgb); r12 = F16VEC3(c12.rgb); r13 = F16VEC3(c13.rgb);
+        }
+    } else {
+        r00 = sample_rgb(x0 + 0u, y0, size, exact, swap_rb, limited_in, hdr_mode);
+        r01 = sample_rgb(x0 + 1u, y0, size, exact, swap_rb, limited_in, hdr_mode);
+        r02 = sample_rgb(x0 + 2u, y0, size, exact, swap_rb, limited_in, hdr_mode);
+        r03 = sample_rgb(x0 + 3u, y0, size, exact, swap_rb, limited_in, hdr_mode);
 
-    F16VEC3 r10 = sample_rgb(x0 + 0u, y0 + 1u, size, exact, swap_rb, limited_in, hdr_mode);
-    F16VEC3 r11 = sample_rgb(x0 + 1u, y0 + 1u, size, exact, swap_rb, limited_in, hdr_mode);
-    F16VEC3 r12 = sample_rgb(x0 + 2u, y0 + 1u, size, exact, swap_rb, limited_in, hdr_mode);
-    F16VEC3 r13 = sample_rgb(x0 + 3u, y0 + 1u, size, exact, swap_rb, limited_in, hdr_mode);
+        r10 = sample_rgb(x0 + 0u, y0 + 1u, size, exact, swap_rb, limited_in, hdr_mode);
+        r11 = sample_rgb(x0 + 1u, y0 + 1u, size, exact, swap_rb, limited_in, hdr_mode);
+        r12 = sample_rgb(x0 + 2u, y0 + 1u, size, exact, swap_rb, limited_in, hdr_mode);
+        r13 = sample_rgb(x0 + 3u, y0 + 1u, size, exact, swap_rb, limited_in, hdr_mode);
+    }
 
     F16 quarter = F16(0.25);
     uint w_stride = p.y_stride >> 2;

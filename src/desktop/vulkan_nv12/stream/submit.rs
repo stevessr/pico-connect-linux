@@ -373,7 +373,7 @@ impl VulkanNv12Stream {
                     src_access_mask: 0,
                     dst_access_mask: VK_ACCESS_SHADER_READ_BIT,
                     old_layout,
-                    new_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    new_layout: VK_IMAGE_LAYOUT_GENERAL,
                     src_queue_family_index: VK_QUEUE_FAMILY_FOREIGN,
                     dst_queue_family_index: self.ctx.queue_family,
                     image,
@@ -437,7 +437,7 @@ impl VulkanNv12Stream {
                 let release = VkImageMemoryBarrier {
                     s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                     src_access_mask: VK_ACCESS_SHADER_READ_BIT,
-                    old_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    old_layout: VK_IMAGE_LAYOUT_GENERAL,
                     new_layout: VK_IMAGE_LAYOUT_GENERAL,
                     src_queue_family_index: self.ctx.queue_family,
                     dst_queue_family_index: VK_QUEUE_FAMILY_FOREIGN,

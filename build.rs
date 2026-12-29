@@ -168,15 +168,29 @@ fn build_desktop_shader() -> Result<(), Box<dyn std::error::Error>> {
     let out = out_dir.join("bgra_to_nv12_opt.spv");
     let out_fp16 = out_dir.join("bgra_to_nv12_fp16.spv");
     let compiler = std::env::var_os("GLSLANG_VALIDATOR").unwrap_or_else(|| "glslangValidator".into());
+    let run_spirv_opt = |path: &std::path::Path| {
+        if let Ok(st) = Command::new("spirv-opt")
+            .args(["-O", "--target-env=vulkan1.2"])
+            .arg(path)
+            .arg("-o")
+            .arg(path)
+            .status()
+            && !st.success()
+        {
+            println!("cargo:warning=spirv-opt failed on {}; keeping glslangValidator output", path.display());
+        }
+    };
     match Command::new(&compiler).args(["-V", "--target-env", "vulkan1.2", "-Os", "-o"])
         .arg(&out).arg(source).status() {
         Ok(status) if status.success() => {
+            run_spirv_opt(&out);
             println!("cargo:rustc-cfg=desktop_color_shader");
             if let Ok(status) = Command::new("spirv-val").args(["--target-env", "vulkan1.2"]).arg(&out).status()
                 && !status.success() { return Err("optimized desktop shader validation failed".into()); }
             if Command::new(&compiler).args(["-V", "--target-env", "vulkan1.2", "-Os", "-DUSE_FP16=1", "-o"])
                 .arg(&out_fp16).arg(source).status().is_ok_and(|s| s.success())
             {
+                run_spirv_opt(&out_fp16);
                 if let Ok(status) = Command::new("spirv-val").args(["--target-env", "vulkan1.2"]).arg(&out_fp16).status()
                     && !status.success() { return Err("FP16 desktop shader validation failed".into()); }
                 println!("cargo:rustc-cfg=desktop_fp16_shader");

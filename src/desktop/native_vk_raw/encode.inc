@@ -557,7 +557,7 @@ int pico_vkraw_encode_dmabuf(PicoVkRaw *s, unsigned num_planes,
     }
 
     if (sl->bound_src_view != src->view) {
-        VkDescriptorImageInfo si = {.sampler = s->sampler, .imageView = src->view, .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+        VkDescriptorImageInfo si = {.sampler = s->sampler, .imageView = src->view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet w0 = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sl->ds, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &si};
         s->update_ds(s->dev, 1, &w0, 0, NULL);
         sl->bound_src_view = src->view;
@@ -588,7 +588,7 @@ int pico_vkraw_encode_dmabuf(PicoVkRaw *s, unsigned num_planes,
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
             .oldLayout = src->layout,
-            .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
             .srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
             .dstQueueFamilyIndex = s->comp_qf,
             .image = src->image,
@@ -622,7 +622,7 @@ int pico_vkraw_encode_dmabuf(PicoVkRaw *s, unsigned num_planes,
     VkImageMemoryBarrier rel = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .oldLayout = VK_IMAGE_LAYOUT_GENERAL,
         .newLayout = VK_IMAGE_LAYOUT_GENERAL,
         .srcQueueFamilyIndex = s->comp_qf,
         .dstQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,

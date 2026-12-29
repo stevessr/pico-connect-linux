@@ -72,26 +72,54 @@ static void rgbx_to_yuv420(
     const uint32_t w = s->w;
     const uint32_t h = s->h;
     const uint32_t cw = w >> 1;
+    const int same_size = (src_w == w && src_h == h);
 
     if (!s->bit_depth_10) {
         uint8_t *y_dst = s->y;
         uint8_t *u_dst = s->u;
         uint8_t *v_dst = s->v;
-        for (uint32_t dy = 0; dy < h; dy++) {
-            uint32_t sy = (src_h == h) ? dy : (uint32_t)((uint64_t)dy * src_h / h);
-            const uint8_t *row = src + (size_t)sy * src_stride;
-            uint8_t *yrow = y_dst + (size_t)dy * w;
-            int chroma_row = (dy & 1u) == 0u;
-            uint8_t *urow = u_dst + (size_t)(dy >> 1) * cw;
-            uint8_t *vrow = v_dst + (size_t)(dy >> 1) * cw;
-            for (uint32_t dx = 0; dx < w; dx++) {
-                uint32_t sx = (src_w == w) ? dx : (uint32_t)((uint64_t)dx * src_w / w);
-                const uint8_t *px = row + (size_t)sx * 4u;
-                int r = px[ri], g = px[gi], b = px[bi];
-                yrow[dx] = clamp_u8(((47 * r + 157 * g + 16 * b + 128) >> 8) + 16);
-                if (chroma_row && (dx & 1u) == 0u) {
+        if (same_size) {
+            for (uint32_t dy = 0; dy < h; dy += 2u) {
+                const uint8_t *row0 = src + (size_t)dy * src_stride;
+                const uint8_t *row1 = row0 + src_stride;
+                uint8_t *yrow0 = y_dst + (size_t)dy * w;
+                uint8_t *yrow1 = yrow0 + w;
+                uint8_t *urow = u_dst + (size_t)(dy >> 1) * cw;
+                uint8_t *vrow = v_dst + (size_t)(dy >> 1) * cw;
+                for (uint32_t dx = 0; dx < w; dx += 2u) {
+                    const uint8_t *p00 = row0 + (size_t)dx * 4u;
+                    const uint8_t *p01 = p00 + 4u;
+                    const uint8_t *p10 = row1 + (size_t)dx * 4u;
+                    const uint8_t *p11 = p10 + 4u;
+                    int r = p00[ri], g = p00[gi], b = p00[bi];
+                    yrow0[dx] = clamp_u8(((47 * r + 157 * g + 16 * b + 128) >> 8) + 16);
                     urow[dx >> 1] = clamp_u8(((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128);
                     vrow[dx >> 1] = clamp_u8(((112 * r - 102 * g - 10 * b + 128) >> 8) + 128);
+                    yrow0[dx + 1u] = clamp_u8(((47 * p01[ri] + 157 * p01[gi] + 16 * p01[bi] + 128) >> 8) + 16);
+                    yrow1[dx] = clamp_u8(((47 * p10[ri] + 157 * p10[gi] + 16 * p10[bi] + 128) >> 8) + 16);
+                    yrow1[dx + 1u] = clamp_u8(((47 * p11[ri] + 157 * p11[gi] + 16 * p11[bi] + 128) >> 8) + 16);
+                }
+            }
+        } else {
+            for (uint32_t dy = 0; dy < h; dy += 2u) {
+                const uint8_t *row0 = src + (size_t)((uint64_t)dy * src_h / h) * src_stride;
+                const uint8_t *row1 = src + (size_t)((uint64_t)(dy + 1u) * src_h / h) * src_stride;
+                uint8_t *yrow0 = y_dst + (size_t)dy * w;
+                uint8_t *yrow1 = yrow0 + w;
+                uint8_t *urow = u_dst + (size_t)(dy >> 1) * cw;
+                uint8_t *vrow = v_dst + (size_t)(dy >> 1) * cw;
+                for (uint32_t dx = 0; dx < w; dx += 2u) {
+                    size_t o0 = (size_t)((uint64_t)dx * src_w / w) * 4u;
+                    size_t o1 = (size_t)((uint64_t)(dx + 1u) * src_w / w) * 4u;
+                    const uint8_t *p00 = row0 + o0, *p01 = row0 + o1;
+                    const uint8_t *p10 = row1 + o0, *p11 = row1 + o1;
+                    int r = p00[ri], g = p00[gi], b = p00[bi];
+                    yrow0[dx] = clamp_u8(((47 * r + 157 * g + 16 * b + 128) >> 8) + 16);
+                    urow[dx >> 1] = clamp_u8(((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128);
+                    vrow[dx >> 1] = clamp_u8(((112 * r - 102 * g - 10 * b + 128) >> 8) + 128);
+                    yrow0[dx + 1u] = clamp_u8(((47 * p01[ri] + 157 * p01[gi] + 16 * p01[bi] + 128) >> 8) + 16);
+                    yrow1[dx] = clamp_u8(((47 * p10[ri] + 157 * p10[gi] + 16 * p10[bi] + 128) >> 8) + 16);
+                    yrow1[dx + 1u] = clamp_u8(((47 * p11[ri] + 157 * p11[gi] + 16 * p11[bi] + 128) >> 8) + 16);
                 }
             }
         }
@@ -99,24 +127,48 @@ static void rgbx_to_yuv420(
         uint16_t *y_dst = (uint16_t *)s->y;
         uint16_t *u_dst = (uint16_t *)s->u;
         uint16_t *v_dst = (uint16_t *)s->v;
-        for (uint32_t dy = 0; dy < h; dy++) {
-            uint32_t sy = (src_h == h) ? dy : (uint32_t)((uint64_t)dy * src_h / h);
-            const uint8_t *row = src + (size_t)sy * src_stride;
-            uint16_t *yrow = y_dst + (size_t)dy * w;
-            int chroma_row = (dy & 1u) == 0u;
-            uint16_t *urow = u_dst + (size_t)(dy >> 1) * cw;
-            uint16_t *vrow = v_dst + (size_t)(dy >> 1) * cw;
-            for (uint32_t dx = 0; dx < w; dx++) {
-                uint32_t sx = (src_w == w) ? dx : (uint32_t)((uint64_t)dx * src_w / w);
-                const uint8_t *px = row + (size_t)sx * 4u;
-                int r = px[ri], g = px[gi], b = px[bi];
-                int y8 = ((47 * r + 157 * g + 16 * b + 128) >> 8) + 16;
-                yrow[dx] = clamp_u10(y8 << 2);
-                if (chroma_row && (dx & 1u) == 0u) {
-                    int u8 = ((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128;
-                    int v8 = ((112 * r - 102 * g - 10 * b + 128) >> 8) + 128;
-                    urow[dx >> 1] = clamp_u10(u8 << 2);
-                    vrow[dx >> 1] = clamp_u10(v8 << 2);
+        if (same_size) {
+            for (uint32_t dy = 0; dy < h; dy += 2u) {
+                const uint8_t *row0 = src + (size_t)dy * src_stride;
+                const uint8_t *row1 = row0 + src_stride;
+                uint16_t *yrow0 = y_dst + (size_t)dy * w;
+                uint16_t *yrow1 = yrow0 + w;
+                uint16_t *urow = u_dst + (size_t)(dy >> 1) * cw;
+                uint16_t *vrow = v_dst + (size_t)(dy >> 1) * cw;
+                for (uint32_t dx = 0; dx < w; dx += 2u) {
+                    const uint8_t *p00 = row0 + (size_t)dx * 4u;
+                    const uint8_t *p01 = p00 + 4u;
+                    const uint8_t *p10 = row1 + (size_t)dx * 4u;
+                    const uint8_t *p11 = p10 + 4u;
+                    int r = p00[ri], g = p00[gi], b = p00[bi];
+                    yrow0[dx] = clamp_u10((((47 * r + 157 * g + 16 * b + 128) >> 8) + 16) << 2);
+                    urow[dx >> 1] = clamp_u10((((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128) << 2);
+                    vrow[dx >> 1] = clamp_u10((((112 * r - 102 * g - 10 * b + 128) >> 8) + 128) << 2);
+                    yrow0[dx + 1u] = clamp_u10((((47 * p01[ri] + 157 * p01[gi] + 16 * p01[bi] + 128) >> 8) + 16) << 2);
+                    yrow1[dx] = clamp_u10((((47 * p10[ri] + 157 * p10[gi] + 16 * p10[bi] + 128) >> 8) + 16) << 2);
+                    yrow1[dx + 1u] = clamp_u10((((47 * p11[ri] + 157 * p11[gi] + 16 * p11[bi] + 128) >> 8) + 16) << 2);
+                }
+            }
+        } else {
+            for (uint32_t dy = 0; dy < h; dy += 2u) {
+                const uint8_t *row0 = src + (size_t)((uint64_t)dy * src_h / h) * src_stride;
+                const uint8_t *row1 = src + (size_t)((uint64_t)(dy + 1u) * src_h / h) * src_stride;
+                uint16_t *yrow0 = y_dst + (size_t)dy * w;
+                uint16_t *yrow1 = yrow0 + w;
+                uint16_t *urow = u_dst + (size_t)(dy >> 1) * cw;
+                uint16_t *vrow = v_dst + (size_t)(dy >> 1) * cw;
+                for (uint32_t dx = 0; dx < w; dx += 2u) {
+                    size_t o0 = (size_t)((uint64_t)dx * src_w / w) * 4u;
+                    size_t o1 = (size_t)((uint64_t)(dx + 1u) * src_w / w) * 4u;
+                    const uint8_t *p00 = row0 + o0, *p01 = row0 + o1;
+                    const uint8_t *p10 = row1 + o0, *p11 = row1 + o1;
+                    int r = p00[ri], g = p00[gi], b = p00[bi];
+                    yrow0[dx] = clamp_u10((((47 * r + 157 * g + 16 * b + 128) >> 8) + 16) << 2);
+                    urow[dx >> 1] = clamp_u10((((-26 * r - 87 * g + 112 * b + 128) >> 8) + 128) << 2);
+                    vrow[dx >> 1] = clamp_u10((((112 * r - 102 * g - 10 * b + 128) >> 8) + 128) << 2);
+                    yrow0[dx + 1u] = clamp_u10((((47 * p01[ri] + 157 * p01[gi] + 16 * p01[bi] + 128) >> 8) + 16) << 2);
+                    yrow1[dx] = clamp_u10((((47 * p10[ri] + 157 * p10[gi] + 16 * p10[bi] + 128) >> 8) + 16) << 2);
+                    yrow1[dx + 1u] = clamp_u10((((47 * p11[ri] + 157 * p11[gi] + 16 * p11[bi] + 128) >> 8) + 16) << 2);
                 }
             }
         }
