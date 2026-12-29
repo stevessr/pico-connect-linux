@@ -32,8 +32,8 @@ typedef struct {
     VASurfaceID slot_fence_dst[PICO_QSV_SLOTS];
     AVFrame *slot_fence_frame[PICO_QSV_SLOTS];
     VARectangle region;
-    VARectangle src_region[2];
-    int has_src_region[2];
+    VARectangle src_region[PICO_QSV_SLOTS];
+    int has_src_region[PICO_QSV_SLOTS];
     unsigned width, height, rotation;
     int64_t pts, last_packet_pts;
 } PicoQsv;

@@ -36,6 +36,8 @@ typedef mfxStatus (*pfn_MFXVideoENCODE_EncodeFrameAsync)(
     mfxSession, mfxEncodeCtrl *, mfxFrameSurface1 *, mfxBitstream *, mfxSyncPoint *);
 typedef mfxStatus (*pfn_MFXMemory_GetSurfaceForEncode)(mfxSession, mfxFrameSurface1 **);
 
+#define PICO_VPL_SLOTS 4
+
 typedef struct {
     void *vpl_lib;
     pfn_MFXLoad fn_load;
@@ -48,8 +50,8 @@ typedef struct {
     pfn_MFXVideoCORE_GetHandle fn_gethdl;
     pfn_MFXVideoCORE_SyncOperation fn_sync;
     mfxMemoryInterface *mem_iface;
-    int slot_is_nv12[2];
-    unsigned slot_w[2], slot_h[2];
+    int slot_is_nv12[PICO_VPL_SLOTS];
+    unsigned slot_w[PICO_VPL_SLOTS], slot_h[PICO_VPL_SLOTS];
     int direct_nv12_disabled;
     int direct_nv12_used;
     pfn_MFXVideoENCODE_Init fn_init;
@@ -67,14 +69,13 @@ typedef struct {
     int va_inited;
     VAConfigID config;
     VAContextID context;
-#define PICO_VPL_SLOTS 4
     VASurfaceID inputs[PICO_VPL_SLOTS];
     VABufferID pipelines[PICO_VPL_SLOTS];
     VASurfaceID slot_fence_dst[PICO_VPL_SLOTS];
     mfxFrameSurface1 *slot_fence_surf[PICO_VPL_SLOTS];
     VARectangle region;
-    VARectangle src_region[2];
-    int has_src_region[2];
+    VARectangle src_region[PICO_VPL_SLOTS];
+    int has_src_region[PICO_VPL_SLOTS];
 
 #define VPL_MAX_INFLIGHT 2
 
