@@ -354,7 +354,7 @@ impl PeerSession {
                         external_device_info: Some(self.cfg.local_device_info()),
                         connection_type: self.connection_type() as i32,
                         state_type: PicoConnectStateType::KPicoConnectStateConnected as i32,
-                        config_json_string: self.cfg.connection_config_json_for(self.dp_announced, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
+                        config_json_string: self.session_wire_cfg().connection_config_json_for(self.dp_announced, self.peer_name()),
                     };
                     if let Err(e) = self
                         .send_switch_notify(event_types::UPDATE_DEVICE_STATE, &ev)

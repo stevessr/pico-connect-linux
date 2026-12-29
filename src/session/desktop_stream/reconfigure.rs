@@ -60,7 +60,7 @@ impl PeerSession {
         self.video_sample = None;
         let new_tx_ch = Arc::new(AtomicU8::new(current_remote_ch));
 
-        let profile = self.cfg.protocol_profile(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()));
+        let profile = self.session_protocol_profile();
         if let Some(vs) = self.desktop_video_streams.get_mut(display_id) {
             if let Some(vcc) = vs.video_codec_config.as_mut() {
                 vcc.width = stream_width as i32;
@@ -119,7 +119,7 @@ impl PeerSession {
         self.input
             .set_display_stream_x_scale(display_id, width, geometry.input_pad);
         let display_id = display_id.to_string();
-        let package = self.cfg.media_package(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()));
+        let package = self.session_wire_cfg().media_package(self.peer_name());
         let source = self.cfg.capture_source;
         let manager = self.vdisp_mgr.clone();
         let sender = self.sender.observing_desktop_encoder(encoder);

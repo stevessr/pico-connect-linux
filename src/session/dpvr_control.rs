@@ -132,7 +132,7 @@ impl PeerSession {
             external_device_info: Some(self.cfg.local_device_info()),
             connection_type: self.connection_type() as i32,
             state_type: PicoConnectStateType::KPicoConnectStateConnected as i32,
-            config_json_string: self.cfg.connection_config_json_for(announce, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
+            config_json_string: self.session_wire_cfg().connection_config_json_for(announce, self.peer_name()),
         };
         match self
             .send_switch_notify(event_types::UPDATE_DEVICE_STATE, &ev)
@@ -164,7 +164,7 @@ impl PeerSession {
             request_id: Uuid::new_v4().to_string().into_bytes(),
             content_type,
             session_param: Some(session_param),
-            config_json: self.cfg.default_game_config_json().into_bytes(),
+            config_json: self.session_wire_cfg().default_game_config_json_for(self.peer_name()).into_bytes(),
             audio_config: Vec::new(),
         };
         debug!(

@@ -163,7 +163,7 @@ impl PeerSession {
             let vs = VideoStream {
                 stream_id: stream_id.clone(),
                 description: p.display_id.as_bytes().to_vec(),
-                video_codec_config: Some(self.cfg.protocol_profile(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())).wire_video_codec_config(VideoCodecConfig {
+                video_codec_config: Some(self.session_protocol_profile().wire_video_codec_config(VideoCodecConfig {
                     video_codec_type: desktop_codec as i32,
                     width: stream_width as i32,
                     height: height as i32,
@@ -310,8 +310,8 @@ impl PeerSession {
             content_type: StreamingContentType::KStreamingContentDesktop as i32,
             session_param: Some(session_param),
             config_json: self
-                .cfg
-                .connection_config_json_for(self.dp_announced, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))
+                .session_wire_cfg()
+                .connection_config_json_for(self.dp_announced, self.peer_name())
                 .into_bytes(),
             audio_config: Vec::new(),
         };

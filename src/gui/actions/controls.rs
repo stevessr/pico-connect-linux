@@ -13,7 +13,7 @@ use super::VrChange;
 impl Gui {
     pub fn push_config(&self) {
         self.send(TrackingControlCmd::PushConfigJson(
-            self.cfg.default_config_json(),
+            self.cfg.default_config_json_for(self.peer_name()),
         ));
     }
 

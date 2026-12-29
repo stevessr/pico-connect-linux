@@ -144,9 +144,7 @@ impl PeerSession {
             self.video_tx_channels
                 .insert(pv.stream_id, (Arc::clone(&pv.tx_ch), pv.kf_tx));
             let (d_stop_tx, d_stop_rx) = watch::channel(false);
-            let package = self.cfg.media_package(
-                self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
-            );
+            let package = self.session_wire_cfg().media_package(self.peer_name());
             let encoder = crate::transport::tcp::DesktopEncoderObservation::new(package);
             let physical = self.physical_display_name(&pv.display_id);
             let display_id = pv.display_id.clone();

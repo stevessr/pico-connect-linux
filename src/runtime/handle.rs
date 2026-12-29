@@ -135,6 +135,13 @@ impl RuntimeHandle {
         self.send_tracking_cmd(TrackingControlCmd::SetCursorPolicy(policy));
     }
 
+    fn active_peer_version(&self) -> Option<String> {
+        self.status
+            .read()
+            .ok()
+            .and_then(|s| s.connected_peer.as_ref().map(|p| p.protocol_version.clone()))
+    }
+
     /// Update live server config for future sessions and push VR/DP-VR settings to active session(s).
     /// Use `cfg` for the next headset sessions (the running one gets a command).
     pub fn set_live_config(&self, cfg: &ServerConfig) {
@@ -148,10 +155,12 @@ impl RuntimeHandle {
                 guard.desktop_bitrate_kbps,
                 std::mem::take(&mut guard.desktop_budget),
             );
+            let running_protocol = guard.protocol;
             let running_version = guard.app_version_name.clone();
             let running_package = guard.package_type;
             let running_experimental = guard.experimental_1067_dynamic_extension;
             *guard = cfg.clone();
+            guard.protocol = running_protocol;
             guard.app_version_name = running_version;
             // Keep the resolved device paired with its backend until restart.
             (
@@ -166,6 +175,8 @@ impl RuntimeHandle {
             // Packetization is a restart-bound setting, never a live stream mutation.
             guard.package_type = running_package;
             guard.experimental_1067_dynamic_extension = running_experimental;
+            // Restrict only by server-wide protocol selection so one connected legacy peer
+            // does not disable modern capabilities for future sessions.
             guard.restrict_protocol_features(None);
             crate::apply_runtime_tuning(guard.tuning);
         }
@@ -174,8 +185,12 @@ impl RuntimeHandle {
     pub fn update_vr_config(&self, cfg: &ServerConfig) {
         self.set_live_config(cfg);
         let mut cfg = self.live_cfg.read().map(|g| g.clone()).unwrap_or_else(|_| cfg.clone());
-        let peer_name = self.status.read().ok().and_then(|s| s.connected_peer.as_ref().map(|p| p.hmd_name.clone()));
-        cfg.restrict_protocol_features(peer_name.as_deref());
+        let profile = self
+            .active_peer_version()
+            .as_deref()
+            .map(crate::session::ProtocolProfile::from_version)
+            .unwrap_or_else(|| cfg.protocol_profile(None));
+        cfg.restrict_protocol_features_for(profile);
         let vr_active = self
             .status
             .read()

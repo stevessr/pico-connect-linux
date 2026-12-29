@@ -320,7 +320,7 @@ impl PeerSession {
             video_streams.push(VideoStream {
                 stream_id,
                 description: eye_name.as_bytes().to_vec(),
-                video_codec_config: Some(self.cfg.protocol_profile(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())).wire_video_codec_config(VideoCodecConfig {
+                video_codec_config: Some(self.session_protocol_profile().wire_video_codec_config(VideoCodecConfig {
                     video_codec_type: vr_codec as i32,
                     width: enc_w as i32,
                     height: enc_h as i32,
@@ -493,8 +493,7 @@ impl PeerSession {
         spawn_vr_stereo_streamer(
             left_tx_ch,
             right_tx_ch,
-            self.cfg
-                .media_package(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
+            self.session_wire_cfg().media_package(self.peer_name()),
             self.cfg.vr_frame_source,
             per_eye_enc_cfg,
             Arc::clone(&self.vr_hub),

@@ -63,7 +63,7 @@ pub(super) fn shared_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel>
     let c = &s.cfg;
     let restart = info(k, s.t("重启服务后生效", "Applies on restart"));
     let modern = s.modern_protocol();
-    let sdk1067 = c.protocol_profile(s.peer_name()) == pico_connect_linux::session::ProtocolProfile::Sdk1067;
+    let sdk1067 = s.effective_protocol_profile() == pico_connect_linux::session::ProtocolProfile::Sdk1067;
 
     // ---- Encoding -------------------------------------------------------------------
     let mut enc_rows = vec![

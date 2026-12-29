@@ -436,6 +436,20 @@ fn protocol_mode_and_service_version_adapt_consistently() {
     assert!(s.hmd_uses_fixed_aadt_only());
     assert!(!s.cfg.dpvr_mode && !s.cfg.bit_depth_10 && !s.cfg.desktop_clipboard && !s.cfg.pch_enabled);
     assert_eq!(s.session_wire_cfg().headset_package_type(s.peer_name()), PackageType::KDynamic);
+    assert!(s.session_wire_cfg().media_package(s.peer_name()).legacy_dynamic);
+    let wire_codec = s.session_protocol_profile().wire_video_codec_config(VideoCodecConfig {
+        video_codec_type: VideoCodecType::KH265 as i32,
+        gop: 90,
+        bit_depth: VideoBitDepth::K10Bit as i32,
+        ..Default::default()
+    });
+    assert_eq!((wire_codec.gop, wire_codec.bit_depth), (0, 0));
+    let conn_json: serde_json::Value = serde_json::from_str(
+        &s.session_wire_cfg().connection_config_json_for(false, s.peer_name()),
+    ).unwrap();
+    assert_eq!(conn_json["game"]["gamma"], 1.0);
+    assert_eq!(conn_json["game"]["colorMode"], "default");
+    assert_eq!(conn_json["desktop"]["clipboard"], false);
     assert!(s.cfg.app_version_name.is_none());
 
     // Compact desktop ACK works for legacy 10.6.7 as well as 10.6.6, not Modern20.

@@ -371,8 +371,29 @@ impl Gui {
         self.st.connected_peer.as_ref().map(|p| p.hmd_name.as_str())
     }
 
+    pub fn effective_protocol_version(&self) -> &str {
+        let base = self.cfg.reported_app_version(self.peer_name());
+        // Mirror ServerConfig::reported_app_version_for_service: explicit overrides, forced modes,
+        // and model-pinned 10.6.6 (PICO 4 Ultra) stay authoritative; otherwise follow the peer.
+        if self.cfg.app_version_name.is_some()
+            || self.cfg.protocol != pico_connect_linux::headset::ProtocolMode::Auto
+            || base != pico_connect_linux::session::DEFAULT_APP_VERSION
+        {
+            return base;
+        }
+        self.st
+            .connected_peer
+            .as_ref()
+            .map(|p| p.protocol_version.as_str())
+            .unwrap_or(base)
+    }
+
+    pub fn effective_protocol_profile(&self) -> pico_connect_linux::session::ProtocolProfile {
+        pico_connect_linux::session::ProtocolProfile::from_version(self.effective_protocol_version())
+    }
+
     pub fn modern_protocol(&self) -> bool {
-        self.cfg.protocol_profile(self.peer_name()).modern()
+        self.effective_protocol_profile().modern()
     }
 
     pub fn page_visible(&self, page: Page) -> bool {

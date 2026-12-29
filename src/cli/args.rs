@@ -314,11 +314,11 @@ pub(super) struct Args {
     #[arg(long, default_value_t = 0)]
     pub(super) desktop_sharpen: u32,
 
-    /// Display gamma (0.5..1.5, official default 1.0)
+    /// Display gamma (0.5..1.5, official default 1.0; neutralized to 1.0 on 10.6.x)
     #[arg(long, default_value_t = 1.0)]
     pub(super) gamma: f32,
 
-    /// Color mode (default, vivid, bright, natural)
+    /// Color mode (default, vivid, bright, natural; forced to default on 10.6.x)
     #[arg(long, default_value = "default")]
     pub(super) color_mode: String,
 

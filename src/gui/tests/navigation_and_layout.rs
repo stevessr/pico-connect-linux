@@ -56,6 +56,24 @@ fn auto_detected_10_6_hides_dpvr_from_navigation_and_search() {
 }
 
 #[test]
+fn service_version_detected_10_6_hides_dpvr_in_auto_mode() {
+    let mut rt = scene("dpvr");
+    settle(&mut rt);
+    assert!(rt.find("nav-DpVr").is_some());
+    rt.update(|s, _| {
+        let peer = s.st.connected_peer.as_mut().unwrap();
+        peer.hmd_name = "PICO 4".into();
+        peer.protocol_version = "10.6.6".into();
+        s.tick(1.0);
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.effective_protocol_version(), "10.6.6");
+    assert!(!rt.state.modern_protocol());
+    assert!(rt.find("nav-DpVr").is_none());
+    assert_eq!(rt.state.page, Page::Stream);
+}
+
+#[test]
 fn finder_accepts_typing_immediately_and_jumps_to_a_control_on_another_page() {
     use rune::Key;
     let mut rt = scene("overview");

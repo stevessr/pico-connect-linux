@@ -313,8 +313,8 @@ impl PeerSession {
                     content_type: next_content_type,
                     session_param: Some(session_param),
                     config_json: self
-                        .cfg
-                        .connection_config_json_for(self.dp_announced, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))
+                        .session_wire_cfg()
+                        .connection_config_json_for(self.dp_announced, self.peer_name())
                         .into_bytes(),
                     audio_config: Vec::new(),
                 };

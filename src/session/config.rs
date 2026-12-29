@@ -53,13 +53,13 @@ pub struct ServerConfig {
     pub stream_live_gaze: bool,
     /// Enable headset-side Super Resolution (`game.superResolution` + `lab.superResolution`).
     pub super_resolution: bool,
-    /// VR sharpening intensity `0..=100` (official default: 75).
+    /// VR sharpening intensity `0..=100` (default: 20).
     pub sharpen_rate: u32,
     /// Desktop sharpening intensity `0..=100` (official default: 0).
     pub desktop_sharpen_rate: u32,
-    /// Display gamma `0.5..=1.5` (official default: 1.0).
+    /// Display gamma `0.5..=1.5` (official default: 1.0; neutralized to 1.0 on 10.6.x).
     pub gamma: f32,
-    /// Color mode (`"default"`, `"vivid"`, `"bright"`, `"natural"`).
+    /// Color mode (`"default"`, `"vivid"`, `"bright"`, `"natural"`; forced to `"default"` on 10.6.x).
     pub color_mode: String,
     /// Live TCP VR bitrate adaptation and the corresponding game.autoBitrate flag.
     /// USB and DP-VR do not use TCP rate control.
@@ -438,7 +438,7 @@ impl ServerConfig {
         self.restrict_protocol_features_for(self.protocol_profile(peer_name));
     }
 
-    pub(super) fn restrict_protocol_features_for(&mut self, profile: ProtocolProfile) {
+    pub fn restrict_protocol_features_for(&mut self, profile: ProtocolProfile) {
         if !profile.modern() {
             self.desktop_clipboard = false;
             self.pch_enabled = false;

@@ -5,7 +5,7 @@ use crate::state::Gui;
 use crate::ui::select_owned_width;
 
 pub fn selector(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
-    let version = s.cfg.reported_app_version(s.peer_name());
+    let version = s.effective_protocol_version();
     let current = s.cfg.app_version_name.as_deref().unwrap_or("auto");
     let mut options = vec![
         ("auto".to_owned(), s.t("自动识别", "Auto detect").to_owned()),
