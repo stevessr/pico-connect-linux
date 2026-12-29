@@ -38,6 +38,9 @@ typedef struct {
     size_t y_bytes, uv_bytes;
     uint32_t *x_lut;
     uint32_t x_lut_src_w;
+    uint32_t *y_lut;
+    uint32_t y_lut_src_h;
+    uint8_t *scale_strip;
     uint8_t *out_buf;
     size_t out_cap;
 } pico_svt_hevc_t;
@@ -451,9 +454,10 @@ int pico_svt_hevc_rgbx_to_yuv420_8_test(
 
 static inline __attribute__((always_inline)) void rgbx_to_yuv420_8_scaled(
     const uint8_t *restrict src,
-    uint32_t src_h,
+    const uint32_t *restrict y_lut,
     uint32_t src_stride,
     const uint32_t *restrict x_lut,
+    uint8_t *restrict strip,
     uint8_t *restrict y_dst,
     uint8_t *restrict u_dst,
     uint8_t *restrict v_dst,
@@ -461,36 +465,22 @@ static inline __attribute__((always_inline)) void rgbx_to_yuv420_8_scaled(
     uint32_t h,
     const int is_bgr
 ) {
-    const uint32_t ri = is_bgr ? 2u : 0u;
-    const uint32_t gi = 1u;
-    const uint32_t bi = is_bgr ? 0u : 2u;
     const uint32_t cw = w >> 1;
+    const uint32_t strip_stride = w * 4u;
+    uint32_t *restrict dst0 = (uint32_t *)strip;
+    uint32_t *restrict dst1 = (uint32_t *)(strip + strip_stride);
     for (uint32_t dy = 0; dy < h; dy += 2u) {
-        const uint8_t *restrict row0 = src + (size_t)((uint64_t)dy * src_h / h) * src_stride;
-        const uint8_t *restrict row1 = src + (size_t)((uint64_t)(dy + 1u) * src_h / h) * src_stride;
+        const uint8_t *restrict row0 = src + (size_t)y_lut[dy] * src_stride;
+        const uint8_t *restrict row1 = src + (size_t)y_lut[dy + 1u] * src_stride;
+        for (uint32_t dx = 0; dx < w; ++dx) {
+            const uint32_t off = x_lut[dx];
+            memcpy(&dst0[dx], row0 + off, 4u);
+            memcpy(&dst1[dx], row1 + off, 4u);
+        }
         uint8_t *restrict yrow0 = y_dst + (size_t)dy * w;
-        uint8_t *restrict yrow1 = yrow0 + w;
         uint8_t *restrict urow = u_dst + (size_t)(dy >> 1) * cw;
         uint8_t *restrict vrow = v_dst + (size_t)(dy >> 1) * cw;
-        for (uint32_t cx = 0; cx < cw; ++cx) {
-            const uint32_t dx = cx << 1;
-            const uint32_t o0 = x_lut[dx];
-            const uint32_t o1 = x_lut[dx + 1u];
-            const uint8_t *p00 = row0 + o0;
-            const uint8_t *p01 = row0 + o1;
-            const uint8_t *p10 = row1 + o0;
-            const uint8_t *p11 = row1 + o1;
-            int r00 = p00[ri], g00 = p00[gi], b00 = p00[bi];
-            int r01 = p01[ri], g01 = p01[gi], b01 = p01[bi];
-            int r10 = p10[ri], g10 = p10[gi], b10 = p10[bi];
-            int r11 = p11[ri], g11 = p11[gi], b11 = p11[bi];
-            yrow0[dx] = clamp_u8(((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16);
-            yrow0[dx + 1u] = clamp_u8(((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16);
-            yrow1[dx] = clamp_u8(((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16);
-            yrow1[dx + 1u] = clamp_u8(((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16);
-            urow[cx] = clamp_u8(((-26 * r00 - 87 * g00 + 112 * b00 + 128) >> 8) + 128);
-            vrow[cx] = clamp_u8(((112 * r00 - 102 * g00 - 10 * b00 + 128) >> 8) + 128);
-        }
+        rgbx_to_yuv420_8_same_dispatch(strip, strip_stride, yrow0, urow, vrow, w, 2u, is_bgr);
     }
 }
 
@@ -812,9 +802,10 @@ int pico_svt_hevc_rgbx_to_yuv420_10_test(
 
 static inline __attribute__((always_inline)) void rgbx_to_yuv420_10_scaled(
     const uint8_t *restrict src,
-    uint32_t src_h,
+    const uint32_t *restrict y_lut,
     uint32_t src_stride,
     const uint32_t *restrict x_lut,
+    uint8_t *restrict strip,
     uint16_t *restrict y_dst,
     uint16_t *restrict u_dst,
     uint16_t *restrict v_dst,
@@ -822,36 +813,22 @@ static inline __attribute__((always_inline)) void rgbx_to_yuv420_10_scaled(
     uint32_t h,
     const int is_bgr
 ) {
-    const uint32_t ri = is_bgr ? 2u : 0u;
-    const uint32_t gi = 1u;
-    const uint32_t bi = is_bgr ? 0u : 2u;
     const uint32_t cw = w >> 1;
+    const uint32_t strip_stride = w * 4u;
+    uint32_t *restrict dst0 = (uint32_t *)strip;
+    uint32_t *restrict dst1 = (uint32_t *)(strip + strip_stride);
     for (uint32_t dy = 0; dy < h; dy += 2u) {
-        const uint8_t *restrict row0 = src + (size_t)((uint64_t)dy * src_h / h) * src_stride;
-        const uint8_t *restrict row1 = src + (size_t)((uint64_t)(dy + 1u) * src_h / h) * src_stride;
+        const uint8_t *restrict row0 = src + (size_t)y_lut[dy] * src_stride;
+        const uint8_t *restrict row1 = src + (size_t)y_lut[dy + 1u] * src_stride;
+        for (uint32_t dx = 0; dx < w; ++dx) {
+            const uint32_t off = x_lut[dx];
+            memcpy(&dst0[dx], row0 + off, 4u);
+            memcpy(&dst1[dx], row1 + off, 4u);
+        }
         uint16_t *restrict yrow0 = y_dst + (size_t)dy * w;
-        uint16_t *restrict yrow1 = yrow0 + w;
         uint16_t *restrict urow = u_dst + (size_t)(dy >> 1) * cw;
         uint16_t *restrict vrow = v_dst + (size_t)(dy >> 1) * cw;
-        for (uint32_t cx = 0; cx < cw; ++cx) {
-            const uint32_t dx = cx << 1;
-            const uint32_t o0 = x_lut[dx];
-            const uint32_t o1 = x_lut[dx + 1u];
-            const uint8_t *p00 = row0 + o0;
-            const uint8_t *p01 = row0 + o1;
-            const uint8_t *p10 = row1 + o0;
-            const uint8_t *p11 = row1 + o1;
-            int r00 = p00[ri], g00 = p00[gi], b00 = p00[bi];
-            int r01 = p01[ri], g01 = p01[gi], b01 = p01[bi];
-            int r10 = p10[ri], g10 = p10[gi], b10 = p10[bi];
-            int r11 = p11[ri], g11 = p11[gi], b11 = p11[bi];
-            yrow0[dx] = clamp_u10((((47 * r00 + 157 * g00 + 16 * b00 + 128) >> 8) + 16) << 2);
-            yrow0[dx + 1u] = clamp_u10((((47 * r01 + 157 * g01 + 16 * b01 + 128) >> 8) + 16) << 2);
-            yrow1[dx] = clamp_u10((((47 * r10 + 157 * g10 + 16 * b10 + 128) >> 8) + 16) << 2);
-            yrow1[dx + 1u] = clamp_u10((((47 * r11 + 157 * g11 + 16 * b11 + 128) >> 8) + 16) << 2);
-            urow[cx] = clamp_u10((((-26 * r00 - 87 * g00 + 112 * b00 + 128) >> 8) + 128) << 2);
-            vrow[cx] = clamp_u10((((112 * r00 - 102 * g00 - 10 * b00 + 128) >> 8) + 128) << 2);
-        }
+        rgbx_to_yuv420_10_same_dispatch(strip, strip_stride, yrow0, urow, vrow, w, 2u, is_bgr);
     }
 }
 
@@ -878,6 +855,13 @@ static void rgbx_to_yuv420(
         }
         s->x_lut_src_w = src_w;
     }
+    if (!same_size && s->y_lut_src_h != src_h) {
+        uint32_t *restrict ylut = s->y_lut;
+        for (uint32_t dy = 0; dy < h; ++dy) {
+            ylut[dy] = (uint32_t)(((uint64_t)dy * src_h) / h);
+        }
+        s->y_lut_src_h = src_h;
+    }
 
     if (!s->bit_depth_10) {
         uint8_t *restrict y_dst = s->y;
@@ -886,12 +870,7 @@ static void rgbx_to_yuv420(
         if (same_size) {
             rgbx_to_yuv420_8_same_dispatch(src, src_stride, y_dst, u_dst, v_dst, w, h, is_bgr);
         } else {
-            const uint32_t *restrict x_lut = s->x_lut;
-            if (is_bgr) {
-                rgbx_to_yuv420_8_scaled(src, src_h, src_stride, x_lut, y_dst, u_dst, v_dst, w, h, 1);
-            } else {
-                rgbx_to_yuv420_8_scaled(src, src_h, src_stride, x_lut, y_dst, u_dst, v_dst, w, h, 0);
-            }
+            rgbx_to_yuv420_8_scaled(src, s->y_lut, src_stride, s->x_lut, s->scale_strip, y_dst, u_dst, v_dst, w, h, is_bgr);
         }
     } else {
         uint16_t *restrict y_dst = (uint16_t *)s->y;
@@ -900,12 +879,7 @@ static void rgbx_to_yuv420(
         if (same_size) {
             rgbx_to_yuv420_10_same_dispatch(src, src_stride, y_dst, u_dst, v_dst, w, h, is_bgr);
         } else {
-            const uint32_t *restrict x_lut = s->x_lut;
-            if (is_bgr) {
-                rgbx_to_yuv420_10_scaled(src, src_h, src_stride, x_lut, y_dst, u_dst, v_dst, w, h, 1);
-            } else {
-                rgbx_to_yuv420_10_scaled(src, src_h, src_stride, x_lut, y_dst, u_dst, v_dst, w, h, 0);
-            }
+            rgbx_to_yuv420_10_scaled(src, s->y_lut, src_stride, s->x_lut, s->scale_strip, y_dst, u_dst, v_dst, w, h, is_bgr);
         }
     }
 }
@@ -961,6 +935,8 @@ void pico_svt_hevc_close(void *ctx_ptr) {
     free(s->u);
     free(s->v);
     free(s->x_lut);
+    free(s->y_lut);
+    free(s->scale_strip);
     free(s->out_buf);
     if (s->dl) dlclose(s->dl);
     free(s);
@@ -1007,7 +983,9 @@ void *pico_svt_hevc_open(uint32_t w, uint32_t h, int fps, int kbps, int bit_dept
     s->u = calloc(1, s->uv_bytes);
     s->v = calloc(1, s->uv_bytes);
     s->x_lut = malloc((size_t)w * sizeof(uint32_t));
-    if (!s->y || !s->u || !s->v || !s->x_lut) {
+    s->y_lut = malloc((size_t)h * sizeof(uint32_t));
+    s->scale_strip = malloc((size_t)w * 8u);
+    if (!s->y || !s->u || !s->v || !s->x_lut || !s->y_lut || !s->scale_strip) {
         set_err(error, "SVT-HEVC YUV buffer allocation failed");
         pico_svt_hevc_close(s);
         return NULL;
@@ -1066,6 +1044,38 @@ void *pico_svt_hevc_open(uint32_t w, uint32_t h, int fps, int kbps, int bit_dept
 
 typedef void (*pico_svt_hevc_pkt_cb)(const uint8_t *data, size_t len, int64_t pts, void *user);
 
+static int drain_svt_pkts_cb(
+    pico_svt_hevc_t *s,
+    pico_svt_hevc_pkt_cb cb,
+    void *user,
+    const char *label,
+    char *error
+) {
+    int total = 0;
+    for (;;) {
+        EB_BUFFERHEADERTYPE *out = NULL;
+        EB_ERRORTYPE r = s->get_pkt(s->handle, &out, 0);
+        if (r == EB_NoErrorEmptyQueue) {
+            return total;
+        }
+        if (r != EB_ErrorNone || !out) {
+            char msg[128];
+            snprintf(msg, sizeof(msg), "EbH265GetPacket%s failed: 0x%x", label, (unsigned)r);
+            set_err(error, msg);
+            return -1;
+        }
+        int n = (int)out->nFilledLen;
+        total += n;
+        if (cb && out->nFilledLen > 0 && out->pBuffer) {
+            cb(out->pBuffer, (size_t)out->nFilledLen, out->pts, user);
+        }
+        if (out->nFlags & EB_BUFFERFLAG_EOS) {
+            s->eos_received = 1;
+        }
+        s->rel_out(&out);
+    }
+}
+
 int pico_svt_hevc_encode_rgbx_cb(
     void *ctx_ptr,
     const uint8_t *src,
@@ -1111,26 +1121,7 @@ int pico_svt_hevc_encode_rgbx_cb(
         return -1;
     }
 
-    EB_BUFFERHEADERTYPE *out = NULL;
-    r = s->get_pkt(s->handle, &out, 0);
-    if (r == EB_NoErrorEmptyQueue) {
-        return 0;
-    }
-    if (r != EB_ErrorNone || !out) {
-        char msg[128];
-        snprintf(msg, sizeof(msg), "EbH265GetPacket failed: 0x%x", (unsigned)r);
-        set_err(error, msg);
-        return -1;
-    }
-    int n = (int)out->nFilledLen;
-    if (cb && out->nFilledLen > 0 && out->pBuffer) {
-        cb(out->pBuffer, (size_t)out->nFilledLen, out->pts, user);
-    }
-    if (out->nFlags & EB_BUFFERFLAG_EOS) {
-        s->eos_received = 1;
-    }
-    s->rel_out(&out);
-    return n;
+    return drain_svt_pkts_cb(s, cb, user, "", error);
 }
 
 int pico_svt_hevc_poll_cb(
@@ -1141,26 +1132,7 @@ int pico_svt_hevc_poll_cb(
 ) {
     pico_svt_hevc_t *s = (pico_svt_hevc_t *)ctx_ptr;
     if (!s || !s->handle) return 0;
-    EB_BUFFERHEADERTYPE *out = NULL;
-    EB_ERRORTYPE r = s->get_pkt(s->handle, &out, 0);
-    if (r == EB_NoErrorEmptyQueue) {
-        return 0;
-    }
-    if (r != EB_ErrorNone || !out) {
-        char msg[128];
-        snprintf(msg, sizeof(msg), "EbH265GetPacket(poll) failed: 0x%x", (unsigned)r);
-        set_err(error, msg);
-        return -1;
-    }
-    int n = (int)out->nFilledLen;
-    if (cb && out->nFilledLen > 0 && out->pBuffer) {
-        cb(out->pBuffer, (size_t)out->nFilledLen, out->pts, user);
-    }
-    if (out->nFlags & EB_BUFFERFLAG_EOS) {
-        s->eos_received = 1;
-    }
-    s->rel_out(&out);
-    return n;
+    return drain_svt_pkts_cb(s, cb, user, "(poll)", error);
 }
 
 int pico_svt_hevc_encode_rgbx(

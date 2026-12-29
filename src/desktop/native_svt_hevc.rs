@@ -225,13 +225,15 @@ pub(super) fn waiting_for_output(err: &anyhow::Error) -> bool {
 struct SvtCbState<'a> {
     slab: &'a mut bytes::BytesMut,
     package: crate::media::dynamic_packet::VideoPacketFormat,
-    frame_index: u32,
+    frame_index: &'a mut u32,
     codec: VideoCodecType,
-    awaiting_idr: bool,
+    sender: &'a crate::transport::tcp::PeerSender,
+    ch: u8,
+    fps: u32,
+    awaiting_idr: &'a mut bool,
+    started: &'a mut bool,
+    last_encode: &'a mut std::time::Instant,
     encode_t0: std::time::Instant,
-    encode_us: u64,
-    is_kf: bool,
-    pkt: Option<bytes::Bytes>,
     too_large: bool,
 }
 
@@ -243,24 +245,33 @@ unsafe extern "C" fn on_svt_hevc_pkt(
     user: *mut c_void,
 ) {
     let st = unsafe { &mut *(user.cast::<SvtCbState<'_>>()) };
-    st.encode_us = st.encode_t0.elapsed().as_micros().max(1) as u64;
+    let encode_us = st.encode_t0.elapsed().as_micros().max(1) as u64;
     if data.is_null() || len == 0 || len > 16 * 1024 * 1024 {
         st.too_large = len > 16 * 1024 * 1024;
         return;
     }
     let au = unsafe { std::slice::from_raw_parts(data, len) };
     let is_kf = crate::media::encoder::is_desktop_keyframe_au(st.codec, au);
-    st.is_kf = is_kf;
-    if st.awaiting_idr && !is_kf {
+    st.sender.record_desktop_encode_us(st.ch, encode_us);
+    if *st.awaiting_idr && !is_kf {
         return;
     }
-    st.pkt = Some(super::capture::package_desktop_au_slice_timed_into(
+    let pkt = super::capture::package_desktop_au_slice_timed_into(
         st.slab,
         st.package,
-        st.frame_index,
+        *st.frame_index,
         au,
-        st.encode_us,
-    ));
+        encode_us,
+    );
+    *st.awaiting_idr = false;
+    let accepted = st.sender.try_send_desktop_frame(st.ch, pkt, is_kf, st.fps);
+    *st.frame_index = st.frame_index.wrapping_add(1);
+    if accepted {
+        *st.started = true;
+        *st.last_encode = std::time::Instant::now();
+    } else {
+        *st.awaiting_idr = true;
+    }
 }
 
 #[cfg(native_desktop)]
@@ -343,13 +354,15 @@ pub(super) fn run(
         let mut cb_state = SvtCbState {
             slab: &mut pkt_slab,
             package: package_type,
-            frame_index: *frame_index,
+            frame_index,
             codec: cfg.codec,
-            awaiting_idr,
+            sender: &sender,
+            ch,
+            fps: cfg.fps,
+            awaiting_idr: &mut awaiting_idr,
+            started: &mut started,
+            last_encode: &mut last_encode,
             encode_t0: std::time::Instant::now(),
-            encode_us: 0,
-            is_kf: false,
-            pkt: None,
             too_large: false,
         };
         let mut error = [0 as c_char; 256];
@@ -395,22 +408,6 @@ pub(super) fn run(
             unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
         );
         ensure!(!cb_state.too_large, "SVT-HEVC packet exceeded 16 MiB");
-        if n == 0 {
-            continue;
-        }
-        sender.record_desktop_encode_us(ch, cb_state.encode_us);
-        let Some(pkt) = cb_state.pkt else {
-            continue;
-        };
-        awaiting_idr = false;
-        let accepted = sender.try_send_desktop_frame(ch, pkt, cb_state.is_kf, cfg.fps);
-        *frame_index = frame_index.wrapping_add(1);
-        if accepted {
-            started = true;
-            last_encode = std::time::Instant::now();
-        } else {
-            awaiting_idr = true;
-        }
     }
     Ok(())
 }
