@@ -57,7 +57,17 @@ LinuxDirectModeVulkan::EncodeFrameResult LinuxDirectModeVulkan::RunEncodedFrameI
                 std::chrono::steady_clock::now()-send_begin).count();
             socket_us_sum_.fetch_add(static_cast<uint64_t>(send_us),std::memory_order_relaxed);
             ++socket_samples_;
-            if(sent) ++sent_pairs_; else ++socket_skips_;
+            bytes_l_sum_.fetch_add(size_l, std::memory_order_relaxed);
+            bytes_r_sum_.fetch_add(size_r, std::memory_order_relaxed);
+            auto update_max = [](std::atomic<uint32_t>& dst, uint32_t v) {
+                uint32_t cur = dst.load(std::memory_order_relaxed);
+                while (v > cur && !dst.compare_exchange_weak(cur, v, std::memory_order_relaxed)) {}
+            };
+            update_max(bytes_l_max_, static_cast<uint32_t>(std::min<size_t>(size_l, UINT32_MAX)));
+            update_max(bytes_r_max_, static_cast<uint32_t>(std::min<size_t>(size_r, UINT32_MAX)));
+            if (idr_l) idr_l_cnt_.fetch_add(1, std::memory_order_relaxed);
+            if (idr_r) idr_r_cnt_.fetch_add(1, std::memory_order_relaxed);
+            if (sent) ++sent_pairs_; else ++socket_skips_;
         };
         bool ok=false;
         if(perf_options_.copy) {

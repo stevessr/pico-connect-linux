@@ -116,17 +116,30 @@ impl AdaptiveBitrate {
         }
 
         let rtt = if new_sample { link.rtt_us } else { 0 };
-        if rtt != 0 {
+        let baseline_rtt = if new_sample {
+            if link.min_rtt_us > 0 { link.min_rtt_us } else { rtt }
+        } else {
+            0
+        };
+        if baseline_rtt != 0 {
             self.base_rtt = if self.base_rtt == 0 {
-                rtt
+                baseline_rtt
             } else {
-                self.base_rtt.min(rtt)
+                self.base_rtt.min(baseline_rtt)
             };
         }
         let retrans = prev
             .filter(|p| new_sample && p.link.sampled_at.is_some())
             .map_or(0, |p| link.retrans.saturating_sub(p.link.retrans));
-        let inflated = rtt > self.base_rtt.saturating_add(10_000).max(18_000);
+        let rwnd_limited_delta = prev
+            .filter(|p| new_sample && p.link.sampled_at.is_some())
+            .map_or(0, |p| link.rwnd_limited_us.saturating_sub(p.link.rwnd_limited_us));
+        // On wired Ethernet (base_rtt <= 3 ms), an 18 ms floor masks 10x-15x bufferbloat.
+        let inflated = if self.base_rtt > 0 && self.base_rtt <= 3_000 {
+            rtt > self.base_rtt.saturating_add(6_000)
+        } else {
+            rtt > self.base_rtt.saturating_add(10_000).max(18_000)
+        };
         // A large single IDR can fill TCP_NOTSENT_LOWAT even on a good link.
         // This backlog is connection-wide; never divide it by one screen's rate.
         let backlog = new_sample && link.unsent_bytes >= NOTSENT_LOWAT_BYTES;
@@ -134,15 +147,21 @@ impl AdaptiveBitrate {
             backlog && prev.is_some_and(|p| p.link.unsent_bytes >= NOTSENT_LOWAT_BYTES);
         let busy = stalled || (new_sample && f.delayed >= 3);
         let active = f.written > 0 || f.pending_frames > 0;
+        let rwnd_severe = active && rwnd_limited_delta >= 25_000;
+        let rwnd_mild = active && rwnd_limited_delta >= 5_000;
         let severe = audio_severe || (drops && (self.stream == Stream::Stereo || inflated || busy))
             || f.queue_age_us >= 35_000
             || (persistent && (inflated || busy))
+            || rwnd_severe
             || (active && (retrans >= 4 || rtt >= 70_000));
         let extreme = (video_active && f.audio_queue_age_us >= 50_000)
             || f.queue_age_us >= 100_000
             || (active && (retrans >= 12 || rtt >= 120_000));
-        let mild =
-            audio_busy || drops || busy || (active && (persistent || rtt >= 45_000 || (inflated && retrans > 0)));
+        let mild = audio_busy
+            || drops
+            || busy
+            || rwnd_mild
+            || (active && (persistent || rtt >= 45_000 || (inflated && retrans > 0)));
         let old = self.current;
         if extreme || severe || mild {
             self.healthy = 0;
@@ -173,6 +192,7 @@ impl AdaptiveBitrate {
                 && rtt < 35_000
                 && !inflated
                 && retrans == 0
+                && rwnd_limited_delta == 0
                 && !backlog
                 && f.audio_queue_age_us < 10_000
                 && f.written > 0
@@ -623,5 +643,42 @@ mod tests {
             assert!(g.current <= 40_000);
         }
         assert_eq!(g.current, 40_000);
+    }
+
+    #[test]
+    fn wired_low_rtt_detects_bufferbloat_and_rwnd_backpressure() {
+        let mut a = AdaptiveBitrate::stereo(200_000, 550_000);
+        let mut f = healthy();
+        f.link.min_rtt_us = 621;
+        f.link.rtt_us = 1_200;
+        assert_eq!(tick(&mut a, f, 0), None);
+
+        // 11x RTT bloat above wired min_rtt (621 us -> 6.9 ms) stops upward probing
+        // even without drops or retransmits.
+        f.link.rtt_us = 6_922;
+        for _ in 0..16 {
+            assert_eq!(tick(&mut a, f, 0), None);
+        }
+        // Combining wired RTT inflation with a retransmit steps down instead of climbing.
+        f.link.retrans = 1;
+        assert_eq!(tick(&mut a, f, 0), Some(180_000));
+
+        // Any receiver-window stall blocks upward probing; 5 ms/tick backs off 10%;
+        // 25 ms/tick backs off 25%.
+        f.link.rtt_us = 1_200;
+        f.link.rwnd_limited_us = 1_000;
+        for _ in 0..16 {
+            f.link.rwnd_limited_us += 1_000;
+            assert_eq!(tick(&mut a, f, 0), None);
+        }
+        f.link.rwnd_limited_us += 5_000;
+        assert_eq!(tick(&mut a, f, 0), Some(162_000));
+        f.link.rwnd_limited_us += 25_000;
+        assert_eq!(tick(&mut a, f, 0), Some(121_500));
+
+        // Socket reconnect resets rwnd_limited baseline.
+        f.link.generation = 2;
+        f.link.rwnd_limited_us = 500_000;
+        assert_eq!(tick(&mut a, f, 0), None);
     }
 }

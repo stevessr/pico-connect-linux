@@ -179,6 +179,10 @@ void LinuxDirectModeVulkan::EncodeWorkerLoop() {
         int64_t nvenc_us = 0;
         if (ProcessEncodeJobLocked(job, &aadt_us, &nvenc_us)) {
             ++stat_enc;
+            const uint32_t e01_m = static_cast<uint32_t>(std::min<double>(
+                std::max(0.0, static_cast<double>(job.eye01_diff)) * 1000000.0, double(UINT32_MAX)));
+            uint32_t cur_e01 = eye01_max_milli_.load(std::memory_order_relaxed);
+            while (e01_m > cur_e01 && !eye01_max_milli_.compare_exchange_weak(cur_e01, e01_m, std::memory_order_relaxed)) {}
             if (used_timeline) {
                 ++stat_tl_used;
                 if (job.writer_timelines.missing != 0) ++stat_tl_partial;
@@ -212,6 +216,13 @@ void LinuxDirectModeVulkan::EncodeWorkerLoop() {
                     fused_gpu_samples_=fused_gpu_us_sum_=0;
                     const auto socket_samples=socket_samples_.exchange(0);
                     const auto socket_sum=socket_us_sum_.exchange(0);
+                    const auto bl_sum=bytes_l_sum_.exchange(0);
+                    const auto br_sum=bytes_r_sum_.exchange(0);
+                    const auto bl_max=bytes_l_max_.exchange(0);
+                    const auto br_max=bytes_r_max_.exchange(0);
+                    const auto idr_l=idr_l_cnt_.exchange(0);
+                    const auto idr_r=idr_r_cnt_.exchange(0);
+                    const auto e01_max=eye01_max_milli_.exchange(0);
                     const auto sent=sent_pairs_.exchange(0);
                     const auto late=late_encode_drops_.exchange(0);
                     const auto skips=socket_skips_.exchange(0);
@@ -219,7 +230,7 @@ void LinuxDirectModeVulkan::EncodeWorkerLoop() {
                     gpu_samples_=gpu_us_sum_=0;
                     std::snprintf(
                         msg, sizeof(msg),
-                        "[pico_linux] Worker 5s: enc=%u skip_age=%u superseded=%u skip_tl=%u skip_syncfd=%u tl=%u(avg=%lldus partial=%u) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) fused_gpu=%lluus(n=%llu) read_timeout=%u backpressure_drop=%u early_tl=%u/%u deferred=%u/%llu(avg=%lluus) capture_drop=%u socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
+                        "[pico_linux] Worker 5s: enc=%u skip_age=%u superseded=%u skip_tl=%u skip_syncfd=%u tl=%u(avg=%lldus partial=%u) aadt=%lldus nvenc=%lldus async_wait=%lldus gpu=%lluus(n=%llu) fused_gpu=%lluus(n=%llu) read_timeout=%u backpressure_drop=%u early_tl=%u/%u deferred=%u/%llu(avg=%lluus) capture_drop=%u socket=%lluus(n=%llu) sent=%u late_enc=%u socket_skip=%u enc_fail=%u L=%llu/%uB(idr=%u) R=%llu/%uB(idr=%u) eye01=%.6f desc_writes=%u sample_q=%u tile=%ux%u lut_build=%u lut_hit=%u axis=%d merge_taps=%d fp16=%d warp=%d tune=%u/%u hist=%u/%u comp=%u layers=%u..%u gaze=%s L=[%.3f,%.3f] R=[%.3f,%.3f] moves=%u\n",
                         stat_enc, stat_skip_age, stat_superseded, stat_skip_tl, stat_skip_syncfd, stat_tl_used,
                         static_cast<long long>(avg_tl), stat_tl_partial, static_cast<long long>(avg_aadt),
                         static_cast<long long>(avg_nvenc), static_cast<long long>(async_wait_us_),
@@ -228,7 +239,11 @@ void LinuxDirectModeVulkan::EncodeWorkerLoop() {
                         deferred_capture_submits_,static_cast<unsigned long long>(deferred_capture_samples_),
                         static_cast<unsigned long long>(deferred_avg),capture_backpressure_drops_,
                         static_cast<unsigned long long>(socket_samples?socket_sum/socket_samples:0),static_cast<unsigned long long>(socket_samples),
-                        sent,late,skips,failures,fused_desc_writes_,sampling_quality_.Level(),fused_tile_w_,fused_tile_h_,axis_lut_builds_,axis_lut_hits_,fused_anisotropic_?1:0,fused_merge_taps_?1:0,fused_half_active_?1:0,fused_frame_warp_?1:0,tile_tuner_.Frames(),autotune_tiles_?tile_tuner_.Total():0u,stat_hist_hit, stat_enc, stat_comp,
+                        sent,late,skips,failures,
+                        static_cast<unsigned long long>(socket_samples?bl_sum/socket_samples:0),bl_max,idr_l,
+                        static_cast<unsigned long long>(socket_samples?br_sum/socket_samples:0),br_max,idr_r,
+                        static_cast<double>(e01_max)/1000000.0,
+                        fused_desc_writes_,sampling_quality_.Level(),fused_tile_w_,fused_tile_h_,axis_lut_builds_,axis_lut_hits_,fused_anisotropic_?1:0,fused_merge_taps_?1:0,fused_half_active_?1:0,fused_frame_warp_?1:0,tile_tuner_.Frames(),autotune_tiles_?tile_tuner_.Total():0u,stat_hist_hit, stat_enc, stat_comp,
                         stat_enc?stat_layers_min:0u,stat_layers_max,
                         StreamLiveGazeEnabled() ? "live" : "locked",
                         stream_gaze_hold_l_[0], stream_gaze_hold_l_[1],

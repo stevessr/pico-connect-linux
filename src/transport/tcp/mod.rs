@@ -101,8 +101,10 @@ pub(crate) struct LinkSample {
     pub generation: u64,
     pub sampled_at: Option<Instant>,
     pub rtt_us: u32,
+    pub min_rtt_us: u32,
     pub retrans: u32,
     pub unsent_bytes: u32,
+    pub rwnd_limited_us: u64,
     pub active_channels: u32,
 }
 
@@ -134,13 +136,15 @@ pub(crate) struct VideoNetworkFeedback {
     pub audio_reserve_kbps: u32, // per video lane, not per session
 }
 
-/// Linux kernel `TCP_INFO` telemetry snapshot used for congestion detection on Wi-Fi links.
+/// Linux kernel `TCP_INFO` telemetry snapshot used for congestion detection on Wi-Fi and wired links.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TcpInfoSnapshot {
     pub rtt_us: u32,
+    pub min_rtt_us: u32,
     pub unacked: u32,
     pub snd_cwnd: u32,
     pub total_retrans: u32,
+    pub rwnd_limited_us: u64,
 }
 
 #[cfg(target_os = "linux")]
@@ -157,11 +161,24 @@ pub fn read_tcp_info(fd: std::os::unix::io::RawFd) -> Option<TcpInfoSnapshot> {
         )
     };
     if rc == 0 {
+        let filled = len as usize;
+        let has_min_rtt = filled
+            >= std::mem::offset_of!(libc::tcp_info, tcpi_min_rtt)
+                + std::mem::size_of::<u32>();
+        let has_rwnd_limited = filled
+            >= std::mem::offset_of!(libc::tcp_info, tcpi_rwnd_limited)
+                + std::mem::size_of::<u64>();
         Some(TcpInfoSnapshot {
             rtt_us: info.tcpi_rtt,
+            min_rtt_us: if has_min_rtt { info.tcpi_min_rtt } else { 0 },
             unacked: info.tcpi_unacked,
             snd_cwnd: info.tcpi_snd_cwnd,
             total_retrans: info.tcpi_total_retrans,
+            rwnd_limited_us: if has_rwnd_limited {
+                info.tcpi_rwnd_limited
+            } else {
+                0
+            },
         })
     } else {
         None

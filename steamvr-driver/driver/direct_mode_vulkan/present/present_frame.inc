@@ -132,6 +132,7 @@ void LinuxDirectModeVulkan::Present() {
             }
             for (int i = 0; i < 4; ++i) job.pose_rot[i] = active->pose_rot[i];
             for (int i = 0; i < 3; ++i) job.pose_pos[i] = active->pose_pos[i];
+            job.eye01_diff = active->eye01_diff;
             job.pose_ts_ns = active->pose_ts_ns;
             job.pose_matched_history = active->pose_matched_history;
             // Dashboard can be a later compositor-owned layer over an app scene.

@@ -185,6 +185,7 @@ private:
         Layer layers[kMaxStreamLayers]{};
         float pose_rot[4] = {0.0f, 0.0f, 0.0f, 1.0f};
         float pose_pos[3] = {0.0f, 1.6f, 0.0f};
+        float eye01_diff = 0.0f;
         int64_t pose_ts_ns = 0;
         bool pose_matched_history = false;
         bool compositor_owned = false;
@@ -453,6 +454,9 @@ private:
     double timestamp_period_ns_=0;
     uint64_t gpu_us_sum_=0,gpu_samples_=0,fused_gpu_us_sum_=0,fused_gpu_samples_=0;
     std::atomic<uint64_t> socket_us_sum_{0},socket_samples_{0};
+    std::atomic<uint64_t> bytes_l_sum_{0},bytes_r_sum_{0};
+    std::atomic<uint32_t> bytes_l_max_{0},bytes_r_max_{0},idr_l_cnt_{0},idr_r_cnt_{0};
+    std::atomic<uint32_t> eye01_max_milli_{0};
     std::atomic<uint32_t> sent_pairs_{0},late_encode_drops_{0},socket_skips_{0},encode_failures_{0};
     bool logged_first_present_ = false;
     uint32_t timing_log_count_ = 0;

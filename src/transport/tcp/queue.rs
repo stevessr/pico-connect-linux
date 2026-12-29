@@ -590,8 +590,10 @@ impl QueuedVideoQueue {
             generation: g.link.generation,
             sampled_at: info.map(|_| Instant::now()),
             rtt_us: info.map_or(0, |i| i.rtt_us),
+            min_rtt_us: info.map_or(0, |i| i.min_rtt_us),
             retrans: info.map_or(0, |i| i.total_retrans),
             unsent_bytes: unsent,
+            rwnd_limited_us: info.map_or(0, |i| i.rwnd_limited_us),
             active_channels,
         };
     }

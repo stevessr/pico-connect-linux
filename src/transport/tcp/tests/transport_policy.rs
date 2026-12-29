@@ -157,12 +157,14 @@ fn tcp_info_congestion_heuristic_detects_retrans_and_saturation() {
         unacked: 4,
         snd_cwnd: 32,
         total_retrans: 10,
+        ..Default::default()
     };
     let healthy = TcpInfoSnapshot {
         rtt_us: 50_000,
         unacked: 10,
         snd_cwnd: 32,
         total_retrans: 15, // delta = 5 < 16
+        ..Default::default()
     };
     assert!(!is_tcp_congested(Some(base), healthy));
 
@@ -171,6 +173,7 @@ fn tcp_info_congestion_heuristic_detects_retrans_and_saturation() {
         unacked: 8,
         snd_cwnd: 32,
         total_retrans: 28, // delta = 18 >= 16
+        ..Default::default()
     };
     assert!(is_tcp_congested(Some(base), retrans_spike));
 
@@ -179,6 +182,7 @@ fn tcp_info_congestion_heuristic_detects_retrans_and_saturation() {
         unacked: 29,
         snd_cwnd: 32, // 90.6% in-flight >= 90%
         total_retrans: 10,
+        ..Default::default()
     };
     assert!(is_tcp_congested(Some(base), cwnd_saturated));
 }

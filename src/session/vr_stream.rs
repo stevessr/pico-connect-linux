@@ -247,6 +247,31 @@ impl PeerSession {
         self.vr_hub.set_render_resolution(render_w, render_h);
         let peer_name = self.hmd_device_info.as_ref().map(|d| d.device_name.as_str());
         let vr_codec = self.cfg.effective_codec_for(peer_name);
+        let official_ref_total_kbps = match vr_codec {
+            VideoCodecType::KH264 => 1_000_000u32,
+            _ => 600_000u32,
+        };
+        if fixed_aadt_only && per_eye_ceiling.saturating_mul(2) > official_ref_total_kbps {
+            let cap_mbps = per_eye_ceiling.saturating_mul(2) / 1_000;
+            let ref_mbps = official_ref_total_kbps / 1_000;
+            warn!(
+                codec = ?vr_codec,
+                cap_kbps = per_eye_ceiling.saturating_mul(2),
+                ref_kbps = official_ref_total_kbps,
+                "{}",
+                crate::tr_fmt!(
+                    "PICO 4 Ultra VR bitrate ceiling {cap_mbps} Mbps exceeds official {ref_mbps} Mbps reference for {vr_codec:?}; high decode latency, rwnd stalls, and queue overflows are likely",
+                    "PICO 4 Ultra VR 码率上限 {cap_mbps} Mbps 超过官方 {vr_codec:?} 参考上限 {ref_mbps} Mbps；可能导致高解码延迟、接收窗口阻塞和视频队列溢出"
+                )
+            );
+            push_runtime_log(
+                &self.status,
+                crate::tr_fmt!(
+                    "Warning: VR bitrate ceiling {cap_mbps} Mbps exceeds {ref_mbps} Mbps reference for {vr_codec:?}; consider lowering to 200-350 Mbps",
+                    "警告：VR 码率上限 {cap_mbps} Mbps 超过 {vr_codec:?} 参考上限 {ref_mbps} Mbps，建议降到 200-350 Mbps"
+                ),
+            );
+        }
         let enc_codec_id = match vr_codec {
             VideoCodecType::KH264 => 1u32,
             VideoCodecType::KH265 => 2u32,
