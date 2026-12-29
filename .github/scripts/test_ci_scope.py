@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ci_scope import FULL, FULL_RUST, HEVC_TESTS, WIRE_TEST, changed, commands, job_outputs, plan
+from ci_scope import FULL, FULL_RUST, HEVC_TESTS, SESSION_CAP_FILTER, WIRE_TEST, changed, commands, job_outputs, plan
 
 
 class ScopeTests(unittest.TestCase):
@@ -15,13 +15,16 @@ class ScopeTests(unittest.TestCase):
     def test_leaf_edits(self):
         self.assertEqual(plan(["src/gui/pages/logs.rs"]), {"gui"})
         self.assertEqual(plan(["src/main.rs"]), {"cli"})
-        self.assertEqual(plan(["src/media/audio.rs"]), {"media::audio::", "transport::speaker::"})
-        self.assertEqual(plan(["src/desktop/input.rs"]), {"desktop::", "session::refresh_cap_tests::", "gui"})
+        self.assertEqual(plan(["src/cli/args.rs"]), {"cli"})
+        self.assertEqual(plan(["src/media/audio/stream.rs"]), {"media::audio::", "transport::speaker::"})
+        self.assertEqual(plan(["src/desktop/input/device/mod.rs"]), {"desktop::", SESSION_CAP_FILTER, "gui"})
         self.assertEqual(plan(["src/transport/lan.rs"]), {"transport::", "session::", "protocol"})
-        self.assertEqual(plan(["src/vr/vrcft.rs"]), {"vr::", "session::", "runtime::"})
+        self.assertEqual(plan(["src/vr/vrcft/params.rs"]), {"vr::", "session::", "runtime::"})
         self.assertIn("onevpl", plan(["src/media/native_probe.cpp"]))
         self.assertIn("x11", plan(["src/desktop/benchmark.rs"]))
-        self.assertIn("hevc", plan(["src/vr/shm_encoder.rs"]))
+        self.assertIn("hevc", plan(["src/vr/shm_encoder/native.rs"]))
+        self.assertIn("hevc", plan(["src/vr/steamvr_bridge/protocol.rs"]))
+        self.assertIn("desktop::", plan(["steamvr-driver/nvenc_direct/init.inc"]))
 
     def test_native_edges(self):
         self.assertEqual(plan(["steamvr-driver/hand_gestures.h"]), {"driver"})
@@ -55,8 +58,8 @@ class ScopeTests(unittest.TestCase):
 
     def test_optional_software_dependencies_and_nextest_fail_closed(self):
         for paths in [
-            ["src/desktop/capture.rs"], ["src/transport/tcp.rs"],
-            ["src/media/encoder.rs"], ["src/session.rs"],
+            ["src/desktop/capture/pipewire/mod.rs"], ["src/transport/tcp/queue.rs"],
+            ["src/media/encoder/raw_pipe.rs"], ["src/session/mod.rs"],
         ]:
             chosen = plan(paths)
             self.assertIn("desktop-wire", chosen)

@@ -16,10 +16,12 @@ HEVC_TESTS = [
 ]
 WIRE_TEST = "desktop_restart_preserves_wire_sequence_with_software_capture"
 
+SESSION_CAP_FILTER = "session::tests::desktop_negotiation::"
+
 # These include suites which invoke FFmpeg or software-capture checks that
 # otherwise might silently skip on a minimal hosted runner.
 FFMPEG_SCOPES = {"all-rust", "hevc", "desktop-wire", "protocol", "x11", "media::",
-                 "media::encoder::", "media::encoder_probe::", "session::refresh_cap_tests::"}
+                 "media::encoder::", "media::encoder_probe::", SESSION_CAP_FILTER}
 
 DRIVER_SHARED = {"nvenc_direct.h", "cuda_timeline_abi.h", "third_party/nvEncodeAPI.h"}
 NV12_INPUTS = {
@@ -36,7 +38,7 @@ def affected(path):
         checks = {"driver"}
         if name.startswith("shaders/") or name in NV12_INPUTS:
             checks.add("vulkan")
-        if name in DRIVER_SHARED:
+        if name in DRIVER_SHARED or name.startswith("nvenc_direct/"):
             checks.add("desktop::")
         if name == "third_party/nvEncodeAPI.h":
             checks.update({"media::encoder_probe::", "onevpl"})
@@ -47,38 +49,40 @@ def affected(path):
         return {"gui", "x11"}
     if path.startswith("src/gui/") or path == "tools/pack_controllers.py":
         return {"gui"}
-    if path == "src/main.rs":
+    if path == "src/main.rs" or path.startswith("src/cli/"):
         return {"cli"}
     if path == "src/i18n.rs":
         return {"i18n::", "gui", "cli"}
-    if path in {"src/desktop/benchmark.rs", "src/desktop/capture.rs", "src/desktop/virtual_display.rs"}:
-        checks = {"desktop::", "session::refresh_cap_tests::", "gui", "media::encoder_probe::", "x11"}
-        if path == "src/desktop/capture.rs":
+    if (path in {"src/desktop/benchmark.rs", "src/desktop/capture.rs", "src/desktop/virtual_display.rs"}
+            or path.startswith(("src/desktop/capture/", "src/desktop/virtual_display/"))):
+        checks = {"desktop::", SESSION_CAP_FILTER, "gui", "media::encoder_probe::", "x11"}
+        if path == "src/desktop/capture.rs" or path.startswith("src/desktop/capture/"):
             checks.add("desktop-wire")
         return checks
-    if path == "src/desktop/input.rs":
+    if path == "src/desktop/input.rs" or path.startswith("src/desktop/input/"):
         # The GUI editor round-trips desktop input bindings and tuning.
-        return {"desktop::", "session::refresh_cap_tests::", "gui"}
-    if path in {"src/desktop/native_qsv.c", "src/desktop/native_qsv.rs"}:
-        return {"desktop::", "session::refresh_cap_tests::", "vr::", "hevc"}
+        return {"desktop::", SESSION_CAP_FILTER, "gui"}
+    if path in {"src/desktop/native_qsv.c", "src/desktop/native_qsv.rs"} or path.startswith("src/desktop/native_qsv/"):
+        return {"desktop::", SESSION_CAP_FILTER, "vr::", "hevc"}
     if path.startswith("src/desktop/"):
-        return {"desktop::", "session::refresh_cap_tests::"}
+        return {"desktop::", SESSION_CAP_FILTER}
     if path.startswith("src/vr/"):
         checks = {"vr::", "runtime::", "session::"}
-        if path in {"src/vr/session.rs", "src/vr/mod.rs", "src/vr/shm_encoder.rs", "src/vr/steamvr_bridge.rs"}:
+        if (path in {"src/vr/session.rs", "src/vr/mod.rs", "src/vr/shm_encoder.rs", "src/vr/steamvr_bridge.rs"}
+                or path.startswith(("src/vr/session/", "src/vr/shm_encoder/", "src/vr/steamvr_bridge/"))):
             checks.add("hevc")
         return checks
-    if path in {"src/transport/speaker.rs", "src/media/audio.rs"}:
+    if path in {"src/transport/speaker.rs", "src/media/audio.rs"} or path.startswith("src/media/audio/"):
         return {"transport::speaker::", "media::audio::"}
     if path.startswith("src/transport/"):
         checks = {"transport::", "session::", "protocol"}
-        if path == "src/transport/tcp.rs":
+        if path == "src/transport/tcp.rs" or path.startswith("src/transport/tcp/"):
             checks.update({"desktop::benchmark::", "desktop-wire", "x11"})
         return checks
     if path.startswith("src/media/"):
         if path in {"src/media/gpu.rs", "src/media/encoder_probe.rs", "src/media/native_probe.cpp"}:
             return {"media::", "desktop::", "gui", "onevpl", "session::", "x11"}
-        if path in {"src/media/encoder.rs", "src/media/mod.rs"}:
+        if path in {"src/media/encoder.rs", "src/media/mod.rs"} or path.startswith("src/media/encoder/"):
             return {"media::", "desktop::", "vr::", "session::", "onevpl", "hevc", "desktop-wire", "x11"}
         return {"media::", "desktop::", "vr::", "session::", "transport::"}
     if path == "src/refresh_rate.rs":

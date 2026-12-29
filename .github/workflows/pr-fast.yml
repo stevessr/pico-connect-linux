@@ -95,6 +95,6 @@ jobs:
             'transport::speaker::tests' \
             'media::encoder_probe::tests' \
             'media::encoder::tests::hevc_raw_pipe' \
-            'session::refresh_cap_tests'
+            'session::tests::desktop_negotiation::'
           printf 'Exact dependency cache hit: %s\n\nRust smoke build and tests: %s s\n' \
             "${CACHE_HIT:-false}" "$((SECONDS - start))" >> "$GITHUB_STEP_SUMMARY"
