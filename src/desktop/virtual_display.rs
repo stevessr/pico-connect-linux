@@ -71,6 +71,8 @@ pub struct ActiveVirtualDisplay {
     session: Option<Arc<Session<Screencast>>>,
     /// Hyprland headless output name (`pico-v1`, ...) to remove when this display closes.
     hyprland_output: Option<String>,
+    /// Desired Hyprland mode/position/scale to restore if Hyprland reloads its config.
+    hyprland_spec: Option<hyprland::HeadlessOutputSpec>,
     wayfire_output: Option<HeadlessOutput>,
     wayfire_portal_output: Option<HeadlessOutput>,
 }
@@ -312,6 +314,7 @@ impl VirtualDisplayManager {
                     proxy: None,
                     session: None,
                     hyprland_output: None,
+                    hyprland_spec: None,
                     wayfire_output: Some(output),
                     wayfire_portal_output: None,
                 },
@@ -331,7 +334,7 @@ impl VirtualDisplayManager {
                 next_hyprland_output_name(&active)
             };
             let create_name = output_name.clone();
-            let (mon, (ox, oy)) = tokio::task::spawn_blocking(move || {
+            let (mon, (ox, oy), hyprland_spec) = tokio::task::spawn_blocking(move || {
                 hyprland::create_headless_output(&create_name, width, height, fps)
             })
             .await
@@ -382,6 +385,7 @@ impl VirtualDisplayManager {
                     proxy: None,
                     session: None,
                     hyprland_output: Some(output_name),
+                    hyprland_spec: Some(hyprland_spec),
                     wayfire_output: None,
                     wayfire_portal_output: None,
                 },
@@ -425,6 +429,7 @@ impl VirtualDisplayManager {
                         proxy: Some(Arc::new(proxy)),
                         session: Some(Arc::new(session)),
                         hyprland_output: None,
+                        hyprland_spec: None,
                         wayfire_output: None,
                         wayfire_portal_output: None,
                     },
@@ -904,6 +909,7 @@ impl VirtualDisplayManager {
                         proxy: Some(Arc::new(proxy)),
                         session: Some(session),
                         hyprland_output: None,
+                        hyprland_spec: None,
                         wayfire_output: None,
                         wayfire_portal_output: Some(output),
                     },
@@ -1015,6 +1021,51 @@ impl VirtualDisplayManager {
     }
 
     /// Look up the Hyprland headless Wayland output name (`pico-v1`, ...) for a virtual display.
+    /// Re-apply saved mode/position/scale rules for every active Hyprland `pico-v*` display.
+    async fn reapply_hyprland_virtual_outputs(&self) {
+        let _hyprland_update = self.hyprland_virtual_creation.lock().await;
+        let mut specs: Vec<hyprland::HeadlessOutputSpec> = {
+            let active = self.inner.lock().await;
+            active
+                .values()
+                .filter_map(|v| {
+                    let base = v.hyprland_spec.as_ref()?;
+                    Some(hyprland::override_for_output(&base.name).unwrap_or_else(|| base.clone()))
+                })
+                .collect()
+        };
+        if specs.is_empty() {
+            return;
+        }
+        specs.sort_by(|a, b| {
+            hyprland::virtual_output_sort_key(&a.name)
+                .cmp(&hyprland::virtual_output_sort_key(&b.name))
+        });
+        let _ =
+            tokio::task::spawn_blocking(move || hyprland::reapply_headless_outputs(&specs)).await;
+    }
+
+    /// Listen to Hyprland's `.socket2.sock` for `configreloaded>>` events (e.g. theme switches
+    /// or `hyprctl reload`) and automatically restore active `pico-v*` output rules.
+    pub fn spawn_hyprland_reload_watcher(&self, stop_rx: watch::Receiver<bool>) {
+        if !hyprland::active() {
+            return;
+        }
+        let Some(path) = hyprland::event_socket_path() else {
+            return;
+        };
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            hyprland::watch_config_reloaded_socket(path, stop_rx, move || {
+                let mgr = mgr.clone();
+                async move {
+                    mgr.reapply_hyprland_virtual_outputs().await;
+                }
+            })
+            .await;
+        });
+    }
+
     pub async fn hyprland_output(&self, display_id: &str) -> Option<String> {
         self.inner
             .lock()
@@ -1670,6 +1721,7 @@ mod wayfire_monitor_tests {
                 proxy: None,
                 session: None,
                 hyprland_output: None,
+                hyprland_spec: None,
                 wayfire_output: Some(wayfire::test_output(name)),
                 wayfire_portal_output: None,
             },
@@ -1705,6 +1757,7 @@ mod wayfire_monitor_tests {
             proxy: None,
             session: None,
             hyprland_output: Some(out.into()),
+            hyprland_spec: None,
             wayfire_output: None,
             wayfire_portal_output: None,
         };

@@ -554,6 +554,10 @@ pub async fn start_server_runtime(
         spawn_usb_watcher(usb_tx, stop_rx.clone(), clipboard_rx.clone());
     }
 
+    // Re-apply active Hyprland `pico-v*` virtual display rules whenever Hyprland reloads its
+    // config (e.g. theme switches or `hyprctl reload`), which otherwise wipes runtime rules.
+    vdisp_mgr.spawn_hyprland_reload_watcher(stop_rx.clone());
+
     // DP-desktop keeper: KWin remembers the PICO DP output as disabled after a DP-VR lease
     // (and the HMD usually drops DP before our session ends, so it cannot be restored then).
     // While no DP-VR session holds it, re-enable it whenever it is connected but undriven,
