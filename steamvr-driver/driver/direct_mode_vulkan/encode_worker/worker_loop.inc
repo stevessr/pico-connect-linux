@@ -144,13 +144,30 @@ void LinuxDirectModeVulkan::EncodeWorkerLoop() {
             tl_wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t_tl0).count();
             if (job.layer_count > 1) {
-                // Slow overlays may consume only a small part of the scene's remaining budget.
-                const auto now = std::chrono::steady_clock::now();
-                const auto margin = std::chrono::milliseconds(1);
-                if (age_deadline - now <= margin ||
-                    WaitWriterTimelinesLocked(job.overlay_timelines,
-                        std::min(age_deadline - margin, now + margin)) != TimelineWaitResult::Reached) {
-                    job.layer_count = 1;
+                if (gpu_writer_waits) {
+                    const auto overlay_waits = ImportWriterTimelineTargetsLocked(job.overlay_timelines);
+                    if (overlay_waits.Complete()) {
+                        auto merged = writer_waits;
+                        for (uint32_t k = 0; k < overlay_waits.count; ++k) {
+                            merged.Add(overlay_waits.handles[k], overlay_waits.values[k]);
+                        }
+                        if (merged.Complete()) {
+                            writer_waits = merged;
+                        } else {
+                            job.layer_count = 1;
+                        }
+                    } else {
+                        job.layer_count = 1;
+                    }
+                } else {
+                    // CPU fallback path: slow overlays may consume only a small part of remaining budget.
+                    const auto now = std::chrono::steady_clock::now();
+                    const auto margin = std::chrono::milliseconds(1);
+                    if (age_deadline - now <= margin ||
+                        WaitWriterTimelinesLocked(job.overlay_timelines,
+                            std::min(age_deadline - margin, now + margin)) != TimelineWaitResult::Reached) {
+                        job.layer_count = 1;
+                    }
                 }
             }
         } else {
