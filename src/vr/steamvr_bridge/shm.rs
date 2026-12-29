@@ -169,29 +169,37 @@ impl SteamVrShmReader {
                             .copy_from_slice(&pixels[s_off + row_bytes..s_off + row_bytes * 2]);
                     }
                 } else {
+                    #[inline]
+                    fn bgra_to_rgba_opaque_row(src: &[u8], dst: &mut [u8]) {
+                        let s_chunks = src.chunks_exact(16);
+                        let d_chunks = dst.chunks_exact_mut(16);
+                        let s_rem = s_chunks.remainder();
+                        for (sc, dc) in s_chunks.zip(d_chunks) {
+                            for k in 0..4 {
+                                let off = k * 4;
+                                let p = u32::from_le_bytes([sc[off], sc[off + 1], sc[off + 2], sc[off + 3]]);
+                                let out = (p & 0x0000_FF00)
+                                    | ((p >> 16) & 0x0000_00FF)
+                                    | ((p & 0x0000_00FF) << 16)
+                                    | 0xFF00_0000;
+                                dc[off..off + 4].copy_from_slice(&out.to_le_bytes());
+                            }
+                        }
+                        let done = src.len() - s_rem.len();
+                        for (s, d) in s_rem.chunks_exact(4).zip(dst[done..].chunks_exact_mut(4)) {
+                            d[0] = s[2];
+                            d[1] = s[1];
+                            d[2] = s[0];
+                            d[3] = 255;
+                        }
+                    }
                     for y in 0..dst_h {
                         let s_off = y * stride;
                         let d_off = y * row_bytes;
                         let src_l = &pixels[s_off..s_off + row_bytes];
                         let src_r = &pixels[s_off + row_bytes..s_off + row_bytes * 2];
-                        for (s, d) in src_l
-                            .chunks_exact(4)
-                            .zip(left[d_off..d_off + row_bytes].chunks_exact_mut(4))
-                        {
-                            d[0] = s[2];
-                            d[1] = s[1];
-                            d[2] = s[0];
-                            d[3] = 255;
-                        }
-                        for (s, d) in src_r
-                            .chunks_exact(4)
-                            .zip(right[d_off..d_off + row_bytes].chunks_exact_mut(4))
-                        {
-                            d[0] = s[2];
-                            d[1] = s[1];
-                            d[2] = s[0];
-                            d[3] = 255;
-                        }
+                        bgra_to_rgba_opaque_row(src_l, &mut left[d_off..d_off + row_bytes]);
+                        bgra_to_rgba_opaque_row(src_r, &mut right[d_off..d_off + row_bytes]);
                     }
                 }
             } else {
