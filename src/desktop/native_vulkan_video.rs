@@ -416,7 +416,7 @@ pub(super) fn run(
     keyframe: &mut mpsc::Receiver<()>,
     index: &mut u32,
 ) -> Result<()> {
-    crate::thread_sched::configure_realtime_media_thread("desktop-vkvideo");
+    let _rt_guard = crate::thread_sched::enter_realtime_media_thread("desktop-vkvideo");
     let mut enc = VkVideoEncoder::open(cfg, pad, rotation)?;
     let sender = sender.for_desktop_encoder(EncoderBackend::Vulkan, Some(enc.device_node()));
     let (bgra_mods, rgba_mods) = enc.dma_modifiers();
@@ -544,7 +544,7 @@ pub(super) fn run_pipewire(
     keyframe: &mut mpsc::Receiver<()>,
     index: &mut u32,
 ) -> Result<()> {
-    crate::thread_sched::configure_realtime_media_thread("desktop-vkvideo-pw");
+    let _rt_guard = crate::thread_sched::enter_realtime_media_thread("desktop-vkvideo-pw");
     struct PwGuard(*mut c_void);
     impl Drop for PwGuard {
         fn drop(&mut self) {

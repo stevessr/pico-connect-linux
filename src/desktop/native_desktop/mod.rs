@@ -51,7 +51,7 @@ struct Worker {
 
 impl Worker {
     fn run(&mut self) -> Result<()> {
-        crate::thread_sched::configure_realtime_media_thread("desktop-capture");
+        let _rt_guard = crate::thread_sched::enter_realtime_media_thread("desktop-capture");
         let codec = match self.cfg.codec {
             VideoCodecType::KH264 => 1,
             VideoCodecType::KH265 => 2,

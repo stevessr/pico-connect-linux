@@ -2,9 +2,12 @@
 //!
 //! On Intel hybrid CPUs (e.g., Alder Lake-HX i7-12800HX: 8P16T @ 4.7-4.8 GHz + 8E @ 3.4 GHz),
 //! scheduling capture, color-conversion, encode, or transport threads onto E-cores introduces
-//! tail-latency spikes under load. This module detects P-cores from `cpuinfo_max_freq` and
-//! applies best-effort affinity and priority without requiring elevated privileges.
+//! tail-latency spikes under load. This module detects P-cores from the hybrid PMU sysfs
+//! (`/sys/devices/cpu_core/cpus` + `/sys/devices/cpu_atom/cpus`) with a `cpuinfo_max_freq`
+//! fallback, and applies best-effort affinity, priority, and 1 ns timer slack without requiring
+//! elevated privileges.
 
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
@@ -71,11 +74,49 @@ pub fn classify_pcores(cpu_max_freqs_khz: &[(usize, u64)]) -> Option<Vec<usize>>
     Some(pcores)
 }
 
+/// Parse a Linux sysfs CPU list (e.g. `"0-15"` or `"0-3,8,12-15"`).
+pub fn parse_cpu_list(text: &str) -> Option<Vec<usize>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut cpus = Vec::new();
+    for part in trimmed.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        if let Some((start, end)) = part.split_once('-') {
+            let lo = start.trim().parse::<usize>().ok()?;
+            let hi = end.trim().parse::<usize>().ok()?;
+            if lo > hi || hi - lo > 4096 {
+                return None;
+            }
+            cpus.extend(lo..=hi);
+        } else {
+            cpus.push(part.parse::<usize>().ok()?);
+        }
+    }
+    cpus.sort_unstable();
+    cpus.dedup();
+    (!cpus.is_empty()).then_some(cpus)
+}
+
 #[cfg(target_os = "linux")]
 pub fn detect_pcores() -> Option<&'static [usize]> {
     static PCORES: OnceLock<Option<Vec<usize>>> = OnceLock::new();
     PCORES
         .get_or_init(|| {
+            // Prefer hybrid PMU sysfs when both P-core and E-core PMUs exist.
+            let core_path = std::path::Path::new("/sys/devices/cpu_core/cpus");
+            let atom_path = std::path::Path::new("/sys/devices/cpu_atom/cpus");
+            if core_path.exists()
+                && atom_path.exists()
+                && let Ok(text) = std::fs::read_to_string(core_path)
+                && let Some(pcores) = parse_cpu_list(&text)
+            {
+                return Some(pcores);
+            }
             let entries = std::fs::read_dir("/sys/devices/system/cpu").ok()?;
             let mut freqs = Vec::new();
             for entry in entries.flatten() {
@@ -168,10 +209,100 @@ pub fn boost_current_thread_priority(role: &str) -> &'static str {
     }
 }
 
-/// Pin the calling media thread to P-cores and boost its scheduling priority (best-effort).
+#[cfg(target_os = "linux")]
+fn set_timer_slack_1ns() -> Option<libc::c_ulong> {
+    unsafe {
+        let prev = libc::prctl(libc::PR_GET_TIMERSLACK, 0, 0, 0, 0);
+        if prev == 1 {
+            return None;
+        }
+        if libc::prctl(libc::PR_SET_TIMERSLACK, 1 as libc::c_ulong, 0, 0, 0) == 0 && prev > 0 {
+            Some(prev as libc::c_ulong)
+        } else {
+            None
+        }
+    }
+}
+
+/// RAII guard restoring a pooled thread's (e.g. Tokio `spawn_blocking`) prior
+/// CPU affinity, scheduling policy/priority/nice, and timer slack on drop.
+pub struct RealtimeThreadGuard {
+    #[cfg(target_os = "linux")]
+    prev_affinity: Option<libc::cpu_set_t>,
+    #[cfg(target_os = "linux")]
+    prev_sched: Option<(libc::c_int, libc::sched_param)>,
+    #[cfg(target_os = "linux")]
+    prev_nice: Option<libc::c_int>,
+    #[cfg(target_os = "linux")]
+    prev_timer_slack: Option<libc::c_ulong>,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for RealtimeThreadGuard {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            if let Some(set) = self.prev_affinity.as_ref() {
+                let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), set);
+            }
+            if let Some((policy, param)) = self.prev_sched.as_ref() {
+                let _ = libc::pthread_setschedparam(libc::pthread_self(), *policy, param);
+            }
+            if let Some(nice) = self.prev_nice {
+                let _ = libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+            }
+            if let Some(slack) = self.prev_timer_slack {
+                let _ = libc::prctl(libc::PR_SET_TIMERSLACK, slack, 0, 0, 0);
+            }
+        }
+    }
+}
+
+/// Configure P-core affinity, best-effort priority boost, and 1 ns timer slack
+/// for a pooled worker thread, restoring all changed attributes when the guard drops.
+pub fn enter_realtime_media_thread(role: &str) -> RealtimeThreadGuard {
+    #[cfg(target_os = "linux")]
+    let (saved_affinity, saved_sched, saved_nice) = unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        let affinity = (libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut set) == 0)
+            .then_some(set);
+        let mut policy: libc::c_int = 0;
+        let mut param: libc::sched_param = std::mem::zeroed();
+        let sched = (libc::pthread_getschedparam(libc::pthread_self(), &mut policy, &mut param) == 0)
+            .then_some((policy, param));
+        *libc::__errno_location() = 0;
+        let nice_val = libc::getpriority(libc::PRIO_PROCESS, 0);
+        let nice = (*libc::__errno_location() == 0).then_some(nice_val);
+        (affinity, sched, nice)
+    };
+
+    #[cfg(target_os = "linux")]
+    let prev_timer_slack = set_timer_slack_1ns();
+    let pinned = pin_current_thread_to_pcores(role);
+    let prio = boost_current_thread_priority(role);
+    let count = detect_pcores().map_or(0, |p| p.len());
+    tracing::debug!(role, pinned, pcore_count = count, prio, "entered realtime media thread");
+
+    RealtimeThreadGuard {
+        #[cfg(target_os = "linux")]
+        prev_affinity: if pinned { saved_affinity } else { None },
+        #[cfg(target_os = "linux")]
+        prev_sched: if prio == "sched_rr" { saved_sched } else { None },
+        #[cfg(target_os = "linux")]
+        prev_nice: if prio == "nice" { saved_nice } else { None },
+        #[cfg(target_os = "linux")]
+        prev_timer_slack,
+        _not_send: PhantomData,
+    }
+}
+
+/// Pin the calling dedicated media thread to P-cores, boost its scheduling
+/// priority (best-effort), and set 1 ns timer slack.
 pub fn configure_realtime_media_thread(role: &str) {
     let pinned = pin_current_thread_to_pcores(role);
     let prio = boost_current_thread_priority(role);
+    #[cfg(target_os = "linux")]
+    let _ = set_timer_slack_1ns();
     let count = detect_pcores().map_or(0, |p| p.len());
     tracing::debug!(role, pinned, pcore_count = count, prio, "configured realtime media thread");
 }
@@ -202,6 +333,75 @@ mod tests {
             .map(|i| (i, if i < 4 { 4_500_000 } else { 4_000_000 }))
             .collect();
         assert_eq!(classify_pcores(&narrow), None);
+    }
+
+    #[test]
+    fn parse_cpu_list_handles_ranges_and_rejects_bad_input() {
+        assert_eq!(parse_cpu_list("0-15\n"), Some((0..=15).collect()));
+        assert_eq!(parse_cpu_list("0-2, 8, 2-4"), Some(vec![0, 1, 2, 3, 4, 8]));
+        assert_eq!(parse_cpu_list(""), None);
+        assert_eq!(parse_cpu_list("5-2"), None);
+        assert_eq!(parse_cpu_list("0,foo"), None);
+        assert_eq!(parse_cpu_list("0,,1"), None);
+    }
+
+    #[test]
+    fn realtime_thread_guard_restores_timer_slack_and_affinity() {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let orig_slack = libc::prctl(libc::PR_GET_TIMERSLACK, 0, 0, 0, 0);
+            let mut orig_policy: libc::c_int = 0;
+            let mut orig_param: libc::sched_param = std::mem::zeroed();
+            let have_sched =
+                libc::pthread_getschedparam(libc::pthread_self(), &mut orig_policy, &mut orig_param)
+                    == 0;
+            let mut orig_set: libc::cpu_set_t = std::mem::zeroed();
+            let have_aff =
+                libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut orig_set)
+                    == 0;
+            {
+                let _guard = enter_realtime_media_thread("unit-test");
+                let mut cur_policy: libc::c_int = 0;
+                let mut cur_param: libc::sched_param = std::mem::zeroed();
+                let is_rt = libc::pthread_getschedparam(
+                    libc::pthread_self(),
+                    &mut cur_policy,
+                    &mut cur_param,
+                ) == 0
+                    && matches!(cur_policy, libc::SCHED_RR | libc::SCHED_FIFO);
+                let active_slack = libc::prctl(libc::PR_GET_TIMERSLACK, 0, 0, 0, 0);
+                // Linux reports 0 ns timer slack for RT scheduling policies (SCHED_RR/FIFO).
+                assert_eq!(active_slack, if is_rt { 0 } else { 1 });
+            }
+            let restored_slack = libc::prctl(libc::PR_GET_TIMERSLACK, 0, 0, 0, 0);
+            assert_eq!(restored_slack, orig_slack);
+            if have_sched {
+                let mut restored_policy: libc::c_int = 0;
+                let mut restored_param: libc::sched_param = std::mem::zeroed();
+                assert_eq!(
+                    libc::pthread_getschedparam(
+                        libc::pthread_self(),
+                        &mut restored_policy,
+                        &mut restored_param
+                    ),
+                    0
+                );
+                assert_eq!(restored_policy, orig_policy);
+                assert_eq!(restored_param.sched_priority, orig_param.sched_priority);
+            }
+            if have_aff {
+                let mut restored_set: libc::cpu_set_t = std::mem::zeroed();
+                assert_eq!(
+                    libc::sched_getaffinity(
+                        0,
+                        std::mem::size_of::<libc::cpu_set_t>(),
+                        &mut restored_set
+                    ),
+                    0
+                );
+                assert!(libc::CPU_EQUAL(&orig_set, &restored_set));
+            }
+        }
     }
 
     #[test]

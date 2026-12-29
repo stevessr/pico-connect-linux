@@ -88,6 +88,7 @@ impl Pipeline {
         let thread = std::thread::Builder::new()
             .name("pico-qsv-encode".into())
             .spawn(move || {
+                crate::thread_sched::configure_realtime_media_thread("qsv-encode");
                 let ptr = raw_addr as *mut c_void;
                 let mut frame_index = initial_index;
                 let mut order = PacketOrder::default();

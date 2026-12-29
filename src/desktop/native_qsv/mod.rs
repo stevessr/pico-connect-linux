@@ -97,6 +97,7 @@ pub(super) fn run_pipewire(
             if !self.0.is_null() { unsafe { pico_pw_close(self.0) }; }
         }
     }
+    let _rt_guard = crate::thread_sched::enter_realtime_media_thread("desktop-qsv-pw");
     let mods = [0u64];
     let fd = pw.pw_fd.take().map_or(-1, IntoRawFd::into_raw_fd);
     let cap = PwGuard(unsafe {
@@ -197,6 +198,7 @@ pub(super) fn run(
     if *stop.borrow() || stop.has_changed().is_err() {
         return Ok(());
     }
+    let _rt_guard = crate::thread_sched::enter_realtime_media_thread("desktop-qsv");
     let layout = active_layout(output, &stop)?;
     let _guard = ActiveQsvGuard::enter();
     let output_refresh_mhz = layout.output_refresh_mhz(output);

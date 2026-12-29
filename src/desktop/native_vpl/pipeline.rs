@@ -56,7 +56,7 @@ pub(in crate::desktop) fn run_pipewire(
     keyframe: &mut mpsc::Receiver<()>,
     index: &mut u32,
 ) -> Result<()> {
-    crate::thread_sched::configure_realtime_media_thread("desktop-vpl-pw");
+    let _rt_guard = crate::thread_sched::enter_realtime_media_thread("desktop-vpl-pw");
     unsafe extern "C" {
         fn pico_pw_open(
             fd: i32, node: u32, fps: u32,
@@ -199,7 +199,7 @@ pub(in crate::desktop) fn run(
     keyframe: &mut mpsc::Receiver<()>,
     index: &mut u32,
 ) -> Result<()> {
-    crate::thread_sched::configure_realtime_media_thread("desktop-vpl");
+    let _rt_guard = crate::thread_sched::enter_realtime_media_thread("desktop-vpl");
     if *stop.borrow() || stop.has_changed().is_err() {
         return Ok(());
     }
