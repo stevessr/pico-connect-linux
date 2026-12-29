@@ -7,6 +7,9 @@ use crate::{
 use anyhow::{Result, ensure};
 use std::ffi::{CStr, c_char, c_void};
 
+#[cfg(native_desktop)]
+type PicoSvtHevcPktCb = unsafe extern "C" fn(*const u8, usize, i64, *mut c_void);
+
 unsafe extern "C" {
     fn pico_svt_hevc_open(
         w: u32,
@@ -27,6 +30,31 @@ unsafe extern "C" {
         out_data: *mut *const u8,
         out_pts: *mut i64,
         error: *mut c_char,
+    ) -> i32;
+    #[cfg(native_desktop)]
+    fn pico_svt_hevc_encode_rgbx_cb(
+        ctx: *mut c_void,
+        src: *const u8,
+        src_w: u32,
+        src_h: u32,
+        src_stride: u32,
+        drm_fourcc: u32,
+        idr: i32,
+        cb: PicoSvtHevcPktCb,
+        user: *mut c_void,
+        error: *mut c_char,
+    ) -> i32;
+    #[cfg(test)]
+    fn pico_svt_hevc_rgbx_to_yuv420_8_test(
+        mode: i32,
+        src: *const u8,
+        w: u32,
+        h: u32,
+        stride: u32,
+        fourcc: u32,
+        y: *mut u8,
+        u: *mut u8,
+        v: *mut u8,
     ) -> i32;
     #[cfg(test)]
     fn pico_svt_hevc_flush(
@@ -175,6 +203,48 @@ pub(super) fn waiting_for_output(err: &anyhow::Error) -> bool {
 }
 
 #[cfg(native_desktop)]
+struct SvtCbState<'a> {
+    slab: &'a mut bytes::BytesMut,
+    package: crate::media::dynamic_packet::VideoPacketFormat,
+    frame_index: u32,
+    codec: VideoCodecType,
+    awaiting_idr: bool,
+    encode_t0: std::time::Instant,
+    encode_us: u64,
+    is_kf: bool,
+    pkt: Option<bytes::Bytes>,
+    too_large: bool,
+}
+
+#[cfg(native_desktop)]
+unsafe extern "C" fn on_svt_hevc_pkt(
+    data: *const u8,
+    len: usize,
+    _pts: i64,
+    user: *mut c_void,
+) {
+    let st = unsafe { &mut *(user.cast::<SvtCbState<'_>>()) };
+    st.encode_us = st.encode_t0.elapsed().as_micros().max(1) as u64;
+    if data.is_null() || len == 0 || len > 16 * 1024 * 1024 {
+        st.too_large = len > 16 * 1024 * 1024;
+        return;
+    }
+    let au = unsafe { std::slice::from_raw_parts(data, len) };
+    let is_kf = crate::media::encoder::is_desktop_keyframe_au(st.codec, au);
+    st.is_kf = is_kf;
+    if st.awaiting_idr && !is_kf {
+        return;
+    }
+    st.pkt = Some(super::capture::package_desktop_au_slice_timed_into(
+        st.slab,
+        st.package,
+        st.frame_index,
+        au,
+        st.encode_us,
+    ));
+}
+
+#[cfg(native_desktop)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     output: &str,
@@ -188,7 +258,8 @@ pub(super) fn run(
 ) -> Result<()> {
     use std::sync::atomic::Ordering;
     let mut capture = super::native_screencopy::Capture::open(output, cfg.fps, false, false)?;
-    if sender.benchmark_origin.is_some() {
+    capture.enable_ring();
+    if sender.benchmark_origin.is_some() || !cfg.tuning.effective_damage_tracking() {
         capture.set_damage(false);
     }
     let mut encoder = VrSvtHevc::open(cfg)?;
@@ -197,42 +268,78 @@ pub(super) fn run(
     let mut last_ch = 0u8;
     let mut pkt_slab = bytes::BytesMut::with_capacity(super::capture::DESKTOP_AU_SLAB_BYTES);
     while !*stop.borrow() && stop.has_changed().is_ok() {
-        let mut force_idr = false;
-        while keyframes.try_recv().is_ok() {
-            force_idr = true;
-        }
-        if !capture.next_with_timeout(&mut pw, 20)? {
-            continue;
-        }
-        if pw.pixels.is_null() || pw.len == 0 {
-            continue;
-        }
-        let slice = unsafe { std::slice::from_raw_parts(pw.pixels, pw.len) };
-        let Some((_, au)) =
-            encoder.encode_rgbx(slice, pw.width, pw.height, pw.stride, pw.fourcc, force_idr)?
-        else {
-            continue;
-        };
-        let ch = video_channel.load(Ordering::Relaxed);
-        if ch == 0 {
+        let ch = video_channel.load(Ordering::Acquire);
+        if sender.defer_unbound_desktop(ch) {
+            if last_ch != 0 {
+                last_ch = 0;
+                awaiting_idr = true;
+            }
             continue;
         }
         if ch != last_ch {
             last_ch = ch;
             awaiting_idr = true;
         }
-        let is_kf = crate::media::encoder::is_desktop_keyframe_au(cfg.codec, au);
-        if awaiting_idr && !is_kf {
+        let mut force_idr = awaiting_idr;
+        while keyframes.try_recv().is_ok() {
+            force_idr = true;
+        }
+        if !capture.next_with_timeout(&mut pw, 20)? {
             continue;
         }
-        awaiting_idr = false;
-        let pkt = super::capture::package_desktop_au_slice_into(
-            &mut pkt_slab,
-            package_type,
-            *frame_index,
-            au,
+        if capture.next_copy_delay().is_some_and(|d| d.is_zero()) {
+            capture.kick_next_copy()?;
+        }
+        if pw.pixels.is_null() || pw.len == 0 {
+            continue;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(pw.pixels, pw.len) };
+        let needed = (pw.stride as usize).saturating_mul(pw.height as usize);
+        ensure!(slice.len() >= needed, "SVT-HEVC input buffer too small");
+        let idr = force_idr || encoder.next_frame % u64::from(encoder.gop) == 0;
+        encoder.next_frame += 1;
+        let mut cb_state = SvtCbState {
+            slab: &mut pkt_slab,
+            package: package_type,
+            frame_index: *frame_index,
+            codec: cfg.codec,
+            awaiting_idr,
+            encode_t0: std::time::Instant::now(),
+            encode_us: 0,
+            is_kf: false,
+            pkt: None,
+            too_large: false,
+        };
+        let mut error = [0 as c_char; 256];
+        let n = unsafe {
+            pico_svt_hevc_encode_rgbx_cb(
+                encoder.raw,
+                slice.as_ptr(),
+                pw.width,
+                pw.height,
+                pw.stride,
+                pw.fourcc,
+                i32::from(idr),
+                on_svt_hevc_pkt,
+                (&raw mut cb_state).cast(),
+                error.as_mut_ptr(),
+            )
+        };
+        ensure!(
+            n >= 0,
+            "{}",
+            unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
         );
-        let accepted = sender.try_send_desktop_frame(ch, pkt, is_kf, cfg.fps);
+        ensure!(!cb_state.too_large, "SVT-HEVC packet exceeded 16 MiB");
+        if n == 0 {
+            continue;
+        }
+        sender.record_desktop_encode_us(ch, cb_state.encode_us);
+        let Some(pkt) = cb_state.pkt else {
+            continue;
+        };
+        awaiting_idr = false;
+        let accepted = sender.try_send_desktop_frame(ch, pkt, cb_state.is_kf, cfg.fps);
         *frame_index = frame_index.wrapping_add(1);
         if !accepted {
             awaiting_idr = true;
@@ -245,6 +352,181 @@ pub(super) fn run(
 mod tests {
     use super::*;
     use crate::media::encoder::annexb_is_keyframe;
+
+    #[test]
+    fn rgbx_to_yuv420_8_simd_matches_scalar() {
+        let fourccs = [
+            0x34325258u32, // XR24 (BGRX)
+            0x34325241u32, // AR24 (BGRA)
+            0x34324258u32, // XB24 (RGBX)
+            0x34324241u32, // AB24 (RGBA)
+            0u32,          // rgb0
+        ];
+        let widths = [2u32, 6, 14, 18, 30, 34, 62, 66, 78, 1366];
+        let height = 8u32;
+
+        let mut modes = vec![3]; // auto always tested
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_x86_feature_detected!("ssse3") {
+                modes.push(1);
+            }
+            if is_x86_feature_detected!("avx2") {
+                modes.push(2);
+            }
+        }
+
+        for &fourcc in &fourccs {
+            for &w in &widths {
+                for pad_bytes in [0u32, 16u32] {
+                    let stride = w * 4 + pad_bytes;
+                    let total = (stride as usize) * (height as usize);
+                    // Test both aligned and +1 unaligned source pointers.
+                    for &misalign in &[0usize, 1usize] {
+                        let mut backing = vec![0xA5u8; total + 16];
+                        let src = &mut backing[misalign..misalign + total];
+                        let mut seed = w.wrapping_mul(0x9E37_79B9) ^ fourcc ^ pad_bytes;
+                        for y in 0..height {
+                            for x in 0..w {
+                                let off = (y * stride + x * 4) as usize;
+                                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                                // Include extremes (0, 255) and non-zero X byte.
+                                if y == 0 && x < 4 {
+                                    let val = match x {
+                                        0 => 0u8,
+                                        1 => 255u8,
+                                        2 => 128u8,
+                                        _ => 1u8,
+                                    };
+                                    src[off] = val;
+                                    src[off + 1] = 255u8.wrapping_sub(val);
+                                    src[off + 2] = val;
+                                    src[off + 3] = 0xFE;
+                                } else {
+                                    src[off] = (seed >> 24) as u8;
+                                    src[off + 1] = (seed >> 16) as u8;
+                                    src[off + 2] = (seed >> 8) as u8;
+                                    src[off + 3] = (seed & 0xFF) as u8 | 1; // non-zero X
+                                }
+                            }
+                        }
+
+                        let y_len = (w as usize) * (height as usize);
+                        let uv_len = ((w >> 1) as usize) * ((height >> 1) as usize);
+                        let mut ref_y = vec![0x5Au8; y_len];
+                        let mut ref_u = vec![0x5Au8; uv_len];
+                        let mut ref_v = vec![0x5Au8; uv_len];
+                        let rc = unsafe {
+                            pico_svt_hevc_rgbx_to_yuv420_8_test(
+                                0,
+                                src.as_ptr(),
+                                w,
+                                height,
+                                stride,
+                                fourcc,
+                                ref_y.as_mut_ptr(),
+                                ref_u.as_mut_ptr(),
+                                ref_v.as_mut_ptr(),
+                            )
+                        };
+                        assert_eq!(rc, 0, "scalar failed for w={w} fourcc={fourcc:#x}");
+
+                        for &mode in &modes {
+                            let mut got_y = vec![0xC3u8; y_len];
+                            let mut got_u = vec![0xC3u8; uv_len];
+                            let mut got_v = vec![0xC3u8; uv_len];
+                            let rc = unsafe {
+                                pico_svt_hevc_rgbx_to_yuv420_8_test(
+                                    mode,
+                                    src.as_ptr(),
+                                    w,
+                                    height,
+                                    stride,
+                                    fourcc,
+                                    got_y.as_mut_ptr(),
+                                    got_u.as_mut_ptr(),
+                                    got_v.as_mut_ptr(),
+                                )
+                            };
+                            assert_eq!(rc, 0, "mode={mode} failed for w={w} fourcc={fourcc:#x}");
+                            assert_eq!(
+                                got_y, ref_y,
+                                "Y mismatch mode={mode} w={w} pad={pad_bytes} misalign={misalign} fourcc={fourcc:#x}"
+                            );
+                            assert_eq!(
+                                got_u, ref_u,
+                                "U mismatch mode={mode} w={w} pad={pad_bytes} misalign={misalign} fourcc={fourcc:#x}"
+                            );
+                            assert_eq!(
+                                got_v, ref_v,
+                                "V mismatch mode={mode} w={w} pad={pad_bytes} misalign={misalign} fourcc={fourcc:#x}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rgbx_to_yuv420_8_simd_all_extremes() {
+        // Test every (R, G, B) corner plus sweeping values across 2x2 blocks so
+        // top-left chroma sampling (p00 only, NOT 2x2 average) is strictly checked.
+        let w = 64u32;
+        let h = 64u32;
+        let stride = w * 4;
+        let mut src = vec![0u8; (stride * h) as usize];
+        let vals = [0u8, 1, 127, 128, 254, 255];
+        for y in 0..h {
+            for x in 0..w {
+                let off = (y * stride + x * 4) as usize;
+                let idx = ((y * w + x) as usize) % (vals.len() * vals.len() * vals.len());
+                src[off] = vals[idx % vals.len()];
+                src[off + 1] = vals[(idx / vals.len()) % vals.len()];
+                src[off + 2] = vals[(idx / (vals.len() * vals.len())) % vals.len()];
+                src[off + 3] = 0x7F; // non-zero X
+            }
+        }
+        let y_len = (w * h) as usize;
+        let uv_len = ((w >> 1) * (h >> 1)) as usize;
+        let mut ref_y = vec![0u8; y_len];
+        let mut ref_u = vec![0u8; uv_len];
+        let mut ref_v = vec![0u8; uv_len];
+        for fourcc in [0x34325258u32, 0x34324258u32] {
+            assert_eq!(
+                unsafe {
+                    pico_svt_hevc_rgbx_to_yuv420_8_test(
+                        0, src.as_ptr(), w, h, stride, fourcc,
+                        ref_y.as_mut_ptr(), ref_u.as_mut_ptr(), ref_v.as_mut_ptr(),
+                    )
+                },
+                0
+            );
+            for mode in [1, 2, 3] {
+                #[cfg(target_arch = "x86_64")]
+                if (mode == 1 && !is_x86_feature_detected!("ssse3"))
+                    || (mode == 2 && !is_x86_feature_detected!("avx2"))
+                {
+                    continue;
+                }
+                let mut gy = vec![0u8; y_len];
+                let mut gu = vec![0u8; uv_len];
+                let mut gv = vec![0u8; uv_len];
+                assert_eq!(
+                    unsafe {
+                        pico_svt_hevc_rgbx_to_yuv420_8_test(
+                            mode, src.as_ptr(), w, h, stride, fourcc,
+                            gy.as_mut_ptr(), gu.as_mut_ptr(), gv.as_mut_ptr(),
+                        )
+                    },
+                    0
+                );
+                assert_eq!(gy, ref_y, "extremes Y mismatch mode={mode} fourcc={fourcc:#x}");
+                assert_eq!(gu, ref_u, "extremes U mismatch mode={mode} fourcc={fourcc:#x}");
+                assert_eq!(gv, ref_v, "extremes V mismatch mode={mode} fourcc={fourcc:#x}");
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires libSvtHevcEnc.so.1"]
