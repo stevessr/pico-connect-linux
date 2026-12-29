@@ -75,7 +75,7 @@ impl PeerSession {
                 self.session_id,
                 ConnectedPeerInfo {
                     session_id: self.session_id,
-                    protocol_version: self.cfg.reported_app_version(Some(&hmd_name)).to_owned(),
+                    protocol_version: self.session_app_version(),
                     protocol: if self.uses_legacy_protocol() {
                         crate::headset::PeerProtocol::Connect10
                     } else {

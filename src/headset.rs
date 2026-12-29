@@ -156,6 +156,21 @@ impl PeerProtocol {
         }
     }
 
+    /// Infer protocol family from Channel 0 `ServiceInfo.service_version` (sent before
+    /// `ApplyConnectPermissionRequest`). Official 10.6.6 `libstreaming_server.so` embeds
+    /// `2.2.4.4`; 20.x headsets embed `2.5.<minor>.<patch>` (`minor >= 6`).
+    pub fn from_service_version(hmd_service_version: &str) -> Option<Self> {
+        let mut parts = hmd_service_version.trim().split('.');
+        let major = parts.next()?.parse::<u32>().ok()?;
+        let sub = parts.next()?.parse::<u32>().ok()?;
+        let minor = parts.next()?.parse::<u32>().ok()?;
+        match (major, sub) {
+            (2, 5) if minor >= 6 => Some(Self::Modern),
+            (2, 2) => Some(Self::Connect10),
+            _ => None,
+        }
+    }
+
     /// The `PICOConnectAppInfo.app_version_name` to advertise to a headset whose Channel 0
     /// `ServiceInfo.service_version` (sent in `ConnectPeerServiceReq`/`Resp` before
     /// `ApplyConnectPermissionRequest`) was observed.
@@ -318,6 +333,17 @@ mod tests {
         );
         assert!(Connect10.app_version_name().starts_with("10.6."));
         assert!(Modern.app_version_name().starts_with("20.6."));
+    }
+
+    #[test]
+    fn service_version_distinguishes_connect10_and_modern() {
+        use PeerProtocol::*;
+        assert_eq!(PeerProtocol::from_service_version("2.2.4.4"), Some(Connect10));
+        assert_eq!(PeerProtocol::from_service_version(" 2.5.6.7 "), Some(Modern));
+        assert_eq!(PeerProtocol::from_service_version("2.5.7.5"), Some(Modern));
+        assert_eq!(PeerProtocol::from_service_version("2.5.5.0"), None);
+        assert_eq!(PeerProtocol::from_service_version("2.3.0.0"), None);
+        assert_eq!(PeerProtocol::from_service_version("invalid"), None);
     }
 
     #[test]

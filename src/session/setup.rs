@@ -407,12 +407,40 @@ impl PeerSession {
         Err(anyhow::anyhow!("no free dynamic channels available"))
     }
 
+    pub(super) fn peer_name(&self) -> Option<&str> {
+        self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())
+    }
+
+    pub(super) fn session_app_version(&self) -> String {
+        self.cfg
+            .reported_app_version_for_service(self.peer_name(), self.hmd_service_version.as_deref())
+    }
+
+    pub(super) fn session_protocol_profile(&self) -> ProtocolProfile {
+        ProtocolProfile::from_version(&self.session_app_version())
+    }
+
+    /// Borrow `self.cfg` when its resolved version already matches the observed Channel 0
+    /// `service_version`; otherwise return a session-scoped copy with that version applied
+    /// so user preferences remain unchanged.
+    pub(super) fn session_wire_cfg(&self) -> std::borrow::Cow<'_, ServerConfig> {
+        let resolved = self.session_app_version();
+        if resolved == self.cfg.reported_app_version(self.peer_name()) {
+            std::borrow::Cow::Borrowed(&self.cfg)
+        } else {
+            let mut cfg = self.cfg.clone();
+            cfg.app_version_name = Some(resolved);
+            std::borrow::Cow::Owned(cfg)
+        }
+    }
+
     /// Tell the VR hub the headset model (controller pose offsets follow it).
     pub(super) fn sync_controller_model(&mut self) {
         if let Some(d) = &self.hmd_device_info {
             if self.tracking_focus() { self.vr_hub.set_hmd_device_name(&d.device_name); }
             let was_dp = self.cfg.dpvr_mode;
-            self.cfg.restrict_protocol_features(Some(&d.device_name));
+            let profile = self.session_protocol_profile();
+            self.cfg.restrict_protocol_features_for(profile);
             if was_dp && !self.cfg.dpvr_mode && self.active_vr.is_none() { self.apply_cfg_to_vr_driver(); }
         }
     }
@@ -427,17 +455,17 @@ impl PeerSession {
 
     /// The selected or auto-resolved 10.x wire profile (not the headset model).
     pub(super) fn uses_legacy_protocol(&self) -> bool {
-        !self.cfg.protocol_profile(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())).modern()
+        !self.session_protocol_profile().modern()
     }
 
     /// PICO 4 Ultra (10.6.6) has no eye-tracking hardware, so eye-tracking capability/state
     /// must not be reported or enabled for it.
     pub(super) fn hmd_supports_face_tracking(&self) -> bool {
-        device_supports_face_tracking(self.hmd_device_info.as_ref().map(|d|d.device_name.as_str()))
+        device_supports_face_tracking(self.peer_name())
     }
 
     pub(super) fn hmd_supports_eye_tracking(&self) -> bool {
-        device_supports_eye_tracking(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))
+        device_supports_eye_tracking(self.peer_name())
     }
 
     pub(super) fn should_enable_eye_tracking(&self) -> bool {
@@ -448,6 +476,6 @@ impl PeerSession {
     /// expansion (`PipeConfig[0] = 1` Curve 1 for `< 3000`, `3` Curve 2 for `>= 3000`) without
     /// eye-tracked ET-AADT support.
     pub(super) fn hmd_uses_fixed_aadt_only(&self) -> bool {
-        self.cfg.uses_fixed_aadt(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()))
+        self.session_wire_cfg().uses_fixed_aadt(self.peer_name())
     }
 }

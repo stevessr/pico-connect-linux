@@ -69,7 +69,7 @@ impl PendingDesktop {
             && sp.description == b"desktop"
             && !ack.request_id.is_empty() && ack.request_id == self.request_id
             && !sp.session_id.is_empty() && sp.session_id == self.proposal.session_id;
-        let legacy = peer.cfg.reported_app_version(peer.hmd_device_info.as_ref().map(|d| d.device_name.as_str())) == "10.6.6"
+        let legacy = peer.uses_legacy_protocol()
             && (sp.description.is_empty() || sp.description == b"desktop")
             && (ack.request_id.is_empty() || ack.request_id == self.request_id)
             && (sp.session_id.is_empty() || sp.session_id == self.proposal.session_id);

@@ -189,9 +189,7 @@ impl PeerSession {
                     channel: vch as u32,
                 }),
                 package_config: Some(PackageConfig {
-                    packet_type: self.cfg.headset_package_type(
-                        self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
-                    ) as i32,
+                    packet_type: self.session_wire_cfg().headset_package_type(self.peer_name()) as i32,
                     rtp_param: None,
                 }),
                 render_width: geometry.render_width as i32,

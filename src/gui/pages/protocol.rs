@@ -18,10 +18,18 @@ pub fn selector(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     }
 
     let active = s.st.connected_peer.as_ref().map(|p| p.protocol_version.as_str());
-    let detail = match active {
-        Some(v) if v != version => format!("{}: {v} · {}", s.t("运行中", "Active"), s.t("需重启", "Restart required")),
-        _ if current == "auto" => format!("{}: {version}", s.t("自动目标", "Auto target")),
-        _ if current == "10.6.7" => s.t("SDK 已核验 · 兼容封包", "SDK verified · safe packets").into(),
+    let detail = match (active, s.cfg.app_version_name.as_deref(), s.cfg.protocol) {
+        (Some(v), _, _) if v != version => format!("{}: {v} · {}", s.t("运行中", "Active"), s.t("需重启", "Restart required")),
+        (_, None, pico_connect_linux::headset::ProtocolMode::Connect10) => {
+            format!("{}: {version}", s.t("强制 10.6", "Forced 10.6"))
+        }
+        (_, None, pico_connect_linux::headset::ProtocolMode::Modern) => {
+            format!("{}: {version}", s.t("强制 20.x", "Forced 20.x"))
+        }
+        (_, None, pico_connect_linux::headset::ProtocolMode::Auto) => {
+            format!("{}: {version}", s.t("自动目标", "Auto target"))
+        }
+        (_, Some("10.6.7"), _) => s.t("SDK 已核验 · 兼容封包", "SDK verified · safe packets").into(),
         _ => s.t("重启服务后生效", "Applies on restart").into(),
     };
     col().w_full().gap(4.0)

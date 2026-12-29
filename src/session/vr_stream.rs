@@ -338,9 +338,7 @@ impl PeerSession {
                     channel: vch as u32,
                 }),
                 package_config: Some(PackageConfig {
-                    packet_type: self.cfg.headset_package_type(
-                        self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
-                    ) as i32,
+                    packet_type: self.session_wire_cfg().headset_package_type(self.peer_name()) as i32,
                     rtp_param: None,
                 }),
                 // HMD `VideoPostProcessGLES` uses `render_width` (>= 3000 threshold) and `effective_width`
@@ -394,10 +392,8 @@ impl PeerSession {
             content_type: content_type as i32,
             session_param: Some(session_param),
             config_json: self
-                .cfg
-                .default_game_config_json_for(
-                    self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
-                )
+                .session_wire_cfg()
+                .default_game_config_json_for(self.peer_name())
                 .into_bytes(),
             audio_config: Vec::new(),
         };

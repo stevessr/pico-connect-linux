@@ -32,12 +32,9 @@ impl PeerSession {
                     self.sender.peer_addr()
                 ),
             );
-            let peer_name = self.hmd_device_info.as_ref().map(|d| d.device_name.as_str());
-            let mut app_info = self.cfg.app_info(peer_name);
-            if self.cfg.app_version_name.is_none() && app_info.app_version_name == DEFAULT_APP_VERSION {
-                app_info.app_version_name = crate::headset::PeerProtocol::Modern
-                    .app_version_name_for_service(self.hmd_service_version.as_deref());
-            }
+            let peer_name = self.peer_name();
+            let wire_cfg = self.session_wire_cfg();
+            let app_info = wire_cfg.app_info(peer_name);
             info!(
                 advertised = %app_info.app_version_name,
                 hmd_service_version = ?self.hmd_service_version,
@@ -49,7 +46,7 @@ impl PeerSession {
                 connection_type: self.connection_type() as i32,
                 state_type: PicoConnectStateType::KPicoConnectStateIdle as i32,
                 app_info: Some(app_info),
-                config_json_string: self.cfg.connection_config_json_for(self.dp_announced, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
+                config_json_string: wire_cfg.connection_config_json_for(self.dp_announced, peer_name),
             };
             self.reply_event(
                 reply_req_id,
@@ -97,7 +94,7 @@ impl PeerSession {
                 external_device_info: Some(self.cfg.local_device_info()),
                 connection_type: self.connection_type() as i32,
                 state_type: PicoConnectStateType::KPicoConnectStateConnected as i32,
-                config_json_str: self.cfg.connection_config_json_for(self.dp_announced, self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
+                config_json_str: self.session_wire_cfg().connection_config_json_for(self.dp_announced, self.peer_name()),
             };
             self.reply_event(
                 reply_req_id,

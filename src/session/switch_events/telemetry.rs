@@ -69,9 +69,9 @@ impl PeerSession {
                         );
                     }
                 }
-                let experimental_extension = self.cfg.uses_experimental_1067_extension(
-                    self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
-                );
+                let experimental_extension = self
+                    .session_wire_cfg()
+                    .uses_experimental_1067_extension(self.peer_name());
                 if experimental_extension && resp.result.as_ref().is_some_and(|r| r.result_code != 0) {
                     warn!(result = ?resp.result, "{}", crate::i18n::tr("10.6.7 experimental DynamicExtension rejected; no video channels bound", "10.6.7 实验性 DynamicExtension 被拒绝，未绑定视频通道"));
                     push_runtime_log(&self.status, "10.6.7 DynamicExtension rejected by headset; stop streaming and select Dynamic (48 B) before retrying".to_owned());

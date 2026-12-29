@@ -397,11 +397,22 @@ impl Gui {
     }
 
     pub fn select_protocol_version(&mut self, id: &str) {
-        self.cfg.app_version_name = match id {
-            "auto" => None,
-            "10.6.6" | "10.6.7" | "20.6.7.8" => Some(id.to_owned()),
+        use pico_connect_linux::headset::ProtocolMode;
+        match id {
+            "auto" => {
+                self.cfg.app_version_name = None;
+                self.cfg.protocol = ProtocolMode::Auto;
+            }
+            "10.6.6" | "10.6.7" => {
+                self.cfg.app_version_name = Some(id.to_owned());
+                self.cfg.protocol = ProtocolMode::Connect10;
+            }
+            "20.6.7.8" => {
+                self.cfg.app_version_name = Some(id.to_owned());
+                self.cfg.protocol = ProtocolMode::Modern;
+            }
             _ => return,
-        };
+        }
         self.ensure_visible_page();
         self.sync_fields();
         let msg = self.t("协议版本已选择，应用并重启服务后生效", "Protocol selected; apply and restart the service").to_owned();

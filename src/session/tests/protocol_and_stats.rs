@@ -386,3 +386,92 @@ fn usb_protocol_tracks_handshake_model_and_respects_overrides() {
         assert!(s.uses_legacy_protocol(), "{name} override 10.6.6");
     }
 }
+
+#[cfg(test)]
+#[test]
+fn protocol_mode_and_service_version_adapt_consistently() {
+    use crate::headset::ProtocolMode;
+    let mut cfg = ServerConfig::default();
+    cfg.protocol = ProtocolMode::Connect10;
+    cfg.dpvr_mode = true;
+    cfg.bit_depth_10 = true;
+    cfg.desktop_clipboard = true;
+    cfg.pch_enabled = true;
+    cfg.gamma = 1.2;
+    cfg.color_mode = "vivid".into();
+    assert_eq!(cfg.reported_app_version(Some("unknown")), "10.6.7");
+    assert_eq!(cfg.protocol_profile(Some("unknown")), ProtocolProfile::Sdk1067);
+    assert_eq!(cfg.headset_package_type(Some("unknown")), PackageType::KDynamic);
+    let json: serde_json::Value = serde_json::from_str(&cfg.default_config_json_for(Some("unknown"))).unwrap();
+    assert_eq!(json["game"]["dpMode"], 0);
+    assert_eq!(json["game"]["bitDepth"], 8);
+    assert_eq!(json["game"]["gamma"], 1.0);
+    assert_eq!(json["game"]["saturation"], 1.0);
+    assert_eq!(json["game"]["colorMode"], "default");
+    assert_eq!(json["desktop"]["clipboard"], false);
+    assert_eq!(json["connect"]["autoKmReverseControl"], false);
+
+    cfg.protocol = ProtocolMode::Modern;
+    assert_eq!(cfg.reported_app_version(Some("PICO 4 Ultra")), DEFAULT_APP_VERSION);
+    assert_eq!(cfg.reported_app_version_for_service(Some("PICO 4 Ultra"), Some("2.2.4.4")), DEFAULT_APP_VERSION);
+    assert_eq!(cfg.reported_app_version_for_service(Some("swan"), Some("2.5.7.5")), "20.7.5.1");
+
+    // Auto mode adapts PICO 4 on 10.6.6 (service_version 2.2.4.4) and 20.7.5 headsets (2.5.7.5).
+    cfg.protocol = ProtocolMode::Auto;
+    assert_eq!(cfg.reported_app_version_for_service(Some("PICO 4"), Some("2.2.4.4")), "10.6.6");
+    assert_eq!(cfg.reported_app_version_for_service(Some("swan"), Some("2.5.7.5")), "20.7.5.1");
+    assert_eq!(cfg.reported_app_version_for_service(Some("PICO 4 Ultra"), None), "10.6.6");
+    // Model-pinned PICO 4 Ultra stays on 10.6.6 under Auto even if a peer reports 2.5.6.7.
+    assert_eq!(cfg.reported_app_version_for_service(Some("PICO 4 Ultra"), Some("2.5.6.7")), "10.6.6");
+
+    let (ctrl, _) = mpsc::channel(1);
+    let (video, _) = mpsc::channel(1);
+    let tx = PeerSender::new(ctrl, video, "test".into(), false);
+    let mut s = PeerSession::new(cfg, tx, VrTrackingHub::new());
+    s.hmd_device_info = Some(DeviceInfo { device_name: "PICO 4".into(), ..Default::default() });
+    s.hmd_service_version = Some("2.2.4.4".into());
+    s.sync_controller_model();
+    assert_eq!(s.session_app_version(), "10.6.6");
+    assert!(s.uses_legacy_protocol());
+    assert!(s.hmd_uses_fixed_aadt_only());
+    assert!(!s.cfg.dpvr_mode && !s.cfg.bit_depth_10 && !s.cfg.desktop_clipboard && !s.cfg.pch_enabled);
+    assert_eq!(s.session_wire_cfg().headset_package_type(s.peer_name()), PackageType::KDynamic);
+    assert!(s.cfg.app_version_name.is_none());
+
+    // Compact desktop ACK works for legacy 10.6.7 as well as 10.6.6, not Modern20.
+    s.cfg.app_version_name = Some("10.6.7".into());
+    s.hmd_service_version = None;
+    let plan = PendingDesktop {
+        queued: Default::default(),
+        request_id: b"req-1".to_vec(),
+        proposal: SessionParam { session_id: b"sess-1".to_vec(), ..Default::default() },
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        demands: Default::default(),
+        rates: Default::default(),
+        streams: Vec::new(),
+        videos: vec![PendingDesktopStream {
+            display_id: "1".into(),
+            stream_id: b"vid-1".to_vec(),
+            vch: 2,
+            tx_ch: Arc::new(AtomicU8::new(2)),
+            kf_tx: mpsc::channel(1).0,
+            enc_cfg: VideoEncoderConfig::default(),
+            pad_right: 0,
+            input_pad: 0,
+            kf_rx: mpsc::channel(1).1,
+        }],
+        audio: None,
+        event_ch: None,
+        changes: Vec::new(),
+    };
+    let ack = SetStreamingSessionParamResponse {
+        session_param: Some(SessionParam {
+            video_streams: vec![VideoStream { stream_id: b"vid-1".to_vec(), ..Default::default() }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    assert!(plan.compact_ack(&s, &ack));
+    s.cfg.app_version_name = Some(DEFAULT_APP_VERSION.into());
+    assert!(!plan.compact_ack(&s, &ack));
+}

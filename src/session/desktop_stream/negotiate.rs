@@ -38,7 +38,7 @@ impl PeerSession {
         let compact = plan.compact_ack(self, resp);
         debug!(compact, request_match = resp.request_id == plan.request_id,
             session_match = resp.session_param.as_ref().is_some_and(|sp| sp.session_id == plan.proposal.session_id),
-            version = self.cfg.reported_app_version(self.hmd_device_info.as_ref().map(|d| d.device_name.as_str())),
+            version = %self.session_app_version(),
             usb = self.sender.is_usb(), expected_videos = plan.videos.len(),
             missing_videos = ?resp.session_param.as_ref().map(|sp| plan.missing_videos(sp)),
             video_routes = ?resp.session_param.as_ref().map(|sp| sp.video_streams.iter()
@@ -65,9 +65,7 @@ impl PeerSession {
             self.cancel_desktop_plan("Unrecognized or rejected desktop Set reply");
             return Ok(());
         }
-        let channels = match plan.channels(self, resp, self.cfg.uses_experimental_1067_extension(
-            self.hmd_device_info.as_ref().map(|d| d.device_name.as_str()),
-        )) {
+        let channels = match plan.channels(self, resp, self.session_wire_cfg().uses_experimental_1067_extension(self.peer_name())) {
             Ok(channels) => channels,
             Err(e) => {
                 self.cancel_desktop_plan(&format!("Desktop negotiation rejected: {e}"));

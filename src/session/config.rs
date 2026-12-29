@@ -376,13 +376,57 @@ impl ServerConfig {
     }
 
     pub fn reported_app_version(&self, peer_name: Option<&str>) -> &str {
-        self.app_version_name.as_deref().unwrap_or_else(|| {
-            if peer_name.is_some_and(is_p4u_device_name) {
-                "10.6.6"
-            } else {
-                DEFAULT_APP_VERSION
+        if let Some(v) = self.app_version_name.as_deref() {
+            return v;
+        }
+        match self.protocol {
+            crate::headset::ProtocolMode::Connect10 => {
+                if peer_name.is_some_and(is_p4u_device_name) {
+                    "10.6.6"
+                } else {
+                    crate::headset::PeerProtocol::Connect10.app_version_name()
+                }
             }
-        })
+            crate::headset::ProtocolMode::Modern => DEFAULT_APP_VERSION,
+            crate::headset::ProtocolMode::Auto => {
+                if peer_name.is_some_and(is_p4u_device_name) {
+                    "10.6.6"
+                } else {
+                    DEFAULT_APP_VERSION
+                }
+            }
+        }
+    }
+
+    /// Resolve the advertised `PICOConnectAppInfo.app_version_name`, incorporating Channel 0
+    /// `ServiceInfo.service_version` when no explicit version override is set.
+    pub fn reported_app_version_for_service(
+        &self,
+        peer_name: Option<&str>,
+        hmd_service_version: Option<&str>,
+    ) -> String {
+        if let Some(v) = self.app_version_name.as_deref() {
+            return v.to_owned();
+        }
+        match self.protocol {
+            crate::headset::ProtocolMode::Connect10 => {
+                self.reported_app_version(peer_name).to_owned()
+            }
+            crate::headset::ProtocolMode::Modern => crate::headset::PeerProtocol::Modern
+                .app_version_name_for_service(hmd_service_version),
+            crate::headset::ProtocolMode::Auto => {
+                let base = self.reported_app_version(peer_name);
+                match hmd_service_version.and_then(crate::headset::PeerProtocol::from_service_version)
+                {
+                    Some(crate::headset::PeerProtocol::Connect10) => "10.6.6".to_owned(),
+                    Some(crate::headset::PeerProtocol::Modern) if base == DEFAULT_APP_VERSION => {
+                        crate::headset::PeerProtocol::Modern
+                            .app_version_name_for_service(hmd_service_version)
+                    }
+                    _ => base.to_owned(),
+                }
+            }
+        }
     }
 
     pub fn protocol_profile(&self, peer_name: Option<&str>) -> ProtocolProfile {
@@ -391,7 +435,11 @@ impl ServerConfig {
 
     /// Apply wire-compatible settings to a runtime copy, not the user's saved preferences.
     pub fn restrict_protocol_features(&mut self, peer_name: Option<&str>) {
-        if !self.protocol_profile(peer_name).modern() {
+        self.restrict_protocol_features_for(self.protocol_profile(peer_name));
+    }
+
+    pub(super) fn restrict_protocol_features_for(&mut self, profile: ProtocolProfile) {
+        if !profile.modern() {
             self.desktop_clipboard = false;
             self.pch_enabled = false;
             self.pch_edge_capture = false;
@@ -691,8 +739,7 @@ impl ServerConfig {
     }
 
     pub fn default_config_json_for(&self, peer_name: Option<&str>) -> String {
-        let modern = self.protocol_profile(peer_name).modern()
-            && self.protocol != crate::headset::ProtocolMode::Connect10;
+        let modern = self.protocol_profile(peer_name).modern();
         let mut wire_cfg = self.clone();
         wire_cfg.restrict_protocol_features(peer_name);
         let desk_sharpen = (self.desktop_sharpen_rate.min(95) as f64) / 100.0;
