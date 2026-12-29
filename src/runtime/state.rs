@@ -358,11 +358,14 @@ impl RuntimeState {
             .iter_mut()
             .find(|p| p.addr == peer.addr)
         {
-            *old = peer;
+            if old.service_id != peer.service_id || old.method != peer.method {
+                *old = peer;
+                self.mark_changed();
+            }
         } else {
             self.discovered_peers.push(peer);
+            self.mark_changed();
         }
-        self.mark_changed();
     }
 
     pub(super) fn expire_discovery(&mut self, now: std::time::Instant) -> bool {

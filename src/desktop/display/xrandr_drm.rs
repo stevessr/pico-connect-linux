@@ -79,13 +79,20 @@ pub(super) fn is_pico_hmd_connector(name: &str) -> bool {
     false
 }
 
-/// True if a PICO (`PIR` EDID) DRM connector is physically connected but not driven
-/// (sysfs `enabled == disabled`), i.e. KWin keeps it off and the HMD's DP desktop cannot come up.
-pub fn pico_hmd_connector_needs_enable() -> bool {
-    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+fn is_drm_connector_dir_name(name: &str) -> bool {
+    name.starts_with("card") && name.contains('-')
+}
+
+fn pico_hmd_connector_needs_enable_in(drm_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(drm_dir) else {
         return false;
     };
     for ent in entries.flatten() {
+        let fname = ent.file_name();
+        let Some(name) = fname.to_str() else { continue };
+        if !is_drm_connector_dir_name(name) {
+            continue;
+        }
         let path = ent.path();
         let read = |f: &str| std::fs::read_to_string(path.join(f)).unwrap_or_default();
         if read("status").trim() != "connected" || read("enabled").trim() != "disabled" {
@@ -100,6 +107,12 @@ pub fn pico_hmd_connector_needs_enable() -> bool {
         }
     }
     false
+}
+
+/// True if a PICO (`PIR` EDID) DRM connector is physically connected but not driven
+/// (sysfs `enabled == disabled`), i.e. KWin keeps it off and the HMD's DP desktop cannot come up.
+pub fn pico_hmd_connector_needs_enable() -> bool {
+    pico_hmd_connector_needs_enable_in(Path::new("/sys/class/drm"))
 }
 
 pub(in crate::desktop) fn detect_via_drm() -> Option<Vec<DisplayInfo>> {
@@ -257,4 +270,44 @@ pub(in crate::desktop) fn detect_via_xrandr() -> Option<Vec<DisplayInfo>> {
     }
 
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drm_connector_filter_skips_non_connector_entries_and_matches_pico_edid() {
+        assert!(is_drm_connector_dir_name("card0-DP-1"));
+        assert!(is_drm_connector_dir_name("card1-HDMI-A-1"));
+        assert!(!is_drm_connector_dir_name("card0"));
+        assert!(!is_drm_connector_dir_name("renderD128"));
+        assert!(!is_drm_connector_dir_name("version"));
+
+        let root = std::env::temp_dir().join(format!("pico-drm-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let pico_edid = [0u8, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x41, 0x32];
+
+        // Non-connector entries (even with matching files) must be ignored.
+        let card0 = root.join("card0");
+        std::fs::create_dir_all(&card0).unwrap();
+        std::fs::write(card0.join("status"), "connected\n").unwrap();
+        std::fs::write(card0.join("enabled"), "disabled\n").unwrap();
+        std::fs::write(card0.join("edid"), pico_edid).unwrap();
+        assert!(!pico_hmd_connector_needs_enable_in(&root));
+
+        // Connected + enabled PICO connector does not need enable.
+        let dp1 = root.join("card0-DP-1");
+        std::fs::create_dir_all(&dp1).unwrap();
+        std::fs::write(dp1.join("status"), "connected\n").unwrap();
+        std::fs::write(dp1.join("enabled"), "enabled\n").unwrap();
+        std::fs::write(dp1.join("edid"), pico_edid).unwrap();
+        assert!(!pico_hmd_connector_needs_enable_in(&root));
+
+        // Connected + disabled PICO connector needs enable.
+        std::fs::write(dp1.join("enabled"), "disabled\n").unwrap();
+        assert!(pico_hmd_connector_needs_enable_in(&root));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

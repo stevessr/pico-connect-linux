@@ -90,6 +90,35 @@ fn discovery_keeps_coexisting_ports_merges_transports_and_expires_stale_entries(
 }
 
 #[test]
+fn add_discovered_peer_skips_state_revision_bump_when_unchanged() {
+    let mut st = RuntimeState::default();
+    let peer = |id: &str, method| DiscoveredPeer {
+        service_id: id.to_string(),
+        addr: "192.168.1.5:34621".parse().unwrap(),
+        method,
+    };
+    let rev0 = st.state_revision;
+    st.add_discovered_peer(peer("hmd_a", "udp_broadcast"));
+    let rev1 = st.state_revision;
+    assert_ne!(rev1, rev0);
+
+    // Repeating an identical discovery updates `discovery_seen` without bumping `state_revision`.
+    let old_seen = std::time::Instant::now() - Duration::from_secs(10);
+    st.discovery_seen
+        .insert("192.168.1.5:34621".parse().unwrap(), old_seen);
+    st.add_discovered_peer(peer("hmd_a", "udp_broadcast"));
+    assert_eq!(st.state_revision, rev1);
+    assert!(st.discovery_seen[&"192.168.1.5:34621".parse().unwrap()] > old_seen);
+
+    // Changing method or service_id bumps `state_revision`.
+    st.add_discovered_peer(peer("hmd_a", "mdns"));
+    let rev2 = st.state_revision;
+    assert_ne!(rev2, rev1);
+    st.add_discovered_peer(peer("hmd_b", "mdns"));
+    assert_ne!(st.state_revision, rev2);
+}
+
+#[test]
 fn network_priority_defaults_to_wired_first() {
     assert_eq!(NetworkPriority::default(), NetworkPriority::WiredFirst);
 }

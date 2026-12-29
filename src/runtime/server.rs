@@ -559,7 +559,22 @@ pub async fn start_server_runtime(
                         .iter()
                         .find(|s| s.endpoint == Some(peer.addr))
                         .map(|s| s.kind);
+                    let is_upgrade = existing_endpoint_kind == Some(TransportKind::Tcp);
+                    let already_in_flight = if is_upgrade {
+                        upgrade_probing
+                            .lock()
+                            .map(|set| set.contains(&peer.addr))
+                            .unwrap_or(false)
+                    } else if existing_endpoint_kind.is_none() {
+                        dialed_peers
+                            .lock()
+                            .map(|set| set.contains(&peer.addr))
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
                     let interface = if auto_dial_discovered
+                        && !already_in_flight
                         && priority == NetworkPriority::WiredFirst
                         && matches!(existing_endpoint_kind, None | Some(TransportKind::Tcp))
                     {
@@ -567,7 +582,7 @@ pub async fn start_server_runtime(
                     } else {
                         None
                     };
-                    let (want_dial, allow_fallback) = if auto_dial_discovered {
+                    let (want_dial, allow_fallback) = if auto_dial_discovered && !already_in_flight {
                         should_dial_discovered(
                             priority,
                             active_kind,
@@ -578,7 +593,6 @@ pub async fn start_server_runtime(
                     } else {
                         (false, false)
                     };
-                    let is_upgrade = existing_endpoint_kind == Some(TransportKind::Tcp);
                     let should_dial = want_dial
                         && if is_upgrade {
                             upgrade_probing

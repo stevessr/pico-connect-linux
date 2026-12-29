@@ -1,7 +1,11 @@
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use crate::runtime::NetworkPriority;
+
+const LAN_IFACE_CACHE_TTL: Duration = Duration::from_secs(4);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LanLinkInfo {
@@ -83,9 +87,45 @@ pub(crate) fn wired_link_info(local: Option<SocketAddr>) -> Option<LanLinkInfo> 
     })
 }
 
-/// Enumerate active, non-loopback, non-point-to-point IPv4 broadcast interfaces.
-pub(crate) fn collect_lan_ipv4_interfaces() -> Vec<LanIpv4Interface> {
-    let mut out = Vec::new();
+#[derive(Clone)]
+struct LanInterfaceSnapshot {
+    lan_ipv4: Arc<[LanIpv4Interface]>,
+    non_lan_names: Arc<[String]>,
+}
+
+struct LanInterfaceCache {
+    ttl: Duration,
+    entry: Mutex<Option<(Instant, LanInterfaceSnapshot)>>,
+}
+
+impl LanInterfaceCache {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            entry: Mutex::new(None),
+        }
+    }
+
+    fn get_or_refresh(
+        &self,
+        now: Instant,
+        collect: impl FnOnce() -> LanInterfaceSnapshot,
+    ) -> LanInterfaceSnapshot {
+        let mut guard = self.entry.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, snap)) = guard.as_ref()
+            && now.saturating_duration_since(*at) < self.ttl
+        {
+            return snap.clone();
+        }
+        let snap = collect();
+        *guard = Some((now, snap.clone()));
+        snap
+    }
+}
+
+fn collect_lan_interface_snapshot() -> LanInterfaceSnapshot {
+    let mut lan = Vec::new();
+    let mut non_lan = Vec::new();
     #[cfg(unix)]
     unsafe {
         let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
@@ -93,45 +133,50 @@ pub(crate) fn collect_lan_ipv4_interfaces() -> Vec<LanIpv4Interface> {
             let mut cur = ifap;
             while !cur.is_null() {
                 let ifa = &*cur;
-                let flags = ifa.ifa_flags as i32;
-                let is_up = (flags & libc::IFF_UP) != 0;
-                let is_running = (flags & libc::IFF_RUNNING) != 0;
-                let is_bcast = (flags & libc::IFF_BROADCAST) != 0;
-                let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
-                let is_p2p = (flags & libc::IFF_POINTOPOINT) != 0;
-                if is_up
-                    && is_running
-                    && is_bcast
-                    && !is_loopback
-                    && !is_p2p
-                    && !ifa.ifa_name.is_null()
-                    && !ifa.ifa_addr.is_null()
-                    && !ifa.ifa_netmask.is_null()
-                    && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
-                    && (*ifa.ifa_netmask).sa_family as i32 == libc::AF_INET
-                {
-                    let local_sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
-                    let mask_sin = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
-                    let local_ip = Ipv4Addr::from(u32::from_be(local_sin.sin_addr.s_addr));
-                    let netmask = Ipv4Addr::from(u32::from_be(mask_sin.sin_addr.s_addr));
-                    let ifindex = libc::if_nametoindex(ifa.ifa_name);
-                    if ifindex != 0
-                        && !local_ip.is_unspecified()
-                        && !local_ip.is_loopback()
-                        && !netmask.is_unspecified()
-                    {
+                if !ifa.ifa_name.is_null() {
+                    let flags = ifa.ifa_flags as i32;
+                    let is_up = (flags & libc::IFF_UP) != 0;
+                    let is_running = (flags & libc::IFF_RUNNING) != 0;
+                    let is_bcast = (flags & libc::IFF_BROADCAST) != 0;
+                    let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
+                    let is_p2p = (flags & libc::IFF_POINTOPOINT) != 0;
+                    if is_loopback || is_p2p || !is_bcast {
                         let name = std::ffi::CStr::from_ptr(ifa.ifa_name)
                             .to_string_lossy()
                             .into_owned();
-                        let entry = LanIpv4Interface {
-                            is_wired: is_wired_name(&name),
-                            name,
-                            ifindex,
-                            local_ip,
-                            netmask,
-                        };
-                        if !out.contains(&entry) {
-                            out.push(entry);
+                        if !non_lan.contains(&name) {
+                            non_lan.push(name);
+                        }
+                    } else if is_up
+                        && is_running
+                        && !ifa.ifa_addr.is_null()
+                        && !ifa.ifa_netmask.is_null()
+                        && (*ifa.ifa_addr).sa_family as i32 == libc::AF_INET
+                        && (*ifa.ifa_netmask).sa_family as i32 == libc::AF_INET
+                    {
+                        let local_sin = &*(ifa.ifa_addr as *const libc::sockaddr_in);
+                        let mask_sin = &*(ifa.ifa_netmask as *const libc::sockaddr_in);
+                        let local_ip = Ipv4Addr::from(u32::from_be(local_sin.sin_addr.s_addr));
+                        let netmask = Ipv4Addr::from(u32::from_be(mask_sin.sin_addr.s_addr));
+                        let ifindex = libc::if_nametoindex(ifa.ifa_name);
+                        if ifindex != 0
+                            && !local_ip.is_unspecified()
+                            && !local_ip.is_loopback()
+                            && !netmask.is_unspecified()
+                        {
+                            let name = std::ffi::CStr::from_ptr(ifa.ifa_name)
+                                .to_string_lossy()
+                                .into_owned();
+                            let entry = LanIpv4Interface {
+                                is_wired: is_wired_name(&name),
+                                name,
+                                ifindex,
+                                local_ip,
+                                netmask,
+                            };
+                            if !lan.contains(&entry) {
+                                lan.push(entry);
+                            }
                         }
                     }
                 }
@@ -140,7 +185,27 @@ pub(crate) fn collect_lan_ipv4_interfaces() -> Vec<LanIpv4Interface> {
             libc::freeifaddrs(ifap);
         }
     }
-    out
+    LanInterfaceSnapshot {
+        lan_ipv4: Arc::from(lan),
+        non_lan_names: Arc::from(non_lan),
+    }
+}
+
+fn cached_lan_interface_snapshot() -> LanInterfaceSnapshot {
+    static CACHE: OnceLock<LanInterfaceCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| LanInterfaceCache::new(LAN_IFACE_CACHE_TTL));
+    cache.get_or_refresh(Instant::now(), collect_lan_interface_snapshot)
+}
+
+/// TTL-cached view of active, non-loopback, non-point-to-point IPv4 broadcast interfaces.
+pub(crate) fn cached_lan_ipv4_interfaces() -> Arc<[LanIpv4Interface]> {
+    cached_lan_interface_snapshot().lan_ipv4
+}
+
+/// Enumerate active, non-loopback, non-point-to-point IPv4 broadcast interfaces.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn collect_lan_ipv4_interfaces() -> Vec<LanIpv4Interface> {
+    collect_lan_interface_snapshot().lan_ipv4.to_vec()
 }
 
 /// Select at most one IPv4 interface per subnet (VLAN) according to `priority`.
@@ -191,44 +256,18 @@ pub(crate) fn select_lan_interfaces(
 }
 
 /// Interfaces that are loopback, point-to-point (TUN/VPN), or lack broadcast support.
+#[allow(dead_code)]
 pub(crate) fn non_lan_interface_names() -> Vec<String> {
-    let mut names = Vec::new();
-    #[cfg(unix)]
-    unsafe {
-        let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
-        if libc::getifaddrs(&mut ifap) == 0 && !ifap.is_null() {
-            let mut cur = ifap;
-            while !cur.is_null() {
-                let ifa = &*cur;
-                if !ifa.ifa_name.is_null() {
-                    let flags = ifa.ifa_flags as i32;
-                    let is_loopback = (flags & libc::IFF_LOOPBACK) != 0;
-                    let is_p2p = (flags & libc::IFF_POINTOPOINT) != 0;
-                    let is_bcast = (flags & libc::IFF_BROADCAST) != 0;
-                    if is_loopback || is_p2p || !is_bcast {
-                        let name = std::ffi::CStr::from_ptr(ifa.ifa_name)
-                            .to_string_lossy()
-                            .into_owned();
-                        if !names.contains(&name) {
-                            names.push(name);
-                        }
-                    }
-                }
-                cur = ifa.ifa_next;
-            }
-            libc::freeifaddrs(ifap);
-        }
-    }
-    names
+    collect_lan_interface_snapshot().non_lan_names.to_vec()
 }
 
 /// Return interface names that should be disabled in mDNS for the given `priority`.
 /// Excludes non-LAN interfaces plus duplicate NICs sharing the same IPv4 subnet.
 pub(crate) fn mdns_disabled_interfaces(priority: NetworkPriority) -> Vec<String> {
-    let mut disabled = non_lan_interface_names();
-    let lan = collect_lan_ipv4_interfaces();
-    let selected = select_lan_interfaces(&lan, priority);
-    for iface in &lan {
+    let snap = cached_lan_interface_snapshot();
+    let mut disabled = snap.non_lan_names.to_vec();
+    let selected = select_lan_interfaces(&snap.lan_ipv4, priority);
+    for iface in snap.lan_ipv4.iter() {
         if !selected.iter().any(|s| s.name == iface.name) && !disabled.contains(&iface.name) {
             disabled.push(iface.name.clone());
         }
@@ -239,12 +278,24 @@ pub(crate) fn mdns_disabled_interfaces(priority: NetworkPriority) -> Vec<String>
 
 // Don't force unrelated destinations through an Ethernet default gateway.
 pub(crate) fn interface_for(peer: SocketAddr) -> Option<String> {
+    let canonical = peer.ip().to_canonical();
+    if let IpAddr::V4(peer_v4) = canonical {
+        return cached_lan_ipv4_interfaces().iter().find_map(|iface| {
+            (iface.is_wired
+                && on_link(
+                    IpAddr::V4(iface.local_ip),
+                    IpAddr::V4(iface.netmask),
+                    IpAddr::V4(peer_v4),
+                ))
+            .then(|| iface.name.clone())
+        });
+    }
     wired_interfaces().find_map(|i| {
         let mask = match &i.addr {
             if_addrs::IfAddr::V4(a) => IpAddr::V4(a.netmask),
             if_addrs::IfAddr::V6(a) => IpAddr::V6(a.netmask),
         };
-        on_link(i.ip(), mask, peer.ip().to_canonical()).then_some(i.name)
+        on_link(i.ip(), mask, canonical).then_some(i.name)
     })
 }
 
@@ -333,5 +384,31 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["eth0"]
         );
+    }
+
+    #[test]
+    fn lan_interface_cache_reuses_within_ttl_and_refreshes_on_expiry() {
+        let cache = LanInterfaceCache::new(Duration::from_secs(4));
+        let t0 = Instant::now();
+        let mut polls = 0usize;
+        let mk = |name: &str, polls: &mut usize| -> LanInterfaceSnapshot {
+            *polls += 1;
+            LanInterfaceSnapshot {
+                lan_ipv4: Arc::from([iface(name, 2, "192.168.1.10", "255.255.255.0", true)]),
+                non_lan_names: Arc::from(["lo".to_owned()]),
+            }
+        };
+
+        let s1 = cache.get_or_refresh(t0, || mk("eth0", &mut polls));
+        assert_eq!(polls, 1);
+        assert_eq!(s1.lan_ipv4[0].name, "eth0");
+
+        let s2 = cache.get_or_refresh(t0 + Duration::from_secs(3), || mk("eth1", &mut polls));
+        assert_eq!(polls, 1);
+        assert_eq!(s2.lan_ipv4[0].name, "eth0");
+
+        let s3 = cache.get_or_refresh(t0 + Duration::from_secs(4), || mk("eth1", &mut polls));
+        assert_eq!(polls, 2);
+        assert_eq!(s3.lan_ipv4[0].name, "eth1");
     }
 }

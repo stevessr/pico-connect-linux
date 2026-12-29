@@ -19,7 +19,7 @@ use super::DiscoveredPeer;
 use crate::proto::ps_service::BroadcastMessage;
 use crate::runtime::NetworkPriority;
 use crate::session::ServerConfig;
-use crate::transport::lan::{LanIpv4Interface, collect_lan_ipv4_interfaces, select_lan_interfaces};
+use crate::transport::lan::{LanIpv4Interface, cached_lan_ipv4_interfaces, select_lan_interfaces};
 
 pub const BROADCAST_PASSWORD: &str = "PicoStreamingServiceDiscoveryBroadcast000";
 // The 10.6.6 BroadcastServer expires a service after 1500 ms. A two-second
@@ -134,91 +134,90 @@ async fn send_broadcast_on_target(
     }
 }
 
-async fn announce_by_policy(
-    sock: &UdpSocket,
+async fn announce_all_ports(
+    sockets: &[(u16, Arc<UdpSocket>)],
     payload: &[u8],
-    bcast_port: u16,
     priority: NetworkPriority,
 ) {
     if priority == NetworkPriority::WiredOnly {
         return;
     }
-    let targets = select_lan_interfaces(&collect_lan_ipv4_interfaces(), priority);
-    for target in &targets {
-        if let Err(e) = send_broadcast_on_target(sock, payload, target, bcast_port).await {
-            debug!(
-                port = bcast_port,
-                iface = %target.name,
-                ifindex = target.ifindex,
-                src = %target.local_ip,
-                dst = %Ipv4Addr::BROADCAST,
-                "{}",
-                crate::tr_fmt!("UDP broadcast send error: {e}", "UDP 广播发送失败：{e}")
-            );
+    let ifaces = cached_lan_ipv4_interfaces();
+    let targets = select_lan_interfaces(&ifaces, priority);
+    for &(bcast_port, ref sock) in sockets {
+        for target in &targets {
+            if let Err(e) = send_broadcast_on_target(sock, payload, target, bcast_port).await {
+                debug!(
+                    port = bcast_port,
+                    iface = %target.name,
+                    ifindex = target.ifindex,
+                    src = %target.local_ip,
+                    dst = %Ipv4Addr::BROADCAST,
+                    "{}",
+                    crate::tr_fmt!("UDP broadcast send error: {e}", "UDP 广播发送失败：{e}")
+                );
+            }
         }
     }
 }
 
 /// Spawn stoppable UDP broadcast announce + listen loops on all three PICO discovery ports.
+/// Coalesces the three announcement timers into one 500 ms sender loop while keeping event-driven
+/// receive loops per bound port.
 pub fn spawn_udp_broadcast_discovery(
     local_service_id: String,
     tcp_service_port: u16,
     live_cfg: Arc<RwLock<ServerConfig>>,
     discovered_tx: mpsc::Sender<DiscoveredPeer>,
-    stop_rx: watch::Receiver<bool>,
+    mut stop_rx: watch::Receiver<bool>,
 ) {
-    for &bcast_port in BROADCAST_PORTS {
-        let local_id = local_service_id.clone();
-        let cfg = Arc::clone(&live_cfg);
-        let tx = discovered_tx.clone();
-        let mut stop = stop_rx.clone();
-        tokio::spawn(async move {
-            let sock = match bind_reusable_udp(bcast_port) {
-                Ok(s) => s,
+    tokio::spawn(async move {
+        let mut bound = Vec::with_capacity(BROADCAST_PORTS.len());
+        for &bcast_port in BROADCAST_PORTS {
+            match bind_reusable_udp(bcast_port) {
+                Ok(sock) => {
+                    info!(
+                        udp_port = bcast_port,
+                        tcp_port = tcp_service_port,
+                        service_id = %local_service_id,
+                        "{}",
+                        crate::i18n::tr("UDP broadcast discovery active", "UDP 广播发现已启动")
+                    );
+                    bound.push((bcast_port, Arc::new(sock)));
+                }
                 Err(e) => {
                     warn!(port = bcast_port, err = %e, "{}", crate::i18n::tr("failed to bind UDP discovery port", "绑定 UDP 发现端口失败"));
-                    return;
                 }
-            };
-            info!(
-                udp_port = bcast_port,
-                tcp_port = tcp_service_port,
-                service_id = %local_id,
-                "{}",
-                crate::i18n::tr("UDP broadcast discovery active", "UDP 广播发现已启动")
-            );
+            }
+        }
+        if bound.is_empty() {
+            return;
+        }
 
-            let announce = BroadcastMessage {
-                password: BROADCAST_PASSWORD.to_string(),
-                id: local_id.clone(),
-                port: tcp_service_port as u32,
-            };
-            let announce_bytes = announce.encode_to_vec();
-
-            let mut interval = tokio::time::interval(ANNOUNCE_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut buf = vec![0u8; 4096];
-
-            loop {
-                tokio::select! {
-                    res = stop.changed() => {
-                        if res.is_err() || *stop.borrow() {
-                            debug!(port = bcast_port, "{}", crate::i18n::tr("UDP broadcast discovery stopped", "UDP 广播发现已停止"));
+        // Pure event-driven receive loops (no timers; zero idle wakeups).
+        for &(bcast_port, ref sock) in &bound {
+            let sock = Arc::clone(sock);
+            let local_id = local_service_id.clone();
+            let tx = discovered_tx.clone();
+            let mut stop = stop_rx.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    tokio::select! {
+                        res = stop.changed() => {
+                            if res.is_err() || *stop.borrow() {
+                                debug!(port = bcast_port, "{}", crate::i18n::tr("UDP broadcast discovery stopped", "UDP 广播发现已停止"));
+                                break;
+                            }
+                        }
+                        _ = tx.closed() => {
                             break;
                         }
-                    }
-                    _ = tx.closed() => {
-                        break;
-                    }
-                    _ = interval.tick() => {
-                        let priority = cfg.read().unwrap().network_priority;
-                        announce_by_policy(&sock, &announce_bytes, bcast_port, priority).await;
-                    }
-                    recv = sock.recv_from(&mut buf) => {
-                        match recv {
-                            Ok((n, src_addr)) => {
-                                if let Ok(msg) = BroadcastMessage::decode(&buf[..n])
-                                    && msg.password == BROADCAST_PASSWORD
+                        recv = sock.recv_from(&mut buf) => {
+                            match recv {
+                                Ok((n, src_addr)) => {
+                                    if let Ok(msg) = BroadcastMessage::decode(&buf[..n])
+                                        && msg.password == BROADCAST_PASSWORD
                                         && msg.id != local_id
                                         && !msg.id.starts_with("xre_")
                                         && msg.port > 0
@@ -237,21 +236,50 @@ pub fn spawn_udp_broadcast_discovery(
                                             method: "udp_broadcast",
                                         });
                                     }
-                            }
-                            Err(e) => {
-                                debug!(port = bcast_port, "{}", crate::tr_fmt!("UDP recv error: {e}", "UDP 接收失败：{e}"));
+                                }
+                                Err(e) => {
+                                    debug!(port = bcast_port, "{}", crate::tr_fmt!("UDP recv error: {e}", "UDP 接收失败：{e}"));
+                                }
                             }
                         }
                     }
                 }
+            });
+        }
+
+        let announce = BroadcastMessage {
+            password: BROADCAST_PASSWORD.to_string(),
+            id: local_service_id,
+            port: tcp_service_port as u32,
+        };
+        let announce_bytes = announce.encode_to_vec();
+
+        let mut interval = tokio::time::interval(ANNOUNCE_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                res = stop_rx.changed() => {
+                    if res.is_err() || *stop_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = discovered_tx.closed() => {
+                    break;
+                }
+                _ = interval.tick() => {
+                    let priority = live_cfg.read().unwrap().network_priority;
+                    announce_all_ports(&bound, &announce_bytes, priority).await;
+                }
             }
-        });
-    }
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::lan::collect_lan_ipv4_interfaces;
 
     #[test]
     fn lan_interfaces_are_unique_and_non_loopback() {

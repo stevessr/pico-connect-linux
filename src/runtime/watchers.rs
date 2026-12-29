@@ -284,33 +284,54 @@ pub(super) fn spawn_driver_connection_watcher(
 /// While no DP-VR session holds it, re-enable it whenever it is connected but undriven,
 /// otherwise the HMD's DP desktop (needed to activate USB mode) never comes up.
 pub(super) fn spawn_dp_desktop_keeper(mut keeper_stop: watch::Receiver<bool>) {
+    const IDLE_SCAN_INTERVAL: Duration = Duration::from_secs(8);
+    const HELD_POLL_INTERVAL: Duration = Duration::from_secs(1);
+    const RELEASE_FOLLOWUP_DELAY: Duration = Duration::from_secs(2);
+
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
+        let mut was_held = false;
+        let mut next_delay = Duration::ZERO;
         loop {
-            tokio::select! {
-                res = keeper_stop.changed() => {
-                    if res.is_err() || *keeper_stop.borrow() { break; }
-                }
-                _ = tick.tick() => {
-                    if crate::session::dpvr_output_held() || !pico_hmd_connector_needs_enable() {
-                        continue;
+            if !next_delay.is_zero() {
+                tokio::select! {
+                    res = keeper_stop.changed() => {
+                        if res.is_err() || *keeper_stop.borrow() { break; }
                     }
-                    // `kscreen-doctor -j` can take a second while KWin handles a DP hotplug;
-                    // a DP-VR session may take the output meanwhile, so check again last thing.
-                    match tokio::task::spawn_blocking(|| {
-                        set_pico_hmd_outputs_enabled(true, crate::session::dpvr_output_held)
-                    })
-                    .await
-                    {
-                        Ok(Ok(changed)) if !changed.is_empty() => {
-                            info!(outputs = ?changed, "{}", crate::i18n::tr("re-enabled PICO DP output in KDE for DP desktop mode", "已在 KDE 中为 DP 桌面模式重新启用 PICO DP 输出"));
-                        }
-                        Ok(Ok(_)) => {}
-                        Ok(Err(e)) => debug!("{}", crate::tr_fmt!("DP desktop keeper: {e}", "DP 桌面保持服务：{e}")),
-                        Err(e) => debug!("{}", crate::tr_fmt!("DP desktop keeper task failed: {e}", "DP 桌面保持任务失败：{e}")),
-                    }
+                    _ = tokio::time::sleep(next_delay) => {}
                 }
+            } else if *keeper_stop.borrow() {
+                break;
             }
+
+            if crate::session::dpvr_output_held() {
+                was_held = true;
+                next_delay = HELD_POLL_INTERVAL;
+                continue;
+            }
+            let just_released = std::mem::replace(&mut was_held, false);
+            // Both sysfs connector probing and `kscreen-doctor -j` are blocking I/O and may take
+            // a moment while KWin handles a DP hotplug; run both off the async worker pool and
+            // re-check `dpvr_output_held()` right before changing output state.
+            match tokio::task::spawn_blocking(|| {
+                if crate::session::dpvr_output_held() || !pico_hmd_connector_needs_enable() {
+                    return Ok(Vec::new());
+                }
+                set_pico_hmd_outputs_enabled(true, crate::session::dpvr_output_held)
+            })
+            .await
+            {
+                Ok(Ok(changed)) if !changed.is_empty() => {
+                    info!(outputs = ?changed, "{}", crate::i18n::tr("re-enabled PICO DP output in KDE for DP desktop mode", "已在 KDE 中为 DP 桌面模式重新启用 PICO DP 输出"));
+                }
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => debug!("{}", crate::tr_fmt!("DP desktop keeper: {e}", "DP 桌面保持服务：{e}")),
+                Err(e) => debug!("{}", crate::tr_fmt!("DP desktop keeper task failed: {e}", "DP 桌面保持任务失败：{e}")),
+            }
+            next_delay = if just_released {
+                RELEASE_FOLLOWUP_DELAY
+            } else {
+                IDLE_SCAN_INTERVAL
+            };
         }
     });
 }
