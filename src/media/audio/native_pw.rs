@@ -1,6 +1,7 @@
 use super::*;
 use std::cell::UnsafeCell;
 use std::ffi::{CString, c_char, c_int, c_void};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use tokio::sync::Notify;
 
 unsafe extern "C" {
@@ -132,14 +133,32 @@ pub(super) struct CaptureShared {
     pub(super) gain_l_bits: std::sync::atomic::AtomicU32,
     pub(super) gain_r_bits: std::sync::atomic::AtomicU32,
     pub(super) overruns: std::sync::atomic::AtomicU64,
-    pub(super) wake: Notify,
+    pub(super) wake_fd: OwnedFd,
+    pub(super) signaled: AtomicBool,
     pub(super) dead: Notify,
 }
 
+/// Keeps `CaptureShared` (and its `wake_fd`) alive for the entire lifetime of Tokio's `AsyncFd`
+/// registration so `AsyncFd::drop` always deregisters from epoll before `OwnedFd` closes the fd.
+pub(super) struct CaptureWakeFd(pub(super) Arc<CaptureShared>);
+
+impl AsRawFd for CaptureWakeFd {
+    fn as_raw_fd(&self) -> RawFd {
+        self.0.wake_fd.as_raw_fd()
+    }
+}
+
 impl CaptureShared {
-    pub(super) fn new(channel: Arc<AtomicU8>, paused: Arc<AtomicBool>) -> Self {
+    pub(super) fn new(channel: Arc<AtomicU8>, paused: Arc<AtomicBool>) -> std::io::Result<Self> {
+        // SAFETY: creating a new non-blocking close-on-exec Linux eventfd.
+        let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a freshly created owned descriptor.
+        let wake_fd = unsafe { OwnedFd::from_raw_fd(fd) };
         let unity = 1.0_f32.to_bits();
-        Self {
+        Ok(Self {
             ring: SpscRing::new(),
             reset_to_idx: std::sync::atomic::AtomicU64::new(0),
             channel,
@@ -147,8 +166,52 @@ impl CaptureShared {
             gain_l_bits: std::sync::atomic::AtomicU32::new(unity),
             gain_r_bits: std::sync::atomic::AtomicU32::new(unity),
             overruns: std::sync::atomic::AtomicU64::new(0),
-            wake: Notify::new(),
+            wake_fd,
+            signaled: AtomicBool::new(false),
             dead: Notify::new(),
+        })
+    }
+
+    /// Wait-free, RT-safe wakeup for the PipeWire `on_process` thread.
+    /// Coalesces repeated wakes into a single non-blocking `eventfd` write until the consumer
+    /// drains and clears `signaled`.
+    #[inline]
+    pub(super) fn signal_wake(&self) {
+        if !self.signaled.load(Ordering::Acquire) && !self.signaled.swap(true, Ordering::AcqRel) {
+            let val: u64 = 1;
+            // SAFETY: `wake_fd` is a valid non-blocking eventfd owned by `self` and kept alive
+            // until after `pico_pw_capture_close` returns. Ignore `EAGAIN` (already saturated).
+            let _ = unsafe {
+                libc::write(
+                    self.wake_fd.as_raw_fd(),
+                    (&val as *const u64).cast::<c_void>(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+        }
+    }
+
+    /// Drain the `eventfd` counter until `EAGAIN`/`WouldBlock` so edge-triggered epoll re-arms.
+    pub(super) fn drain_wake_fd(&self) -> std::io::Result<()> {
+        let fd = self.wake_fd.as_raw_fd();
+        let mut val: u64 = 0;
+        loop {
+            // SAFETY: `fd` is a valid non-blocking eventfd owned by `self` and `val` is 8 bytes.
+            let n = unsafe {
+                libc::read(
+                    fd,
+                    (&mut val as *mut u64).cast::<c_void>(),
+                    std::mem::size_of::<u64>(),
+                )
+            };
+            if n >= 0 {
+                continue;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
         }
     }
 
@@ -170,27 +233,37 @@ extern "C" fn capture_volume_cb(userdata: *mut c_void, gain_l: f32, gain_r: f32)
     shared.gain_r_bits.store(gain_r.to_bits(), Ordering::Relaxed);
 }
 
-extern "C" fn capture_push_cb(userdata: *mut c_void, src: *const u8, bytes: usize) {
-    if userdata.is_null() || src.is_null() || bytes == 0 {
-        return;
-    }
-    // SAFETY: `userdata` lives until `pico_pw_capture_close` finishes stopping the stream.
-    let shared = unsafe { &*(userdata as *const CaptureShared) };
+pub(super) fn push_capture_bytes(shared: &CaptureShared, data: &[u8]) {
     if shared.channel.load(Ordering::Relaxed) == 0 || shared.paused.load(Ordering::Relaxed) {
         shared
             .reset_to_idx
             .store(shared.ring.write_pos(), Ordering::Release);
         return;
     }
-    let data = unsafe { std::slice::from_raw_parts(src, bytes) };
     let prev = shared.ring.producer_used();
     let written = shared.ring.push_aligned(data, MIC_SAMPLE_BYTES);
     if written < data.len() {
         shared.overruns.fetch_add(1, Ordering::Relaxed);
     }
-    if prev < AUDIO_FRAME_BYTES && prev + written >= AUDIO_FRAME_BYTES {
-        shared.wake.notify_one();
+    if written > 0
+        && ((prev < AUDIO_FRAME_BYTES && prev + written >= AUDIO_FRAME_BYTES)
+            || shared.ring.producer_used() >= AUDIO_FRAME_BYTES)
+    {
+        // Pair with the consumer's `SeqCst` fence after clearing `signaled` so a concurrent
+        // drain cannot miss a full frame that just entered the ring.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        shared.signal_wake();
     }
+}
+
+extern "C" fn capture_push_cb(userdata: *mut c_void, src: *const u8, bytes: usize) {
+    if userdata.is_null() || src.is_null() || bytes == 0 {
+        return;
+    }
+    // SAFETY: `userdata` lives until `pico_pw_capture_close` finishes stopping the stream.
+    let shared = unsafe { &*(userdata as *const CaptureShared) };
+    let data = unsafe { std::slice::from_raw_parts(src, bytes) };
+    push_capture_bytes(shared, data);
 }
 
 extern "C" fn capture_dead_cb(userdata: *mut c_void) {

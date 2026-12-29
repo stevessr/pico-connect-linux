@@ -497,4 +497,67 @@ mod tests {
         gain.apply_s16le(&mut buf, 0.5, 0.5);
         assert_eq!(sample_at(&buf, 0), 5_000);
     }
+
+    #[cfg(native_desktop)]
+    #[tokio::test]
+    async fn capture_eventfd_coalesces_wakes_and_avoids_lost_wakeups() {
+        use tokio::io::Interest;
+        use tokio::io::unix::AsyncFd;
+
+        let ch = Arc::new(AtomicU8::new(5));
+        let paused = Arc::new(AtomicBool::new(false));
+        let shared = Arc::new(native_pw::CaptureShared::new(Arc::clone(&ch), Arc::clone(&paused)).unwrap());
+        // SAFETY: `CaptureWakeFd` holds an `Arc<CaptureShared>` owning `wake_fd` until after drop.
+        let wake = unsafe {
+            AsyncFd::register_with_interest(
+                native_pw::CaptureWakeFd(Arc::clone(&shared)),
+                Interest::READABLE,
+            )
+            .unwrap()
+        };
+
+        // Sub-frame push must not signal eventfd yet.
+        let half = vec![0x11u8; AUDIO_FRAME_BYTES / 2];
+        native_pw::push_capture_bytes(&shared, &half);
+        assert!(!shared.signaled.load(Ordering::Acquire));
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(15), wake.readable()).await.is_err());
+
+        // Completing a full frame signals once; subsequent pushes coalesce while `signaled` stays true.
+        native_pw::push_capture_bytes(&shared, &half);
+        assert!(shared.signaled.load(Ordering::Acquire));
+        let full = vec![0x22u8; AUDIO_FRAME_BYTES];
+        native_pw::push_capture_bytes(&shared, &full);
+        assert!(shared.signaled.load(Ordering::Acquire));
+
+        let mut guard = tokio::time::timeout(std::time::Duration::from_millis(200), wake.readable())
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = guard.try_io(|inner| inner.get_ref().0.drain_wake_fd());
+        let mut out = [0u8; AUDIO_FRAME_BYTES];
+        assert!(shared.ring.pop_exact(&mut out));
+        assert_eq!(&out[..AUDIO_FRAME_BYTES / 2], &half[..]);
+        assert!(shared.ring.pop_exact(&mut out));
+        assert_eq!(&out[..], &full[..]);
+
+        // Simulate concurrent push arriving while `signaled` is still true (coalesced, no eventfd write),
+        // then consumer clears `signaled`, fences, and re-checks the ring.
+        native_pw::push_capture_bytes(&shared, &full);
+        shared.signaled.store(false, Ordering::Release);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        assert!(shared.ring.consumer_available() >= AUDIO_FRAME_BYTES);
+        assert!(shared.ring.pop_exact(&mut out));
+        assert_eq!(shared.ring.consumer_available(), 0);
+
+        // Next push after clearing `signaled` must re-arm eventfd cleanly.
+        native_pw::push_capture_bytes(&shared, &full);
+        let mut guard2 = tokio::time::timeout(std::time::Duration::from_millis(200), wake.readable())
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = guard2.try_io(|inner| inner.get_ref().0.drain_wake_fd());
+        assert!(shared.ring.pop_exact(&mut out));
+        drop(wake);
+        drop(shared);
+    }
 }

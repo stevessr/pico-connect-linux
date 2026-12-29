@@ -143,19 +143,42 @@ pub fn spawn_audio_sender(
             if !matches!(stop_rx.has_changed(), Ok(false)) { continue; }
             #[cfg(native_desktop)]
             {
+                use tokio::io::Interest;
+                use tokio::io::unix::AsyncFd;
+
                 let target = headset_sink.then_some(HEADSET_SPEAKER_NODE);
-                let shared = Arc::new(native_pw::CaptureShared::new(
+                let shared_and_wake = native_pw::CaptureShared::new(
                     Arc::clone(&channel),
                     Arc::clone(&paused),
-                ));
+                )
+                .map(Arc::new)
+                .and_then(|shared| {
+                    // SAFETY: `CaptureWakeFd` holds an `Arc<CaptureShared>` owning `wake_fd`, so
+                    // the fd stays open until after `AsyncFd::drop` deregisters it from epoll.
+                    let wake = unsafe {
+                        AsyncFd::register_with_interest(
+                            native_pw::CaptureWakeFd(Arc::clone(&shared)),
+                            Interest::READABLE,
+                        )?
+                    };
+                    Ok((shared, wake))
+                });
                 let latency_frames = target_audio_latency_frames(sender.is_usb());
-                if let Some(stream) = native_pw::NativeCaptureStream::open(
-                    target,
-                    AUDIO_SAMPLE_RATE,
-                    AUDIO_CHANNELS,
-                    latency_frames,
-                    Arc::clone(&shared),
-                ) {
+                let opened = match shared_and_wake {
+                    Ok((shared, wake)) => native_pw::NativeCaptureStream::open(
+                        target,
+                        AUDIO_SAMPLE_RATE,
+                        AUDIO_CHANNELS,
+                        latency_frames,
+                        Arc::clone(&shared),
+                    )
+                    .map(|stream| (shared, wake, stream)),
+                    Err(err) => {
+                        warn!(%err, "failed creating PipeWire capture eventfd");
+                        None
+                    }
+                };
+                if let Some((shared, wake, stream)) = opened {
                     info!(
                         channel = channel.load(Ordering::Relaxed),
                         headset_only = headset_sink,
@@ -185,38 +208,60 @@ pub fn spawn_audio_sender(
                             biased;
                             _ = stop_rx.changed() => break "stopped",
                             _ = shared.dead.notified() => break "native PipeWire capture ended",
-                            _ = shared.wake.notified() => {
-                                let reset_to = shared.reset_to_idx.load(Ordering::Acquire);
-                                if shared.ring.advance_read_to(reset_to) {
-                                    slab.clear();
+                            res = wake.readable() => {
+                                let mut guard = match res {
+                                    Ok(g) => g,
+                                    Err(_) => break "native PipeWire capture wakeup failed",
+                                };
+                                if let Ok(Err(err)) = guard.try_io(|inner| inner.get_ref().0.drain_wake_fd()) {
+                                    warn!(%err, "PipeWire capture eventfd read failed");
+                                    break "native PipeWire capture wakeup failed";
                                 }
-                                let ch = channel.load(Ordering::Relaxed);
-                                if ch == 0 || paused.load(Ordering::Relaxed) {
-                                    let (gl, gr) = shared.gains();
-                                    gain.snap(gl, gr);
-                                    let avail = shared.ring.consumer_available();
-                                    shared.ring.skip_up_to(avail);
-                                    slab.clear();
-                                    continue;
-                                }
-                                let epoch = sender.audio_epoch();
                                 let mut closed = false;
-                                while shared.ring.consumer_available() >= AUDIO_FRAME_BYTES {
-                                    if slab.capacity() < AUDIO_FRAME_BYTES {
-                                        slab.reserve(8 * AUDIO_FRAME_BYTES);
+                                loop {
+                                    let reset_to = shared.reset_to_idx.load(Ordering::Acquire);
+                                    if shared.ring.advance_read_to(reset_to) {
+                                        slab.clear();
                                     }
-                                    let ok = shared.ring.pop_exact_into(&mut slab, AUDIO_FRAME_BYTES);
-                                    debug_assert!(ok);
-                                    let mut frame = slab.split();
-                                    let (gl, gr) = shared.gains();
-                                    gain.apply_s16le(&mut frame, gl, gr);
-                                    match sender.try_send_audio_at(epoch, ch, frame.freeze()) {
-                                        Ok(true) => admitted += 1,
-                                        Ok(false) => rejected += 1,
-                                        Err(_) => {
-                                            closed = true;
-                                            break;
+                                    let ch = channel.load(Ordering::Relaxed);
+                                    if ch == 0 || paused.load(Ordering::Relaxed) {
+                                        let (gl, gr) = shared.gains();
+                                        gain.snap(gl, gr);
+                                        let avail = shared.ring.consumer_available();
+                                        shared.ring.skip_up_to(avail);
+                                        slab.clear();
+                                    } else {
+                                        let epoch = sender.audio_epoch();
+                                        while shared.ring.consumer_available() >= AUDIO_FRAME_BYTES {
+                                            if slab.capacity() < AUDIO_FRAME_BYTES {
+                                                slab.reserve(8 * AUDIO_FRAME_BYTES);
+                                            }
+                                            let ok = shared.ring.pop_exact_into(&mut slab, AUDIO_FRAME_BYTES);
+                                            debug_assert!(ok);
+                                            let mut frame = slab.split();
+                                            let (gl, gr) = shared.gains();
+                                            gain.apply_s16le(&mut frame, gl, gr);
+                                            match sender.try_send_audio_at(epoch, ch, frame.freeze()) {
+                                                Ok(true) => admitted += 1,
+                                                Ok(false) => rejected += 1,
+                                                Err(_) => {
+                                                    closed = true;
+                                                    break;
+                                                }
+                                            }
                                         }
+                                    }
+                                    if closed {
+                                        break;
+                                    }
+                                    // Clear coalesce flag and fence before re-checking the ring so a
+                                    // concurrent RT push cannot observe `signaled == true` while we miss it.
+                                    shared.signaled.store(false, Ordering::Release);
+                                    std::sync::atomic::fence(Ordering::SeqCst);
+                                    if shared.ring.consumer_available() < AUDIO_FRAME_BYTES
+                                        || stop_rx.has_changed().unwrap_or(true)
+                                    {
+                                        break;
                                     }
                                 }
                                 if closed {
@@ -246,7 +291,10 @@ pub fn spawn_audio_sender(
                     };
                     publish.abort();
                     let _ = publish.await;
+                    // Stop PipeWire RT callbacks first, then deregister epoll, then close eventfd.
                     drop(stream);
+                    drop(wake);
+                    drop(shared);
                     info!(
                         channel = channel.load(Ordering::Relaxed),
                         reason, "{}", crate::i18n::tr("PipeWire desktop audio capture stopped", "PipeWire 桌面音频采集已停止")
