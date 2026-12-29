@@ -172,7 +172,15 @@ PicoQsv *pico_qsv_open(const char *node, unsigned w, unsigned h, unsigned pad,
         CHECK_AV(av_opt_set_int(c->priv_data, "tile_cols", tile_cols, 0));
     s->last_packet_pts = AV_NOPTS_VALUE;
     CHECK_AV(av_opt_set(c->priv_data, "preset", "veryfast", 0));
-    CHECK_AV(av_opt_set_int(c->priv_data, "async_depth", 1, 0));
+    {
+        const char *ad = getenv("PICO_QSV_ASYNC_DEPTH");
+        int depth = ad ? atoi(ad) : 1;
+        if (depth < 1) depth = 1;
+        if (depth > 4) depth = 4;
+        CHECK_AV(av_opt_set_int(c->priv_data, "async_depth", depth, 0));
+    }
+    if (av_opt_find(c->priv_data, "a53cc", NULL, 0, 0))
+        av_opt_set_int(c->priv_data, "a53cc", 0, 0);
     CHECK_AV(av_opt_set_int(c->priv_data, "forced_idr", 1, 0));
     CHECK_AV(avcodec_open2(c, enc, NULL));
     return s;
