@@ -69,6 +69,14 @@ void LinuxDirectModeVulkan::EncodeWorkerLoop() {
             continue;
         }
 
+        if (pico_nv12::ShouldSkipBackpressuredEncode(
+                nonblocking_encode_, async_outstanding_, async_nvenc_worker_)) {
+            CloseWaitFds(job.wait_fds);
+            MarkRead(job.frame);
+            ++encode_backpressure_drops_;
+            continue;
+        }
+
         if (std::chrono::steady_clock::now() >= age_deadline) {
             CloseWaitFds(job.wait_fds);
             MarkRead(job.frame);

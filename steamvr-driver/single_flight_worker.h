@@ -69,4 +69,9 @@ private:
     std::function<void()> task_;
     bool busy_=false,stop_=false;
 };
+
+inline bool ShouldSkipBackpressuredEncode(
+    bool nonblocking, bool async_outstanding, SingleFlightWorker& worker) {
+    return nonblocking && async_outstanding && !worker.Ready();
+}
 } // namespace pico_nv12
