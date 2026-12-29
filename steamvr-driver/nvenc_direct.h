@@ -150,13 +150,14 @@ public:
     template <typename Consumer>
     bool WithDesktopBitstreamTimeline(bool force_idr, bool snapshot,
                                       uint64_t wait_val, uint64_t signal_val,
-                                      Consumer&& consume);
+                                      Consumer&& consume, void* wait_event = nullptr);
 
     // Zero-copy desktop path: invoke `consume(BitstreamView)` directly while
     // `nvEncLockBitstream` holds the host-visible NVENC output buffer, avoiding
     // an intermediate `std::vector<uint8_t>` copy per frame.
     template <typename Consumer>
-    bool WithDesktopBitstream(bool force_idr, bool snapshot, Consumer&& consume);
+    bool WithDesktopBitstream(bool force_idr, bool snapshot, Consumer&& consume,
+                              void* wait_event = nullptr);
 
     // Synchronous single-eye path (also used by compatibility callers).
     bool EncodeEye(int eye, bool force_idr, std::vector<uint8_t>& out_nal, bool& out_is_idr, bool snapshot=false);
@@ -278,6 +279,8 @@ private:
     size_t snapshot_bytes_=0;
     CUresult (*snapshot_copy_)(CUdeviceptr,CUdeviceptr,size_t)=nullptr;
     CUresult (*snapshot_sync_)(void*)=nullptr;
+    CUresult (*cu_stream_wait_event_)(void*, void*, unsigned int)=nullptr;
+    CUresult (*cu_event_sync_)(void*)=nullptr;
     NV_ENCODE_API_FUNCTION_LIST nv_fns_{};
     EyeSession eyes_[2]{};
 

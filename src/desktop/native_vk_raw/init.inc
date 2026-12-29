@@ -151,11 +151,23 @@ PicoVkRaw *pico_vkraw_open(const char *drm_node, unsigned w, unsigned h, unsigne
     }
     get_qf2(s->phys, &qfc, qfp);
     int comp_idx = -1, enc_idx = -1;
+    // Prefer dedicated async compute queue family when exposed.
     for (uint32_t i = 0; i < qfc; i++) {
-        if (comp_idx < 0 && (qfp[i].queueFamilyProperties.queueFlags & VK_QUEUE_COMPUTE_BIT)) comp_idx = (int)i;
-        if (enc_idx < 0 && (qfp[i].queueFamilyProperties.queueFlags & VK_QUEUE_VIDEO_ENCODE_BIT_KHR)
+        VkQueueFlags fl = qfp[i].queueFamilyProperties.queueFlags;
+        if (comp_idx < 0 && (fl & VK_QUEUE_COMPUTE_BIT) && !(fl & VK_QUEUE_GRAPHICS_BIT)) {
+            comp_idx = (int)i;
+        }
+        if (enc_idx < 0 && (fl & VK_QUEUE_VIDEO_ENCODE_BIT_KHR)
             && (qvp[i].videoCodecOperations & codec_op)) {
             enc_idx = (int)i;
+        }
+    }
+    if (comp_idx < 0) {
+        for (uint32_t i = 0; i < qfc; i++) {
+            if (qfp[i].queueFamilyProperties.queueFlags & VK_QUEUE_COMPUTE_BIT) {
+                comp_idx = (int)i;
+                break;
+            }
         }
     }
     free(qvp);
@@ -226,6 +238,7 @@ PicoVkRaw *pico_vkraw_open(const char *drm_node, unsigned w, unsigned h, unsigne
     if (gran_h < 16) gran_h = 16;
     s->coded_w = (unsigned)align_up(s->out_w, gran_w);
     s->coded_h = (unsigned)align_up(s->out_h, gran_h);
+    s->quality_level_supported = (enc_caps.maxQualityLevels > 1u) ? 1 : 0;
     s->bs_offset_align = vcaps.minBitstreamBufferOffsetAlignment ? vcaps.minBitstreamBufferOffsetAlignment : 1;
     s->bs_size_align = vcaps.minBitstreamBufferSizeAlignment ? vcaps.minBitstreamBufferSizeAlignment : 1;
     s->bs_alloc_size = align_up(VKRAW_BS_SIZE, s->bs_size_align);
@@ -270,13 +283,19 @@ PicoVkRaw *pico_vkraw_open(const char *drm_node, unsigned w, unsigned h, unsigne
     dev_exts[nexts++] = VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME;
     if (use_ir) dev_exts[nexts++] = VK_KHR_VIDEO_ENCODE_INTRA_REFRESH_EXTENSION_NAME;
 
+    VkPhysicalDeviceSynchronization2Features dci_sync2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES,
+        .pNext = NULL,
+        .synchronization2 = VK_TRUE,
+    };
     VkPhysicalDeviceVideoEncodeIntraRefreshFeaturesKHR dci_ir = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VIDEO_ENCODE_INTRA_REFRESH_FEATURES_KHR,
+        .pNext = &dci_sync2,
         .videoEncodeIntraRefresh = VK_TRUE,
     };
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-        .pNext = use_ir ? &dci_ir : NULL,
+        .pNext = use_ir ? (void *)&dci_ir : (void *)&dci_sync2,
         .queueCreateInfoCount = nq,
         .pQueueCreateInfos = qcis,
         .enabledExtensionCount = nexts,
@@ -329,6 +348,7 @@ PicoVkRaw *pico_vkraw_open(const char *drm_node, unsigned w, unsigned h, unsigne
     DLOAD(begin_cb, "vkBeginCommandBuffer");
     DLOAD(end_cb, "vkEndCommandBuffer");
     DLOAD(cmd_barrier, "vkCmdPipelineBarrier");
+    s->cmd_barrier2 = (PFN_vkCmdPipelineBarrier2)s->gdpa(s->dev, "vkCmdPipelineBarrier2");
     DLOAD(cmd_bind_pipe, "vkCmdBindPipeline");
     DLOAD(cmd_bind_ds, "vkCmdBindDescriptorSets");
     DLOAD(cmd_push, "vkCmdPushConstants");
@@ -342,6 +362,7 @@ PicoVkRaw *pico_vkraw_open(const char *drm_node, unsigned w, unsigned h, unsigne
     DLOAD(destroy_sem, "vkDestroySemaphore");
     DLOAD(import_sem_fd, "vkImportSemaphoreFdKHR");
     DLOAD(queue_submit, "vkQueueSubmit");
+    s->queue_submit2 = (PFN_vkQueueSubmit2)s->gdpa(s->dev, "vkQueueSubmit2");
     DLOAD(dev_wait_idle, "vkDeviceWaitIdle");
     DLOAD(create_qp, "vkCreateQueryPool");
     DLOAD(destroy_qp, "vkDestroyQueryPool");
@@ -531,10 +552,10 @@ PicoVkRaw *pico_vkraw_open(const char *drm_node, unsigned w, unsigned h, unsigne
     };
     if (s->create_pipes(s->dev, VK_NULL_HANDLE, 1, &pipe_ci, NULL, &s->pipe) != VK_SUCCESS) goto fail;
     VkDescriptorPoolSize psizes[2] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VKRAW_SLOTS},
-        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VKRAW_SLOTS * 2},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VKRAW_SLOTS * VKRAW_DMABUF_CACHE},
+        {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VKRAW_SLOTS * VKRAW_DMABUF_CACHE * 2},
     };
-    VkDescriptorPoolCreateInfo dp_ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = VKRAW_SLOTS, .poolSizeCount = 2, .pPoolSizes = psizes};
+    VkDescriptorPoolCreateInfo dp_ci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = VKRAW_SLOTS * VKRAW_DMABUF_CACHE, .poolSizeCount = 2, .pPoolSizes = psizes};
     if (s->create_dp(s->dev, &dp_ci, NULL, &s->dp) != VK_SUCCESS) goto fail;
 
     VkCommandPoolCreateInfo cp0 = {.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, .queueFamilyIndex = s->comp_qf};
@@ -623,15 +644,18 @@ PicoVkRaw *pico_vkraw_open(const char *drm_node, unsigned w, unsigned h, unsigne
             goto fail;
         }
 
-        VkDescriptorSetAllocateInfo ds_ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = s->dp, .descriptorSetCount = 1, .pSetLayouts = &s->dsl};
-        if (s->alloc_ds(s->dev, &ds_ai, &sl->ds) != VK_SUCCESS) goto fail;
+        VkDescriptorSetLayout dsls[VKRAW_DMABUF_CACHE];
+        for (int c = 0; c < VKRAW_DMABUF_CACHE; c++) dsls[c] = s->dsl;
+        VkDescriptorSetAllocateInfo ds_ai = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorPool = s->dp, .descriptorSetCount = VKRAW_DMABUF_CACHE, .pSetLayouts = dsls};
+        if (s->alloc_ds(s->dev, &ds_ai, sl->ds) != VK_SUCCESS) goto fail;
         VkDescriptorImageInfo yi = {.imageView = sl->src_view_y, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorImageInfo uvi = {.imageView = sl->src_view_uv, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet writes[2] = {
-            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sl->ds, .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &yi},
-            {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sl->ds, .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &uvi},
-        };
-        s->update_ds(s->dev, 2, writes, 0, NULL);
+        VkWriteDescriptorSet writes[VKRAW_DMABUF_CACHE * 2];
+        for (int c = 0; c < VKRAW_DMABUF_CACHE; c++) {
+            writes[c * 2] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sl->ds[c], .dstBinding = 1, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &yi};
+            writes[c * 2 + 1] = (VkWriteDescriptorSet){.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sl->ds[c], .dstBinding = 2, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, .pImageInfo = &uvi};
+        }
+        s->update_ds(s->dev, VKRAW_DMABUF_CACHE * 2, writes, 0, NULL);
 
         VkCommandBufferAllocateInfo cba0 = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = s->comp_cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
         VkCommandBufferAllocateInfo cba1 = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = s->enc_cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};

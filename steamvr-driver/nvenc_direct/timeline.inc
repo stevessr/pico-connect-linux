@@ -98,6 +98,8 @@ inline bool DirectStereoNvenc::ImportStereoTimeline(unsigned slot,int& fd) {
     timeline_signal_=reinterpret_cast<decltype(timeline_signal_)>(::dlsym(cuda_lib_,"cuSignalExternalSemaphoresAsync"));
     timeline_destroy_=reinterpret_cast<decltype(timeline_destroy_)>(::dlsym(cuda_lib_,"cuDestroyExternalSemaphore"));
     timeline_sync_=reinterpret_cast<decltype(timeline_sync_)>(::dlsym(cuda_lib_,"cuStreamSynchronize"));
+    cu_stream_wait_event_=reinterpret_cast<decltype(cu_stream_wait_event_)>(::dlsym(cuda_lib_,"cuStreamWaitEvent"));
+    cu_event_sync_=reinterpret_cast<decltype(cu_event_sync_)>(::dlsym(cuda_lib_,"cuEventSynchronize"));
     bool ok=false;
     if(timeline_import_&&timeline_wait_&&timeline_signal_&&timeline_destroy_&&timeline_sync_) {
         TimelineHandleDesc desc{};desc.type=kTimelineFdType;desc.handle.fd=fd;

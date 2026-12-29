@@ -94,7 +94,7 @@ template <typename Consumer>
 inline bool DirectStereoNvenc::WithDesktopBitstreamTimeline(
     bool force_idr, bool snapshot,
     uint64_t wait_val, uint64_t signal_val,
-    Consumer&& consume) {
+    Consumer&& consume, void* wait_event) {
     if (!ready_ || !desktop_pitch_ ||
         (snapshot && !snapshot_registered_) || !PushCtx()) {
         return false;
@@ -103,7 +103,22 @@ inline bool DirectStereoNvenc::WithDesktopBitstreamTimeline(
     void* sem = stereo_timeline_[slot];
     void* stream = (sem && EnsureTimelineStream()) ? timeline_stream_ : nullptr;
     bool ok = true;
-    if (wait_val > 0 && sem && timeline_wait_ && timeline_sync_) {
+    if (wait_event) {
+        if (!cu_stream_wait_event_) {
+            cu_stream_wait_event_ = reinterpret_cast<decltype(cu_stream_wait_event_)>(
+                ::dlsym(cuda_lib_, "cuStreamWaitEvent"));
+        }
+        if (!cu_event_sync_) {
+            cu_event_sync_ = reinterpret_cast<decltype(cu_event_sync_)>(
+                ::dlsym(cuda_lib_, "cuEventSynchronize"));
+        }
+        if (io_streams_bound_ && EnsureTimelineStream() && cu_stream_wait_event_) {
+            ok = cu_stream_wait_event_(timeline_stream_, wait_event, 0u) == CUDA_SUCCESS;
+        } else if (cu_event_sync_) {
+            ok = cu_event_sync_(wait_event) == CUDA_SUCCESS;
+        }
+    }
+    if (ok && wait_val > 0 && sem && timeline_wait_ && timeline_sync_) {
         TimelineWaitParams params{};
         params.params.value = wait_val;
         // When nvEncSetIOCudaStreams bound NVENC input/output to `timeline_stream_`,
@@ -141,20 +156,40 @@ inline bool DirectStereoNvenc::WithDesktopBitstreamTimeline(
 }
 
 template <typename Consumer>
-inline bool DirectStereoNvenc::WithDesktopBitstream(bool force_idr, bool snapshot, Consumer&& consume) {
+inline bool DirectStereoNvenc::WithDesktopBitstream(bool force_idr, bool snapshot,
+                                                    Consumer&& consume, void* wait_event) {
     if (!ready_ || !desktop_pitch_ ||
         (snapshot && !snapshot_registered_) || !PushCtx()) {
         return false;
     }
-    PendingEye pending{};
-    const bool submitted = SubmitEye(0, force_idr, pending, snapshot);
-    LockedEye locked{};
-    bool ok = LockEye(0, submitted, locked);
-    if (ok) {
-        try { consume(locked.view); }
-        catch (...) { ok = false; }
+    bool ok = true;
+    if (wait_event) {
+        if (!cu_stream_wait_event_) {
+            cu_stream_wait_event_ = reinterpret_cast<decltype(cu_stream_wait_event_)>(
+                ::dlsym(cuda_lib_, "cuStreamWaitEvent"));
+        }
+        if (!cu_event_sync_) {
+            cu_event_sync_ = reinterpret_cast<decltype(cu_event_sync_)>(
+                ::dlsym(cuda_lib_, "cuEventSynchronize"));
+        }
+        if (io_streams_bound_ && EnsureTimelineStream() && cu_stream_wait_event_) {
+            ok = cu_stream_wait_event_(timeline_stream_, wait_event, 0u) == CUDA_SUCCESS;
+        } else if (cu_event_sync_) {
+            ok = cu_event_sync_(wait_event) == CUDA_SUCCESS;
+        }
     }
-    const bool retired = RetireEye(0, pending, locked);
+    PendingEye pending{};
+    LockedEye locked{};
+    bool retired = true;
+    if (ok) {
+        const bool submitted = SubmitEye(0, force_idr, pending, snapshot);
+        ok = LockEye(0, submitted, locked);
+        if (ok) {
+            try { consume(locked.view); }
+            catch (...) { ok = false; }
+        }
+        retired = RetireEye(0, pending, locked);
+    }
     PopCtx();
     return ok && retired;
 }

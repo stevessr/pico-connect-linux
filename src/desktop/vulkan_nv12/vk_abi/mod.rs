@@ -83,6 +83,7 @@ pub(super) const VK_ACCESS_SHADER_READ_BIT: u32 = 32;
 pub(super) const VK_ACCESS_SHADER_WRITE_BIT: u32 = 64;
 pub(super) const VK_ACCESS_TRANSFER_WRITE_BIT: u32 = 4096;
 
+pub(super) const VK_QUEUE_GRAPHICS_BIT: u32 = 1;
 pub(super) const VK_QUEUE_COMPUTE_BIT: u32 = 2;
 pub(super) const VK_FILTER_LINEAR: u32 = 1;
 pub(super) const VK_SAMPLER_MIPMAP_MODE_NEAREST: u32 = 0;

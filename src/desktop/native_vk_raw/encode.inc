@@ -40,9 +40,10 @@ static RawDmabufEntry *raw_import_dmabuf(PicoVkRaw *s, unsigned num_planes,
         }
     }
     if (e->view) {
+        uint32_t evict_idx = (uint32_t)(e - s->dmabuf_cache);
         for (int i = 0; i < VKRAW_SLOTS; i++) {
-            if (s->slots[i].bound_src_view == e->view) {
-                s->slots[i].bound_src_view = VK_NULL_HANDLE;
+            if (s->slots[i].bound_src_view[evict_idx] == e->view) {
+                s->slots[i].bound_src_view[evict_idx] = VK_NULL_HANDLE;
             }
         }
         s->destroy_view(s->dev, e->view, NULL);
@@ -209,7 +210,32 @@ static int submit_encode_slot(PicoVkRaw *s, uint32_t slot, int idr, int wait_com
         s->dpb_layout = VK_IMAGE_LAYOUT_VIDEO_ENCODE_DPB_KHR;
     }
     if (nb > 0) {
-        s->cmd_barrier(sl->enc_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, nb, bars);
+        if (s->cmd_barrier2) {
+            VkImageMemoryBarrier2 b2[2] = {0};
+            for (uint32_t i = 0; i < nb; i++) {
+                b2[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
+                b2[i].srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+                b2[i].srcAccessMask = bars[i].oldLayout == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_2_MEMORY_WRITE_BIT;
+                b2[i].dstStageMask = VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR;
+                b2[i].dstAccessMask = bars[i].newLayout == VK_IMAGE_LAYOUT_VIDEO_ENCODE_SRC_KHR
+                    ? VK_ACCESS_2_VIDEO_ENCODE_READ_BIT_KHR
+                    : (VK_ACCESS_2_VIDEO_ENCODE_READ_BIT_KHR | VK_ACCESS_2_VIDEO_ENCODE_WRITE_BIT_KHR);
+                b2[i].oldLayout = bars[i].oldLayout;
+                b2[i].newLayout = bars[i].newLayout;
+                b2[i].srcQueueFamilyIndex = bars[i].srcQueueFamilyIndex;
+                b2[i].dstQueueFamilyIndex = bars[i].dstQueueFamilyIndex;
+                b2[i].image = bars[i].image;
+                b2[i].subresourceRange = bars[i].subresourceRange;
+            }
+            VkDependencyInfo dep = {
+                .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                .imageMemoryBarrierCount = nb,
+                .pImageMemoryBarriers = b2,
+            };
+            s->cmd_barrier2(sl->enc_cb, &dep);
+        } else {
+            s->cmd_barrier(sl->enc_cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, nb, bars);
+        }
     }
 
     // dpb_views[i] are single-layer 2D views already selecting layer i, so baseArrayLayer is 0.
@@ -364,14 +390,22 @@ static int submit_encode_slot(PicoVkRaw *s, uint32_t slot, int idr, int wait_com
             .virtualBufferSizeInMs = 100,
             .initialVirtualBufferSizeInMs = 50,
         };
+        VkVideoEncodeQualityLevelInfoKHR ql_ctrl = {
+            .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_QUALITY_LEVEL_INFO_KHR,
+            .pNext = &rc,
+            .qualityLevel = 0,
+        };
         VkVideoCodingControlFlagsKHR cflags = VK_VIDEO_CODING_CONTROL_ENCODE_RATE_CONTROL_BIT_KHR;
         if (!s->dpb_valid) cflags |= VK_VIDEO_CODING_CONTROL_RESET_BIT_KHR;
+        const int set_ql = s->quality_level_supported && !s->quality_level_set;
+        if (set_ql) cflags |= VK_VIDEO_CODING_CONTROL_ENCODE_QUALITY_LEVEL_BIT_KHR;
         VkVideoCodingControlInfoKHR cci = {
             .sType = VK_STRUCTURE_TYPE_VIDEO_CODING_CONTROL_INFO_KHR,
-            .pNext = &rc,
+            .pNext = set_ql ? (void *)&ql_ctrl : (void *)&rc,
             .flags = cflags,
         };
         s->cmd_control_vc(sl->enc_cb, &cci);
+        s->quality_level_set = s->quality_level_set || set_ql;
         s->rc_dirty = 0;
     }
 
@@ -526,18 +560,41 @@ static int submit_encode_slot(PicoVkRaw *s, uint32_t slot, int idr, int wait_com
         return -1;
     }
 
-    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    VkSubmitInfo sub = {
-        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
-        .waitSemaphoreCount = wait_comp ? 1u : 0u,
-        .pWaitSemaphores = wait_comp ? &sl->comp_done_sem : NULL,
-        .pWaitDstStageMask = wait_comp ? &wait_stage : NULL,
-        .commandBufferCount = 1,
-        .pCommandBuffers = &sl->enc_cb,
-    };
-    if (s->queue_submit(s->enc_queue, 1, &sub, sl->enc_fence) != VK_SUCCESS) {
-        snprintf(error, 256, "vkQueueSubmit(enc) failed");
-        return -1;
+    if (s->queue_submit2) {
+        VkSemaphoreSubmitInfo wait_si = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+            .semaphore = sl->comp_done_sem,
+            .stageMask = VK_PIPELINE_STAGE_2_VIDEO_ENCODE_BIT_KHR,
+        };
+        VkCommandBufferSubmitInfo cb_si = {
+            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+            .commandBuffer = sl->enc_cb,
+        };
+        VkSubmitInfo2 sub2 = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
+            .waitSemaphoreInfoCount = wait_comp ? 1u : 0u,
+            .pWaitSemaphoreInfos = wait_comp ? &wait_si : NULL,
+            .commandBufferInfoCount = 1,
+            .pCommandBufferInfos = &cb_si,
+        };
+        if (s->queue_submit2(s->enc_queue, 1, &sub2, sl->enc_fence) != VK_SUCCESS) {
+            snprintf(error, 256, "vkQueueSubmit2(enc) failed");
+            return -1;
+        }
+    } else {
+        VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        VkSubmitInfo sub = {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .waitSemaphoreCount = wait_comp ? 1u : 0u,
+            .pWaitSemaphores = wait_comp ? &sl->comp_done_sem : NULL,
+            .pWaitDstStageMask = wait_comp ? &wait_stage : NULL,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &sl->enc_cb,
+        };
+        if (s->queue_submit(s->enc_queue, 1, &sub, sl->enc_fence) != VK_SUCCESS) {
+            snprintf(error, 256, "vkQueueSubmit(enc) failed");
+            return -1;
+        }
     }
 
     sl->enc_in_flight = 1;
@@ -618,11 +675,12 @@ int pico_vkraw_encode_dmabuf(PicoVkRaw *s, unsigned num_planes,
         sl->comp_submitted = 0;
     }
 
-    if (sl->bound_src_view != src->view) {
+    uint32_t cache_idx = (uint32_t)(src - s->dmabuf_cache);
+    if (sl->bound_src_view[cache_idx] != src->view) {
         VkDescriptorImageInfo si = {.sampler = s->sampler, .imageView = src->view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL};
-        VkWriteDescriptorSet w0 = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sl->ds, .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &si};
+        VkWriteDescriptorSet w0 = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sl->ds[cache_idx], .dstBinding = 0, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &si};
         s->update_ds(s->dev, 1, &w0, 0, NULL);
-        sl->bound_src_view = src->view;
+        sl->bound_src_view[cache_idx] = src->view;
     }
 
     int wait_acq = 0;
@@ -669,7 +727,7 @@ int pico_vkraw_encode_dmabuf(PicoVkRaw *s, unsigned num_planes,
     };
     s->cmd_barrier(sl->comp_cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 0, NULL, 2, bars);
     s->cmd_bind_pipe(sl->comp_cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pipe);
-    s->cmd_bind_ds(sl->comp_cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl, 0, 1, &sl->ds, 0, NULL);
+    s->cmd_bind_ds(sl->comp_cb, VK_PIPELINE_BIND_POINT_COMPUTE, s->pl, 0, 1, &sl->ds[cache_idx], 0, NULL);
     RawPushParams push = {
         .dst_w = s->active_w,
         .dst_h = s->active_h,
@@ -678,10 +736,12 @@ int pico_vkraw_encode_dmabuf(PicoVkRaw *s, unsigned num_planes,
         .rotation = s->rotation,
         .swap_rb = 0,
         .limited = 1,
+        .src_w = src->w,
+        .src_h = src->h,
     };
     s->cmd_push(sl->comp_cb, s->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-    const uint32_t full_x = (s->coded_w + 15u) / 16u;
-    const uint32_t full_y = (s->coded_h + 15u) / 16u;
+    const uint32_t full_x = (s->coded_w + 63u) / 64u;
+    const uint32_t full_y = (s->coded_h + 7u) / 8u;
     const int use_partial = damage_groups && s->cmd_dispatch_base && sl->src_initialized
         && s->rotation == 0 && src_w == s->active_w && src_h == s->active_h
         && damage_groups[2] > 0 && damage_groups[3] > 0

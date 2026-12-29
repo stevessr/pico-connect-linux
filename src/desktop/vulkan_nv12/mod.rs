@@ -261,9 +261,17 @@ impl VulkanNv12Context {
             get_physical_device_queue_family_properties(phys, &mut qf_count, std::ptr::null_mut());
             let mut qfs = vec![VkQueueFamilyProperties::default(); qf_count as usize];
             get_physical_device_queue_family_properties(phys, &mut qf_count, qfs.as_mut_ptr());
+            // Prefer a dedicated async compute queue family when exposed.
             let queue_family = qfs
                 .iter()
-                .position(|q| q.queue_flags & VK_QUEUE_COMPUTE_BIT != 0)
+                .position(|q| {
+                    q.queue_flags & VK_QUEUE_COMPUTE_BIT != 0
+                        && q.queue_flags & VK_QUEUE_GRAPHICS_BIT == 0
+                })
+                .or_else(|| {
+                    qfs.iter()
+                        .position(|q| q.queue_flags & VK_QUEUE_COMPUTE_BIT != 0)
+                })
                 .map(|i| i as u32)
                 .ok_or_else(|| {
                     destroy_instance(instance, std::ptr::null());

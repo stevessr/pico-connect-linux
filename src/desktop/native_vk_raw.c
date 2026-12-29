@@ -46,7 +46,7 @@ typedef struct {
 } RawDmabufEntry;
 
 typedef struct {
-    uint32_t dst_w, dst_h, padded_w, padded_h, rotation, swap_rb, limited;
+    uint32_t dst_w, dst_h, padded_w, padded_h, rotation, swap_rb, limited, src_w, src_h;
 } RawPushParams;
 
 typedef struct {
@@ -59,8 +59,8 @@ typedef struct {
     VkDeviceMemory bs_mem;
     uint8_t *bs_mapped;
 
-    VkDescriptorSet ds;
-    VkImageView bound_src_view;
+    VkDescriptorSet ds[VKRAW_DMABUF_CACHE];
+    VkImageView bound_src_view[VKRAW_DMABUF_CACHE];
     VkCommandBuffer comp_cb, enc_cb;
     VkSemaphore acquire_sem, comp_done_sem;
     VkFence comp_fence, enc_fence;
@@ -125,6 +125,7 @@ typedef struct {
     PFN_vkBeginCommandBuffer begin_cb;
     PFN_vkEndCommandBuffer end_cb;
     PFN_vkCmdPipelineBarrier cmd_barrier;
+    PFN_vkCmdPipelineBarrier2 cmd_barrier2;
     PFN_vkCmdBindPipeline cmd_bind_pipe;
     PFN_vkCmdBindDescriptorSets cmd_bind_ds;
     PFN_vkCmdPushConstants cmd_push;
@@ -138,6 +139,7 @@ typedef struct {
     PFN_vkDestroySemaphore destroy_sem;
     PFN_vkImportSemaphoreFdKHR import_sem_fd;
     PFN_vkQueueSubmit queue_submit;
+    PFN_vkQueueSubmit2 queue_submit2;
     PFN_vkDeviceWaitIdle dev_wait_idle;
     PFN_vkCreateQueryPool create_qp;
     PFN_vkDestroyQueryPool destroy_qp;
@@ -208,6 +210,8 @@ typedef struct {
     unsigned out_w, out_h, coded_w, coded_h;
     int fps, kbps;
     int intra_refresh_active;
+    int quality_level_supported;
+    int quality_level_set;
     uint32_t ir_cycle;
     uint32_t prev_dirty_regions;
     uint32_t frame_num;

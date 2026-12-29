@@ -10,11 +10,22 @@ static int init_direct_compute(PicoVkVideo *s, int kbps, char *error) {
         return -1;
     }
 
+    // Prefer dedicated async compute queue family when exposed.
     int qf_idx = -1;
     for (int i = 0; i < vkctx->nb_qf; i++) {
-        if ((vkctx->qf[i].flags & VK_QUEUE_COMPUTE_BIT) && vkctx->qf[i].num > 0) {
+        if ((vkctx->qf[i].flags & VK_QUEUE_COMPUTE_BIT) &&
+            !(vkctx->qf[i].flags & VK_QUEUE_GRAPHICS_BIT) &&
+            vkctx->qf[i].num > 0) {
             qf_idx = vkctx->qf[i].idx;
             break;
+        }
+    }
+    if (qf_idx < 0) {
+        for (int i = 0; i < vkctx->nb_qf; i++) {
+            if ((vkctx->qf[i].flags & VK_QUEUE_COMPUTE_BIT) && vkctx->qf[i].num > 0) {
+                qf_idx = vkctx->qf[i].idx;
+                break;
+            }
         }
     }
     if (qf_idx < 0) {
@@ -595,10 +606,12 @@ static int encode_direct_dmabuf(PicoVkVideo *s, unsigned num_planes,
         .rotation = s->rotation,
         .swap_rb = swap_rb,
         .limited = 1u,
+        .src_w = src->w,
+        .src_h = src->h,
     };
     dc->cmd_push(cb, dc->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-    uint32_t gx = (dc->out_w + 15u) / 16u;
-    uint32_t gy = (dc->out_h + 15u) / 16u;
+    uint32_t gx = (dc->out_w + 63u) / 64u;
+    uint32_t gy = (dc->out_h + 7u) / 8u;
     dc->cmd_dispatch(cb, gx, gy, 1);
 
     VkImageMemoryBarrier rel = {

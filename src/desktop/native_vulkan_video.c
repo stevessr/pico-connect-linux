@@ -72,6 +72,8 @@ typedef struct {
     uint32_t rotation;
     uint32_t swap_rb;
     uint32_t limited;
+    uint32_t src_w;
+    uint32_t src_h;
 } DirectPushParams;
 
 typedef struct {

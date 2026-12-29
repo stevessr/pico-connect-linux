@@ -181,7 +181,7 @@ impl VulkanNv12Stream {
                 bail!("{}", crate::tr_fmt!("vkCreateImageView failed: {rc}", "vkCreateImageView 调用失败：{rc}"));
             }
 
-            let desc_set = self.alloc_and_bind_desc(view)?;
+            let desc_set = self.alloc_and_bind_desc(view, VK_IMAGE_LAYOUT_GENERAL)?;
             self.slots.push(ImportedImage {
                 image,
                 memory,
@@ -332,7 +332,7 @@ impl VulkanNv12Stream {
                 (self.ctx.fns.destroy_buffer)(self.ctx.device, buf, std::ptr::null());
                 bail!("{}", crate::tr_fmt!("vkCreateImageView(SHM tex) failed: {rc}", "vkCreateImageView(SHM tex) 调用失败：{rc}"));
             }
-            let desc_set = self.alloc_and_bind_desc(view)?;
+            let desc_set = self.alloc_and_bind_desc(view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)?;
             self.slots.push(ImportedImage {
                 image,
                 memory: imem,
@@ -345,7 +345,7 @@ impl VulkanNv12Stream {
         }
     }
 
-    unsafe fn alloc_and_bind_desc(&self, view: VkImageView) -> Result<VkDescriptorSet> {
+    unsafe fn alloc_and_bind_desc(&self, view: VkImageView, image_layout: u32) -> Result<VkDescriptorSet> {
         let ds_ai = VkDescriptorSetAllocateInfo {
             s_type: VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             descriptor_pool: self.desc_pool,
@@ -361,7 +361,7 @@ impl VulkanNv12Stream {
         let img_info = VkDescriptorImageInfo {
             sampler: self.ctx.sampler,
             image_view: view,
-            image_layout: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            image_layout,
         };
         let buf_info = VkDescriptorBufferInfo {
             buffer: self.dst_buffer,

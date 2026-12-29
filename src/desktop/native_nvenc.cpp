@@ -764,6 +764,12 @@ struct DesktopEncoder {
     AdaConverter ada;
     DmabufMmapCache dmabuf_mmaps;
 
+    void* take_ada_wait_event(uint32_t slot) noexcept {
+        if (slot >= 2) return nullptr;
+        if (!ada.ada_pending[slot].exchange(false, std::memory_order_acq_rel)) return nullptr;
+        return ada.ada_done[slot];
+    }
+
     bool wait_ada_slot(uint32_t slot) noexcept {
         if (slot >= 2) return false;
         if (!ada.ada_pending[slot].exchange(false, std::memory_order_acq_rel)) return true;
@@ -974,11 +980,11 @@ int pico_nvenc_encode_cb(void* ptr, uint32_t slot, int idr,
     try {
         if (!ptr || slot > 1 || !cb) return 0;
         auto* d = static_cast<DesktopEncoder*>(ptr);
-        if (!d->wait_ada_slot(slot)) return 0;
+        void* wait_ev = d->take_ada_wait_event(slot);
         return d->encoder.WithDesktopBitstream(idr != 0, slot == 1,
             [&](const pico_nvenc::DirectStereoNvenc::BitstreamView& view) {
                 cb(view.data, view.size, view.idr ? 1 : 0, user);
-            }) ? 1 : 0;
+            }, wait_ev) ? 1 : 0;
     } catch (...) { return 0; }
 }
 
@@ -988,11 +994,11 @@ int pico_nvenc_encode_cb_timeline(void* ptr, uint32_t slot, int idr,
     try {
         if (!ptr || slot > 1 || !cb) return 0;
         auto* d = static_cast<DesktopEncoder*>(ptr);
-        if (!d->wait_ada_slot(slot)) return 0;
+        void* wait_ev = d->take_ada_wait_event(slot);
         return d->encoder.WithDesktopBitstreamTimeline(idr != 0, slot == 1, wait_val, signal_val,
             [&](const pico_nvenc::DirectStereoNvenc::BitstreamView& view) {
                 cb(view.data, view.size, view.idr ? 1 : 0, user);
-            }) ? 1 : 0;
+            }, wait_ev) ? 1 : 0;
     } catch (...) { return 0; }
 }
 

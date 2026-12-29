@@ -64,9 +64,14 @@ static int init_h264_params(PicoVkRaw *s, char *error) {
         .maxStdPPSCount = 1,
         .pParametersAddInfo = &add,
     };
+    VkVideoEncodeQualityLevelInfoKHR ql = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_QUALITY_LEVEL_INFO_KHR,
+        .pNext = &h264_spci,
+        .qualityLevel = 0,
+    };
     VkVideoSessionParametersCreateInfoKHR spci = {
         .sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR,
-        .pNext = &h264_spci,
+        .pNext = s->quality_level_supported ? (void *)&ql : (void *)&h264_spci,
         .videoSession = s->session,
     };
     if (s->create_vsp(s->dev, &spci, NULL, &s->params) != VK_SUCCESS) {
@@ -242,9 +247,14 @@ static int init_h265_params(PicoVkRaw *s, const VkVideoEncodeH265CapabilitiesKHR
         .maxStdPPSCount = 1,
         .pParametersAddInfo = &add,
     };
+    VkVideoEncodeQualityLevelInfoKHR ql = {
+        .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_QUALITY_LEVEL_INFO_KHR,
+        .pNext = &h265_spci,
+        .qualityLevel = 0,
+    };
     VkVideoSessionParametersCreateInfoKHR spci = {
         .sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR,
-        .pNext = &h265_spci,
+        .pNext = s->quality_level_supported ? (void *)&ql : (void *)&h265_spci,
         .videoSession = s->session,
     };
     VkResult vr = s->create_vsp(s->dev, &spci, NULL, &s->params);

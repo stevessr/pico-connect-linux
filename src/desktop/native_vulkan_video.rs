@@ -591,8 +591,8 @@ pub(super) fn run(
                     cfg.width,
                     cfg.height,
                     cfg.width + pad,
-                    16,
-                    16,
+                    64,
+                    8,
                     Instant::now(),
                 )
             } else {
@@ -811,7 +811,7 @@ pub(super) fn run_pipewire(
                         None
                     };
                     let raw_slot = enc.next_raw_slot() as usize;
-                    surfaces.plan_tiled(raw_slot, rect, cfg.width, cfg.height, cfg.width + pad, 16, 16, Instant::now())
+                    surfaces.plan_tiled(raw_slot, rect, cfg.width, cfg.height, cfg.width + pad, 64, 8, Instant::now())
                 } else {
                     surfaces = SurfaceDamage::default();
                     None
@@ -939,8 +939,13 @@ mod tests {
         frame.plane_strides[0] = bo.stride;
 
         let mut bitstream = Vec::new();
-        let t0 = Instant::now();
         let mut enc_mut = enc;
+        // Warm up 2 frames before timing steady-state throughput.
+        for i in 0..2u32 {
+            let _ = enc_mut.encode_frame(&frame, 20_000, i == 0, None)?;
+        }
+        while enc_mut.flush()?.is_some() {}
+        let t0 = Instant::now();
         let mut produced = 0u32;
         for i in 0..30u32 {
             if let Some((_, au)) = enc_mut.encode_frame(&frame, 20_000, i == 0, None)? {
@@ -1017,6 +1022,11 @@ mod tests {
             let ir = unsafe { pico_vkraw_intra_refresh_active(ptr) != 0 };
             let async_on = unsafe { pico_vkraw_async_active(ptr) != 0 };
             let mut bitstream = Vec::new();
+            // Warm up 2 frames before timing steady-state throughput.
+            for i in 0..2u32 {
+                let _ = enc.encode_frame(&frame, 20_000, i == 0, None)?;
+            }
+            while enc.flush()?.is_some() {}
             let mut produced = 0u32;
             let t0 = Instant::now();
             for i in 0..30u32 {
