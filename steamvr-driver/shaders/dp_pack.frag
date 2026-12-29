@@ -89,12 +89,14 @@ void main() {
     vec2 dx = dFdx(sample_uv);
     vec2 dy = dFdy(sample_uv);
     vec2 tex_sz = vec2(textureSize(u_eye_tex, 0));
-    float max_span = max(length(dx * tex_sz), length(dy * tex_sz));
+    vec2 dx_px = dx * tex_sz;
+    vec2 dy_px = dy * tex_sz;
+    float max_span_sq = max(dot(dx_px, dx_px), dot(dy_px, dy_px));
 
     vec4 rgba = vec4(0.0);
-    if (max_span <= 1.25) {
+    if (max_span_sq <= 1.5625) {
         rgba = clamp(texture(u_eye_tex, sample_uv), vec4(0.0), vec4(1.0));
-    } else if (max_span <= 2.75) {
+    } else if (max_span_sq <= 7.5625) {
         const float o[2] = float[2](-0.25, 0.25);
         for (int j = 0; j < 2; ++j) {
             for (int i = 0; i < 2; ++i) {

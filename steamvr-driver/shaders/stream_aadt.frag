@@ -163,13 +163,15 @@ void main() {
     vec2 dx = dFdx(sample_uv);
     vec2 dy = dFdy(sample_uv);
     vec2 tex_sz = vec2(textureSize(u_eye_tex, 0));
-    float max_span = max(length(dx * tex_sz), length(dy * tex_sz));
+    vec2 dx_px = dx * tex_sz;
+    vec2 dy_px = dy * tex_sz;
+    float max_span_sq = max(dot(dx_px, dx_px), dot(dy_px, dy_px));
 
     vec4 acc = vec4(0.0);
-    if (max_span <= 1.25) {
+    if (max_span_sq <= 1.5625) {
         // Near 1:1 native sampling in fovea center: single hardware bilinear tap preserves maximum sharpness
         acc = fetch_linear(sample_uv);
-    } else if (max_span <= 2.75) {
+    } else if (max_span_sq <= 7.5625) {
         // Moderate minification (1.25x..2.75x): 2x2 stratified supersampling (+/-0.25 px)
         const float o[2] = float[2](-0.25, 0.25);
         for (int j = 0; j < 2; ++j) {
@@ -188,7 +190,7 @@ void main() {
         }
         acc *= 0.0625;
     }
-    if (pc.overlay != 0 && max_span > 1.25) {
+    if (pc.overlay != 0 && max_span_sq > 1.5625) {
         // Back to straight alpha for the SRC_ALPHA / ONE_MINUS_SRC_ALPHA blend.
         acc.rgb = acc.a > 1e-5 ? acc.rgb / acc.a : vec3(0.0);
     }
