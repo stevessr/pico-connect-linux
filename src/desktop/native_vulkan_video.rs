@@ -2,7 +2,7 @@
 //! Uses `AV_PIX_FMT_DRM_PRIME -> hwmap=vulkan -> scale_vulkan` with zero CPU pixel readback.
 use super::{
     capture::{DESKTOP_AU_SLAB_BYTES, package_desktop_au_slice_timed_into},
-    desktop_adaptation::DesktopAbrState,
+    desktop_adaptation::{DesktopAbrState, SurfaceDamage},
     native_desktop::PwFrame,
     native_screencopy::Capture,
     virtual_display::PipeWireSource,
@@ -65,6 +65,8 @@ unsafe extern "C" {
         error: *mut c_char,
     ) -> i32;
     fn pico_vkvideo_using_direct_compute(s: *const c_void) -> i32;
+    fn pico_vkvideo_wait_compute(s: *mut c_void, ring_slot: u32) -> i32;
+    fn pico_vkvideo_last_slot(s: *const c_void) -> u32;
     fn pico_vkvideo_get_modifiers(
         s: *const c_void,
         drm_fourcc: u32,
@@ -104,6 +106,7 @@ unsafe extern "C" {
         data: *mut *const u8,
         pts: *mut i64,
         error: *mut c_char,
+        damage_groups: *const u32,
     ) -> i32;
     #[cfg(native_vk_raw)]
     fn pico_vkraw_repeat_cached(
@@ -113,13 +116,21 @@ unsafe extern "C" {
         pts: *mut i64,
         error: *mut c_char,
     ) -> i32;
-    #[cfg(all(test, native_vk_raw))]
+    #[cfg(native_vk_raw)]
     fn pico_vkraw_flush(
         s: *mut c_void,
         data: *mut *const u8,
         pts: *mut i64,
         error: *mut c_char,
     ) -> i32;
+    #[cfg(native_vk_raw)]
+    fn pico_vkraw_wait_compute(s: *mut c_void, slot: u32) -> i32;
+    #[cfg(native_vk_raw)]
+    fn pico_vkraw_next_slot(s: *const c_void) -> u32;
+    #[cfg(native_vk_raw)]
+    fn pico_vkraw_last_slot(s: *const c_void) -> u32;
+    #[cfg(native_vk_raw)]
+    fn pico_vkraw_has_inflight(s: *const c_void) -> i32;
     #[cfg(native_vk_raw)]
     fn pico_vkraw_get_modifiers(
         s: *const c_void,
@@ -129,7 +140,7 @@ unsafe extern "C" {
     ) -> usize;
     #[cfg(all(test, native_vk_raw))]
     fn pico_vkraw_intra_refresh_active(s: *const c_void) -> i32;
-    #[cfg(all(test, native_vk_raw))]
+    #[cfg(native_vk_raw)]
     fn pico_vkraw_async_active(s: *const c_void) -> i32;
     #[cfg(native_vk_raw)]
     fn pico_vkraw_close(s: *mut c_void);
@@ -273,6 +284,48 @@ impl VkVideoEncoder {
         }
     }
 
+    fn wait_compute(&self, slot: u32) -> Result<()> {
+        let rc = match self.inner {
+            #[cfg(native_vk_raw)]
+            VkVideoEncoderInner::Raw(p) => unsafe { pico_vkraw_wait_compute(p, slot) },
+            VkVideoEncoderInner::Ffmpeg(p) => unsafe { pico_vkvideo_wait_compute(p, slot) },
+        };
+        ensure!(rc >= 0, "Vulkan compute fence wait failed for slot {slot}");
+        Ok(())
+    }
+
+    fn last_compute_slot(&self) -> u32 {
+        match self.inner {
+            #[cfg(native_vk_raw)]
+            VkVideoEncoderInner::Raw(p) => unsafe { pico_vkraw_last_slot(p) },
+            VkVideoEncoderInner::Ffmpeg(p) => unsafe { pico_vkvideo_last_slot(p) },
+        }
+    }
+
+    fn next_raw_slot(&self) -> u32 {
+        match self.inner {
+            #[cfg(native_vk_raw)]
+            VkVideoEncoderInner::Raw(p) => unsafe { pico_vkraw_next_slot(p) },
+            VkVideoEncoderInner::Ffmpeg(_) => 0,
+        }
+    }
+
+    fn has_inflight(&self) -> bool {
+        match self.inner {
+            #[cfg(native_vk_raw)]
+            VkVideoEncoderInner::Raw(p) => unsafe { pico_vkraw_has_inflight(p) != 0 },
+            VkVideoEncoderInner::Ffmpeg(_) => false,
+        }
+    }
+
+    fn is_raw_async(&self) -> bool {
+        match self.inner {
+            #[cfg(native_vk_raw)]
+            VkVideoEncoderInner::Raw(p) => unsafe { pico_vkraw_async_active(p) != 0 },
+            VkVideoEncoderInner::Ffmpeg(_) => false,
+        }
+    }
+
     fn dma_modifiers(&self) -> (Vec<u64>, Vec<u64>) {
         let query = |fourcc: u32| -> Vec<u64> {
             let mut buf = [0u64; 32];
@@ -293,7 +346,6 @@ impl VkVideoEncoder {
         )
     }
 
-    #[cfg(test)]
     fn flush(&mut self) -> Result<Option<(i64, &[u8])>> {
         match self.inner {
             #[cfg(native_vk_raw)]
@@ -313,7 +365,13 @@ impl VkVideoEncoder {
         }
     }
 
-    fn encode_frame(&mut self, f: &PwFrame, kbps: u32, idr: bool) -> Result<Option<(i64, &[u8])>> {
+    fn encode_frame(
+        &mut self,
+        f: &PwFrame,
+        kbps: u32,
+        idr: bool,
+        damage_groups: Option<[u32; 4]>,
+    ) -> Result<Option<(i64, &[u8])>> {
         let num_planes = if (1..=4).contains(&f.num_planes) {
             f.num_planes
         } else {
@@ -327,6 +385,7 @@ impl VkVideoEncoder {
         let mut error = [0 as c_char; 256];
         let mut data = std::ptr::null();
         let mut pts = -1;
+        let damage_ptr = damage_groups.as_ref().map_or(std::ptr::null(), |g| g.as_ptr());
         let n = match self.inner {
             #[cfg(native_vk_raw)]
             VkVideoEncoderInner::Raw(p) => unsafe {
@@ -345,6 +404,7 @@ impl VkVideoEncoder {
                     &mut data,
                     &mut pts,
                     error.as_mut_ptr(),
+                    damage_ptr,
                 )
             },
             VkVideoEncoderInner::Ffmpeg(p) => unsafe {
@@ -434,7 +494,8 @@ pub(super) fn run(
             cap.set_preferred_modifiers(&tiled);
         }
     }
-    if sender.benchmark_origin.is_some() || !cfg.tuning.effective_damage_tracking() {
+    let use_damage = sender.benchmark_origin.is_none() && cfg.tuning.effective_damage_tracking();
+    if !use_damage {
         cap.set_damage(false);
     }
     let output_refresh_mhz = super::niri::Layout::query()
@@ -443,16 +504,19 @@ pub(super) fn run(
     cap.set_output_refresh_mhz(output_refresh_mhz);
     cap.enable_ring();
     let mut abr = DesktopAbrState::new(cfg.bitrate_kbps);
+    let direct_compute = enc.using_direct_compute();
     info!(
         %output,
         codec = ?cfg.codec,
         bit_depth_10 = cfg.bit_depth_10,
-        direct_compute = enc.using_direct_compute(),
+        direct_compute,
         bgra_mods = bgra_mods.len(),
         rgba_mods = rgba_mods.len(),
         "native in-process Vulkan Video DMA-BUF active"
     );
     let mut frame = PwFrame::empty();
+    let mut ring_to_slot: [Option<u32>; 2] = [None, None];
+    let mut surfaces = SurfaceDamage::default();
     let mut started = false;
     let mut need_idr = true;
     let mut last_ch = 0u8;
@@ -466,15 +530,19 @@ pub(super) fn run(
         let ch = channel.load(Ordering::Acquire);
         if sender.defer_unbound_desktop(ch) {
             if last_ch != 0 {
+                while enc.flush()?.is_some() {}
                 last_ch = 0;
                 started = false;
                 need_idr = true;
+                surfaces = SurfaceDamage::default();
             }
             continue;
         }
         if ch != last_ch {
+            while enc.flush()?.is_some() {}
             last_ch = ch;
             need_idr = true;
+            surfaces = SurfaceDamage::default();
             abr.reset_channel();
         }
         while keyframe.try_recv().is_ok() {
@@ -485,7 +553,7 @@ pub(super) fn run(
             abr.wait_for_writer(&sender, ch);
             continue;
         }
-        if started && !need_idr && cap.idle_fd().is_some() {
+        if started && !need_idr && !enc.has_inflight() && cap.idle_fd().is_some() {
             let remaining = heartbeat.saturating_sub(last_encode.elapsed());
             if !remaining.is_zero() && idle_runtime.is_some() {
                 super::native_screencopy::wait_for_idle(
@@ -496,26 +564,97 @@ pub(super) fn run(
                 if channel.load(Ordering::Acquire) != ch { continue; }
             }
         }
-        let (encoded, encode_us) = if cap.next_with_timeout(&mut frame, 15)? {
+        let enc_ref = &enc;
+        let got = cap.next_with_timeout_fenced(&mut frame, 15, |slot| {
+            if let Some(comp_slot) = ring_to_slot[slot] {
+                enc_ref.wait_compute(comp_slot)?;
+                ring_to_slot[slot] = None;
+            }
+            Ok(())
+        })?;
+        let (encoded, encode_us) = if let Some(ring_slot) = got {
             ensure!(frame.fd >= 0, "native Vulkan Video requires DMA-BUF");
+            let damage_rect = cap.damage_rect();
+            let inverted = cap.inverted();
+            let damage_groups = if use_damage
+                && rotation == 0
+                && !inverted
+                && frame.width == cfg.width
+                && frame.height == cfg.height
+            {
+                let raw_slot = enc.next_raw_slot() as usize;
+                surfaces.plan_tiled(
+                    raw_slot,
+                    damage_rect,
+                    cfg.width,
+                    cfg.height,
+                    cfg.width + pad,
+                    16,
+                    16,
+                    Instant::now(),
+                )
+            } else {
+                surfaces = SurfaceDamage::default();
+                None
+            };
+            let mut kicked = false;
+            if direct_compute && cap.next_copy_delay().is_some_and(|d| d.is_zero()) {
+                let other_ring = 1 - ring_slot;
+                if let Some(comp_slot) = ring_to_slot[other_ring] {
+                    enc.wait_compute(comp_slot)?;
+                    ring_to_slot[other_ring] = None;
+                }
+                cap.kick_next_copy_nonblocking()?;
+                kicked = true;
+            }
             let t0 = Instant::now();
-            let res = enc.encode_frame(&frame, kbps, need_idr)?;
+            let res = enc.encode_frame(&frame, kbps, need_idr, damage_groups)?;
             let us = t0.elapsed().as_micros().max(1) as u64;
-            if cap.next_copy_delay().is_some_and(|d| d.is_zero()) {
+            let built = res.map(|(_, au)| {
+                let is_key = is_desktop_keyframe_au(cfg.codec, au);
+                let pkt =
+                    package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, us);
+                (pkt, is_key)
+            });
+            if direct_compute {
+                ring_to_slot[ring_slot] = Some(enc.last_compute_slot());
+            }
+            if !kicked && cap.next_copy_delay().is_some_and(|d| d.is_zero()) {
+                if direct_compute {
+                    let other_ring = 1 - ring_slot;
+                    if let Some(comp_slot) = ring_to_slot[other_ring] {
+                        enc.wait_compute(comp_slot)?;
+                        ring_to_slot[other_ring] = None;
+                    }
+                }
                 cap.kick_next_copy()?;
             }
-            (res, us)
-        } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
-            let t0 = Instant::now();
-            let res = enc.repeat_cached(need_idr)?;
-            (res, t0.elapsed().as_micros().max(1) as u64)
+            (built, us)
         } else {
-            (None, 0)
+            let t0 = Instant::now();
+            let flushed = enc.flush()?;
+            if let Some((_, au)) = flushed {
+                let us = t0.elapsed().as_micros().max(1) as u64;
+                let is_key = is_desktop_keyframe_au(cfg.codec, au);
+                let pkt =
+                    package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, us);
+                (Some((pkt, is_key)), us)
+            } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
+                let t1 = Instant::now();
+                let res = enc.repeat_cached(need_idr)?;
+                let us = t1.elapsed().as_micros().max(1) as u64;
+                let built = res.map(|(_, au)| {
+                    let is_key = is_desktop_keyframe_au(cfg.codec, au);
+                    let pkt =
+                        package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, us);
+                    (pkt, is_key)
+                });
+                (built, us)
+            } else {
+                (None, 0)
+            }
         };
-        if let Some((_, au)) = encoded {
-            let is_key = is_desktop_keyframe_au(cfg.codec, au);
-            let pkt =
-                package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, encode_us);
+        if let Some((pkt, is_key)) = encoded {
             *index = index.wrapping_add(1);
             sender.record_desktop_encode_us(ch, encode_us);
             let ok = sender.try_send_native_desktop_frame(ch, pkt, is_key, cfg.fps);
@@ -571,10 +710,12 @@ pub(super) fn run_pipewire(
     ensure!(!cap.0.is_null(), "native PipeWire open failed for Vulkan Video");
     let mut abr = DesktopAbrState::new(cfg.bitrate_kbps);
     let node_label = format!("pw-{}", pw.node_id);
+    let direct_compute = enc.using_direct_compute();
+    let raw_async = enc.is_raw_async();
     info!(
         node = pw.node_id,
         codec = ?cfg.codec,
-        direct_compute = enc.using_direct_compute(),
+        direct_compute,
         bgra_mods = bgra_mods.len(),
         rgba_mods = rgba_mods.len(),
         "native PipeWire DMA-BUF -> Vulkan Video active"
@@ -591,6 +732,7 @@ pub(super) fn run_pipewire(
         let ch = channel.load(Ordering::Acquire);
         if sender.defer_unbound_desktop(ch) {
             if last_ch != 0 {
+                while enc.flush()?.is_some() {}
                 last_ch = 0;
                 started = false;
                 need_idr = true;
@@ -598,6 +740,7 @@ pub(super) fn run_pipewire(
             continue;
         }
         if ch != last_ch {
+            while enc.flush()?.is_some() {}
             last_ch = ch;
             need_idr = true;
             abr.reset_channel();
@@ -618,21 +761,49 @@ pub(super) fn run_pipewire(
                 anyhow::bail!("PipeWire did not negotiate DMA-BUF");
             }
             let t0 = Instant::now();
-            let res = enc.encode_frame(&frame, kbps, need_idr);
+            let res = enc.encode_frame(&frame, kbps, need_idr, None);
             let us = t0.elapsed().as_micros().max(1) as u64;
+            let built_res = res.map(|opt| {
+                opt.map(|(_, au)| {
+                    let is_key = is_desktop_keyframe_au(cfg.codec, au);
+                    let pkt =
+                        package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, us);
+                    (pkt, is_key)
+                })
+            });
+            let wait_res = if built_res.is_ok() && (raw_async || direct_compute) {
+                enc.wait_compute(enc.last_compute_slot())
+            } else {
+                Ok(())
+            };
             unsafe { pico_pw_release(cap.0) };
-            (res?, us)
-        } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
-            let t0 = Instant::now();
-            let res = enc.repeat_cached(need_idr)?;
-            (res, t0.elapsed().as_micros().max(1) as u64)
+            wait_res?;
+            (built_res?, us)
         } else {
-            (None, 0)
+            let t0 = Instant::now();
+            let flushed = enc.flush()?;
+            if let Some((_, au)) = flushed {
+                let us = t0.elapsed().as_micros().max(1) as u64;
+                let is_key = is_desktop_keyframe_au(cfg.codec, au);
+                let pkt =
+                    package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, us);
+                (Some((pkt, is_key)), us)
+            } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
+                let t1 = Instant::now();
+                let res = enc.repeat_cached(need_idr)?;
+                let us = t1.elapsed().as_micros().max(1) as u64;
+                let built = res.map(|(_, au)| {
+                    let is_key = is_desktop_keyframe_au(cfg.codec, au);
+                    let pkt =
+                        package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, us);
+                    (pkt, is_key)
+                });
+                (built, us)
+            } else {
+                (None, 0)
+            }
         };
-        if let Some((_, au)) = encoded {
-            let is_key = is_desktop_keyframe_au(cfg.codec, au);
-            let pkt =
-                package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, encode_us);
+        if let Some((pkt, is_key)) = encoded {
             *index = index.wrapping_add(1);
             sender.record_desktop_encode_us(ch, encode_us);
             let ok = sender.try_send_native_desktop_frame(ch, pkt, is_key, cfg.fps);
@@ -699,7 +870,7 @@ mod tests {
         let mut enc_mut = enc;
         let mut produced = 0u32;
         for i in 0..30u32 {
-            if let Some((_, au)) = enc_mut.encode_frame(&frame, 20_000, i == 0)? {
+            if let Some((_, au)) = enc_mut.encode_frame(&frame, 20_000, i == 0, None)? {
                 if produced == 0 {
                     ensure!(is_desktop_keyframe_au(VideoCodecType::KH264, au), "frame 0 not H.264 IDR");
                 }
@@ -776,7 +947,7 @@ mod tests {
             let mut produced = 0u32;
             let t0 = Instant::now();
             for i in 0..30u32 {
-                if let Some((_, au)) = enc.encode_frame(&frame, 20_000, i == 0)? {
+                if let Some((_, au)) = enc.encode_frame(&frame, 20_000, i == 0, None)? {
                     if produced == 0 {
                         ensure!(is_desktop_keyframe_au(VideoCodecType::KH265, au), "{label} frame 0 not HEVC IDR");
                     }
@@ -848,7 +1019,7 @@ mod tests {
             let t0 = Instant::now();
             let mut produced = 0u32;
             for i in 0..30 {
-                if let Some((_, au)) = enc.encode_frame(&frame, 20_000, i == 0)? {
+                if let Some((_, au)) = enc.encode_frame(&frame, 20_000, i == 0, None)? {
                     if produced == 0 {
                         ensure!(is_desktop_keyframe_au(codec, au), "{codec:?} 10bit={ten_bit} first AU not IDR");
                     }
@@ -927,7 +1098,7 @@ mod tests {
             let mut produced = 0u32;
             let t0 = Instant::now();
             for i in 0..30u32 {
-                if let Some((_, au)) = enc.encode_frame(&frame, 20_000, i == 0)? {
+                if let Some((_, au)) = enc.encode_frame(&frame, 20_000, i == 0, None)? {
                     if produced == 0 {
                         ensure!(is_desktop_keyframe_au(VideoCodecType::KH265, au), "{label}: frame 0 not IDR");
                     }

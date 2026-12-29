@@ -67,6 +67,7 @@ typedef struct {
     VkQueryPool query_pool;
 
     int comp_submitted;
+    int src_initialized;
     int enc_in_flight;
     int enc_is_idr;
     int64_t enc_pts;
@@ -128,6 +129,7 @@ typedef struct {
     PFN_vkCmdBindDescriptorSets cmd_bind_ds;
     PFN_vkCmdPushConstants cmd_push;
     PFN_vkCmdDispatch cmd_dispatch;
+    PFN_vkCmdDispatchBase cmd_dispatch_base;
     PFN_vkCreateFence create_fence;
     PFN_vkDestroyFence destroy_fence;
     PFN_vkResetFences reset_fences;

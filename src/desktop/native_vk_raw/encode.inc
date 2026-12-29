@@ -559,6 +559,30 @@ static int submit_encode_slot(PicoVkRaw *s, uint32_t slot, int idr, int wait_com
     return 0;
 }
 
+int pico_vkraw_wait_compute(PicoVkRaw *s, uint32_t slot) {
+    if (!s || slot >= VKRAW_SLOTS) return -1;
+    RawFrameSlot *sl = &s->slots[slot];
+    if (!sl->comp_submitted) return 0;
+    if (s->wait_fences(s->dev, 1, &sl->comp_fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        return -1;
+    }
+    sl->comp_submitted = 0;
+    return 1;
+}
+
+uint32_t pico_vkraw_next_slot(const PicoVkRaw *s) {
+    return s ? (s->slot_idx & 1u) : 0u;
+}
+
+uint32_t pico_vkraw_last_slot(const PicoVkRaw *s) {
+    return s ? (s->last_slot & 1u) : 0u;
+}
+
+int pico_vkraw_has_inflight(const PicoVkRaw *s) {
+    if (!s) return 0;
+    return (s->slots[0].enc_in_flight || s->slots[1].enc_in_flight) ? 1 : 0;
+}
+
 int pico_vkraw_flush(PicoVkRaw *s, const uint8_t **data, int64_t *pts, char *error) {
     if (!s || !data || !pts) { snprintf(error, 256, "invalid args"); return -1; }
     uint32_t oldest = s->slot_idx & 1u;
@@ -572,7 +596,8 @@ int pico_vkraw_encode_dmabuf(PicoVkRaw *s, unsigned num_planes,
                              const int fds[4], const unsigned strides[4],
                              const unsigned offsets[4], unsigned src_w, unsigned src_h,
                              uint32_t drm_fourcc, uint64_t modifier, int kbps, int idr,
-                             const uint8_t **data, int64_t *pts, char *error) {
+                             const uint8_t **data, int64_t *pts, char *error,
+                             const uint32_t *damage_groups) {
     if (!s || !fds || !strides || !offsets) { snprintf(error, 256, "invalid args"); return -1; }
     if (kbps > 0 && kbps != s->kbps) { s->kbps = kbps; s->rc_dirty = 1; }
     RawDmabufEntry *src = raw_import_dmabuf(s, num_planes, fds, strides, offsets, src_w, src_h, drm_fourcc, modifier, error);
@@ -655,7 +680,20 @@ int pico_vkraw_encode_dmabuf(PicoVkRaw *s, unsigned num_planes,
         .limited = 1,
     };
     s->cmd_push(sl->comp_cb, s->pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-    s->cmd_dispatch(sl->comp_cb, (s->coded_w + 15u) / 16u, (s->coded_h + 15u) / 16u, 1);
+    const uint32_t full_x = (s->coded_w + 15u) / 16u;
+    const uint32_t full_y = (s->coded_h + 15u) / 16u;
+    const int use_partial = damage_groups && s->cmd_dispatch_base && sl->src_initialized
+        && s->rotation == 0 && src_w == s->active_w && src_h == s->active_h
+        && damage_groups[2] > 0 && damage_groups[3] > 0
+        && damage_groups[0] <= full_x && damage_groups[2] <= full_x - damage_groups[0]
+        && damage_groups[1] <= full_y && damage_groups[3] <= full_y - damage_groups[1];
+    if (use_partial) {
+        s->cmd_dispatch_base(sl->comp_cb, damage_groups[0], damage_groups[1], 0,
+                             damage_groups[2], damage_groups[3], 1);
+    } else {
+        s->cmd_dispatch(sl->comp_cb, full_x, full_y, 1);
+        sl->src_initialized = 1;
+    }
     VkImageMemoryBarrier rel = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_READ_BIT,

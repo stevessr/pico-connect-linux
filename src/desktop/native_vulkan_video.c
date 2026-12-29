@@ -145,6 +145,7 @@ typedef struct {
     VkSemaphore acquire_sems[VK_DIRECT_RING];
     int fence_submitted[VK_DIRECT_RING];
     uint32_t ring_idx;
+    uint32_t last_slot;
 
     DmabufCacheEntry src_cache[VK_DIRECT_DMABUF_CACHE];
     uint32_t src_lru;
@@ -263,6 +264,22 @@ static void destroy_direct_compute(DirectVkCompute *dc) {
 
 int pico_vkvideo_using_direct_compute(const PicoVkVideo *s) {
     return (s && s->use_direct && s->dc.ready) ? 1 : 0;
+}
+
+int pico_vkvideo_wait_compute(PicoVkVideo *s, uint32_t ring_slot) {
+    if (!s || !s->use_direct || !s->dc.ready) return 0;
+    if (ring_slot >= VK_DIRECT_RING) return -1;
+    DirectVkCompute *dc = &s->dc;
+    if (!dc->fence_submitted[ring_slot]) return 0;
+    if (dc->wait_fences(dc->dev, 1, &dc->fences[ring_slot], VK_TRUE, UINT64_MAX) != VK_SUCCESS) {
+        return -1;
+    }
+    dc->fence_submitted[ring_slot] = 0;
+    return 1;
+}
+
+uint32_t pico_vkvideo_last_slot(const PicoVkVideo *s) {
+    return (s && s->use_direct && s->dc.ready) ? s->dc.last_slot : 0u;
 }
 
 void pico_vkvideo_close(PicoVkVideo *s) {

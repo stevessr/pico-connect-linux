@@ -674,6 +674,7 @@ static int encode_direct_dmabuf(PicoVkVideo *s, unsigned num_planes,
         goto fail;
     }
     dc->fence_submitted[slot] = 1;
+    dc->last_slot = slot;
     vkf->sem_value[0] = sig_sem_val[0];
     vkf->layout[0] = VK_IMAGE_LAYOUT_GENERAL;
     vkf->access[0] = VK_ACCESS_2_SHADER_WRITE_BIT;

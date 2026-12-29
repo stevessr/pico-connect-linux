@@ -333,6 +333,7 @@ PicoVkRaw *pico_vkraw_open(const char *drm_node, unsigned w, unsigned h, unsigne
     DLOAD(cmd_bind_ds, "vkCmdBindDescriptorSets");
     DLOAD(cmd_push, "vkCmdPushConstants");
     DLOAD(cmd_dispatch, "vkCmdDispatch");
+    s->cmd_dispatch_base = (PFN_vkCmdDispatchBase)s->gdpa(s->dev, "vkCmdDispatchBase");
     DLOAD(create_fence, "vkCreateFence");
     DLOAD(destroy_fence, "vkDestroyFence");
     DLOAD(reset_fences, "vkResetFences");
@@ -524,6 +525,7 @@ PicoVkRaw *pico_vkraw_open(const char *drm_node, unsigned w, unsigned h, unsigne
     if (s->create_shader(s->dev, &sm_ci, NULL, &s->shader) != VK_SUCCESS) goto fail;
     VkComputePipelineCreateInfo pipe_ci = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .flags = VK_PIPELINE_CREATE_DISPATCH_BASE_BIT,
         .stage = {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_COMPUTE_BIT, .module = s->shader, .pName = "main"},
         .layout = s->pl,
     };

@@ -577,8 +577,15 @@ impl Capture {
         }))
     }
 
-    pub(super) fn next_with_timeout(&mut self, out: &mut PwFrame, timeout: i32) -> Result<bool> {
-        if !self.poll_ready(Duration::from_millis(timeout.max(0) as u64), |_| Ok(()))? { return Ok(false); }
+    pub(super) fn next_with_timeout_fenced(
+        &mut self,
+        out: &mut PwFrame,
+        timeout: i32,
+        before_copy: impl FnOnce(usize) -> Result<()>,
+    ) -> Result<Option<usize>> {
+        if !self.poll_ready(Duration::from_millis(timeout.max(0) as u64), before_copy)? {
+            return Ok(None);
+        }
         let ready_slot = self.slot;
         self.slot = advance_ring_slot(self.slot, self.ring_len);
         *out = match self.buffers[ready_slot].as_ref().context(crate::i18n::tr("ready without buffer", "采集帧已就绪但没有缓冲区"))? {
@@ -590,7 +597,11 @@ impl Capture {
                 num_planes: 1, plane_fds: [b.bo.fd.as_raw_fd(), -1, -1, -1], plane_strides: [b.bo.stride, 0, 0, 0], plane_offsets: [0; 4] },
         };
         self.prefetch_formats()?;
-        Ok(true)
+        Ok(Some(ready_slot))
+    }
+
+    pub(super) fn next_with_timeout(&mut self, out: &mut PwFrame, timeout: i32) -> Result<bool> {
+        Ok(self.next_with_timeout_fenced(out, timeout, |_| Ok(()))?.is_some())
     }
 }
 pub(super) fn next_copy_delay_for(
