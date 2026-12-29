@@ -1,44 +1,61 @@
+#[cfg(any(native_qsv, native_vpl, native_svt_hevc, test))]
+use super::super::{EyePacket, FramePoseMeta, VrTrackingHub, now_ms, package_shm_eye_parts};
 #[cfg(any(native_qsv, native_vpl, native_svt_hevc))]
-use super::super::{FramePoseMeta, VrTrackingHub, now_ms, package_shm_eye_slice};
-#[cfg(any(native_qsv, native_vpl, native_svt_hevc))]
-use super::{Job, Packet, RawEyeFrame, is_vr_encoded_keyframe};
+use super::{Job, RawEyeFrame};
+#[cfg(any(native_qsv, native_vpl, native_svt_hevc, test))]
+use super::{NativePacket, is_vr_encoded_keyframe};
 #[cfg(any(native_qsv, native_vpl))]
 use crate::media::encoder::annexb_is_keyframe;
 #[cfg(any(native_qsv, native_vpl, native_svt_hevc))]
+use crate::media::encoder::{VideoEncoderConfig, find_start_code};
+#[cfg(any(native_qsv, native_vpl, native_svt_hevc, test))]
 use crate::{
-    media::{
-        dynamic_packet::VideoPacketFormat,
-        encoder::{VideoEncoderConfig, find_start_code},
-    },
+    media::dynamic_packet::VideoPacketFormat,
     proto::ps_rpc::video_codec_config::VideoCodecType,
 };
 #[cfg(any(native_qsv, native_vpl, native_svt_hevc))]
 use anyhow::{Result, ensure};
-#[cfg(any(native_qsv, native_vpl, native_svt_hevc))]
-use bytes::Bytes;
-#[cfg(any(native_qsv, native_vpl, native_svt_hevc))]
+#[cfg(any(native_qsv, native_vpl, native_svt_hevc, test))]
+use bytes::{BufMut, Bytes, BytesMut};
+#[cfg(any(native_qsv, native_vpl, native_svt_hevc, test))]
 use std::sync::Arc;
 #[cfg(any(native_qsv, native_vpl))]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(native_qsv, native_vpl, native_svt_hevc))]
 use tokio::sync::{mpsc, watch};
 
-#[cfg(any(native_qsv, native_vpl, native_svt_hevc))]
+#[cfg(any(native_qsv, native_vpl, native_svt_hevc, test))]
 #[inline]
-fn pack_native_packet(
+pub(super) fn copy_au_into_slab(slab: &mut BytesMut, au: &[u8]) -> Bytes {
+    if au.len() > super::VR_AU_SLAB_BYTES {
+        return Bytes::copy_from_slice(au);
+    }
+    slab.clear();
+    if slab.capacity() < au.len() {
+        slab.reserve(super::VR_AU_SLAB_BYTES);
+    }
+    slab.put_slice(au);
+    slab.split().freeze()
+}
+
+#[cfg(any(native_qsv, native_vpl, native_svt_hevc, test))]
+#[inline]
+pub(super) fn pack_native_packet(
+    slab: &mut BytesMut,
     codec: VideoCodecType,
     au: &[u8],
     pose: FramePoseMeta,
     requested: bool,
     prepack: Option<&(VideoPacketFormat, Arc<VrTrackingHub>)>,
-) -> Packet {
+) -> NativePacket {
+    let payload = copy_au_into_slab(slab, au);
     match prepack {
         Some((format, hub)) => {
             let is_kf = is_vr_encoded_keyframe(codec, au);
-            let wire = package_shm_eye_slice(*format, hub, pose, au, now_ms());
-            (wire, Some((pose, is_kf)))
+            let eye = package_shm_eye_parts(*format, hub, pose, payload, now_ms());
+            (eye, Some((pose, is_kf)))
         }
-        None => (Bytes::copy_from_slice(au), Some((pose, requested))),
+        None => (EyePacket::unprefixed(payload), Some((pose, requested))),
     }
 }
 
@@ -46,13 +63,14 @@ fn pack_native_packet(
 pub(super) fn encode_native_svt_hevc(
     cfg: VideoEncoderConfig,
     mut raw: mpsc::Receiver<Job>,
-    encoded: mpsc::Sender<Packet>,
+    encoded: mpsc::Sender<NativePacket>,
     stop: watch::Receiver<bool>,
     _eye: usize,
     prepack: Option<(VideoPacketFormat, Arc<VrTrackingHub>)>,
 ) -> Result<()> {
     let mut encoder = crate::desktop::VrSvtHevc::open(&cfg)?;
     let mut poses = PoseQueue::default();
+    let mut pkt_slab = BytesMut::with_capacity(super::VR_AU_SLAB_BYTES);
     while let Some((frame, (pose, force))) = raw.blocking_recv() {
         if *stop.borrow() {
             break;
@@ -71,7 +89,14 @@ pub(super) fn encode_native_svt_hevc(
             "non-Annex-B packet"
         );
         if encoded
-            .blocking_send(pack_native_packet(cfg.codec, au, pose, requested, prepack.as_ref()))
+            .blocking_send(pack_native_packet(
+                &mut pkt_slab,
+                cfg.codec,
+                au,
+                pose,
+                requested,
+                prepack.as_ref(),
+            ))
             .is_err()
         {
             break;
@@ -84,7 +109,7 @@ pub(super) fn encode_native_svt_hevc(
 pub(super) fn encode_native_vpl(
     cfg: VideoEncoderConfig,
     mut raw: mpsc::Receiver<Job>,
-    encoded: mpsc::Sender<Packet>,
+    encoded: mpsc::Sender<NativePacket>,
     stop: watch::Receiver<bool>,
     mut rate: watch::Receiver<u32>,
     eye: usize,
@@ -95,6 +120,7 @@ pub(super) fn encode_native_vpl(
     let mut encoder = crate::desktop::VrVpl::open(&cfg)?;
     let mut cur_rate = *rate.borrow_and_update();
     let mut poses = PoseQueue::default();
+    let mut pkt_slab = BytesMut::with_capacity(super::VR_AU_SLAB_BYTES);
     let mut bound_gen: Option<u32> = None;
     let mut logged_dmabuf = false;
     while let Some((frame, (pose, force))) = raw.blocking_recv() {
@@ -206,7 +232,14 @@ pub(super) fn encode_native_vpl(
             }
         }
         if encoded
-            .blocking_send(pack_native_packet(cfg.codec, au, pose, requested, prepack.as_ref()))
+            .blocking_send(pack_native_packet(
+                &mut pkt_slab,
+                cfg.codec,
+                au,
+                pose,
+                requested,
+                prepack.as_ref(),
+            ))
             .is_err()
         {
             break;
@@ -219,7 +252,7 @@ pub(super) fn encode_native_vpl(
 pub(super) fn encode_native(
     cfg: VideoEncoderConfig,
     mut raw: mpsc::Receiver<Job>,
-    encoded: mpsc::Sender<Packet>,
+    encoded: mpsc::Sender<NativePacket>,
     stop: watch::Receiver<bool>,
     eye: usize,
     dmabuf_failed: Arc<AtomicBool>,
@@ -228,6 +261,7 @@ pub(super) fn encode_native(
     use std::os::fd::AsRawFd;
     let mut encoder = crate::desktop::VrQsv::open(&cfg)?;
     let mut poses = PoseQueue::default();
+    let mut pkt_slab = BytesMut::with_capacity(super::VR_AU_SLAB_BYTES);
     let mut bound_gen: Option<u32> = None;
     let mut logged_dmabuf = false;
     // This is a blocking worker. Dropping the generation closes both channels,
@@ -333,7 +367,14 @@ pub(super) fn encode_native(
             );
         }
         if encoded
-            .blocking_send(pack_native_packet(cfg.codec, au, pose, requested, prepack.as_ref()))
+            .blocking_send(pack_native_packet(
+                &mut pkt_slab,
+                cfg.codec,
+                au,
+                pose,
+                requested,
+                prepack.as_ref(),
+            ))
             .is_err()
         {
             break;

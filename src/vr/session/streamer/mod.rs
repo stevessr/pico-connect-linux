@@ -14,16 +14,13 @@ use crate::media::dynamic_packet::VideoPacketFormat;
 use crate::media::encoder::VideoEncoderConfig;
 use crate::transport::tcp::PeerSender;
 
-pub(super) use wire::{
-    EncodedStereoGate, EyePacket, FramePoseMeta, StereoWire, package_shm_eye_parts,
-    package_shm_eye_slice,
-};
+pub(super) use wire::{EncodedStereoGate, EyePacket, FramePoseMeta, StereoWire, package_shm_eye_parts};
 #[cfg(test)]
 pub(super) use direct::read_exact_into_bytes_mut;
 #[cfg(test)]
 pub(super) use fallback::{fallback_rate_due, render_vr_horizon_frame};
 #[cfg(test)]
-pub(super) use wire::{DriverOrder, package_shm_eye};
+pub(super) use wire::{DriverOrder, package_shm_eye, package_shm_eye_slice};
 
 /// Spawn synchronized dual-eye VR streaming (`left_eye` + `right_eye`):
 /// - Primary path: zero-copy Vulkan->CUDA->NVENC inside `driver_pico_linux.so` streaming compressed

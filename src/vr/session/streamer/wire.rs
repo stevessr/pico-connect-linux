@@ -1,6 +1,8 @@
 use std::time::{Duration, Instant};
 
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::Bytes;
+#[cfg(test)]
+use bytes::{BufMut, BytesMut};
 
 use super::super::hub::VrTrackingHub;
 use super::super::types::sdk_1067_pose_timestamp;
@@ -312,6 +314,7 @@ pub(in crate::vr::session) fn package_shm_eye_parts(
     EyePacket::with_prefix(shm_eye_header_prefix(package_type, hub, meta, t_ms), au)
 }
 
+#[cfg(test)]
 pub(in crate::vr::session) fn package_shm_eye_slice(
     package_type: VideoPacketFormat,
     hub: &VrTrackingHub,

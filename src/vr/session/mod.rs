@@ -24,10 +24,7 @@ pub use types::{
 };
 
 // Re-export internal items expected by `crate::vr::session::shm_encoder` via `super::`.
-use streamer::{
-    EncodedStereoGate, EyePacket, FramePoseMeta, StereoWire, package_shm_eye_parts,
-    package_shm_eye_slice,
-};
+use streamer::{EncodedStereoGate, EyePacket, FramePoseMeta, StereoWire, package_shm_eye_parts};
 use types::now_ms;
 
 #[cfg(test)]

@@ -8,11 +8,11 @@ mod tests;
 
 pub(super) use pipeline::spawn;
 #[cfg(test)]
-use native::PoseQueue;
+use native::{PoseQueue, pack_native_packet};
 #[cfg(test)]
-use pipeline::{Progress, Worker, drain_to_newest_pair, run, start};
+use pipeline::{OutputRx, Progress, Worker, drain_to_newest_pair, run, start};
 
-use super::FramePoseMeta;
+use super::{EyePacket, FramePoseMeta};
 use crate::{
     media::encoder::{EncoderBackend, VideoEncoderConfig, annexb_is_keyframe, is_vr_keyframe_au},
     proto::ps_rpc::video_codec_config::VideoCodecType,
@@ -125,9 +125,12 @@ pub(super) enum RawEyeFrame {
     },
 }
 
+pub(super) const VR_AU_SLAB_BYTES: usize = 256 * 1024;
+
 type Raw = (RawEyeFrame, FramePoseMeta);
 type Job = (RawEyeFrame, (FramePoseMeta, bool));
-type Packet = (Bytes, Option<(FramePoseMeta, bool)>);
+type NativePacket = (EyePacket, Option<(FramePoseMeta, bool)>);
+type FfmpegPacket = (Bytes, Option<(FramePoseMeta, bool)>);
 
 // An unreturning VA call cannot safely be cancelled. Do not turn repeated
 // reconnects into an unbounded number of driver threads or block Tokio shutdown.

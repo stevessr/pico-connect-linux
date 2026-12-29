@@ -3,7 +3,8 @@ use super::super::{
     package_shm_eye_parts,
 };
 use super::{
-    Backend, Job, NATIVE_SLOTS, Packet, Raw, RawEyeFrame, ShmEyeBuffer, is_vr_encoded_keyframe,
+    Backend, FfmpegPacket, Job, NATIVE_SLOTS, NativePacket, Raw, RawEyeFrame, ShmEyeBuffer,
+    is_vr_encoded_keyframe,
 };
 use crate::{
     media::{
@@ -13,7 +14,6 @@ use crate::{
     proto::ps_rpc::video_codec_config::VideoCodecType,
     transport::tcp::PeerSender,
 };
-use bytes::Bytes;
 use std::{
     sync::{
         Arc,
@@ -25,11 +25,35 @@ use tokio::sync::{mpsc, watch};
 
 const STALL: Duration = Duration::from_millis(1500);
 
+pub(super) enum OutputRx {
+    Native(mpsc::Receiver<NativePacket>),
+    Ffmpeg(mpsc::Receiver<FfmpegPacket>),
+}
+
+impl OutputRx {
+    pub(super) async fn recv(&mut self) -> Option<NativePacket> {
+        match self {
+            Self::Native(rx) => rx.recv().await,
+            Self::Ffmpeg(rx) => rx
+                .recv()
+                .await
+                .map(|(au, meta)| (EyePacket::unprefixed(au), meta)),
+        }
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        match self {
+            Self::Native(rx) => rx.is_closed(),
+            Self::Ffmpeg(rx) => rx.is_closed(),
+        }
+    }
+}
+
 pub(super) struct Worker {
     pub(super) input: mpsc::Sender<Job>,
-    pub(super) output: mpsc::Receiver<Packet>,
+    pub(super) output: OutputRx,
     pub(super) done: Option<tokio::sync::oneshot::Receiver<()>>,
-    /// True when the worker packaged native AU slices directly into wire `Bytes`
+    /// True when the worker packaged native AU slices directly into `EyePacket`s
     /// and stored `is_keyframe` in the packet metadata flag.
     pub(super) prepackaged: bool,
 }
@@ -86,8 +110,9 @@ pub(super) fn start(
     prepack: Option<(VideoPacketFormat, Arc<VrTrackingHub>)>,
 ) -> Worker {
     let (input, raw) = mpsc::channel(1);
-    let (encoded, output) = mpsc::channel(8);
     let mut cfg = cfg.clone();
+    #[allow(unused_mut)]
+    let mut output_rx: Option<OutputRx> = None;
     #[allow(unused_mut)]
     let mut done = None;
     #[allow(unused_mut)]
@@ -95,6 +120,8 @@ pub(super) fn start(
     if backend == Backend::Native {
         #[cfg(native_qsv)]
         if let Ok(slot) = NATIVE_SLOTS.try_acquire() {
+            let (encoded, output) = mpsc::channel::<NativePacket>(8);
+            output_rx = Some(OutputRx::Native(output));
             prepackaged = prepack.is_some();
             let (finished, wait) = tokio::sync::oneshot::channel();
             done = Some(wait);
@@ -123,6 +150,8 @@ pub(super) fn start(
     } else if backend == Backend::NativeVpl {
         #[cfg(native_vpl)]
         if let Ok(slot) = NATIVE_SLOTS.try_acquire() {
+            let (encoded, output) = mpsc::channel::<NativePacket>(8);
+            output_rx = Some(OutputRx::Native(output));
             prepackaged = prepack.is_some();
             let (finished, wait) = tokio::sync::oneshot::channel();
             done = Some(wait);
@@ -152,6 +181,8 @@ pub(super) fn start(
     } else if backend == Backend::NativeSvtHevc {
         #[cfg(native_svt_hevc)]
         if let Ok(slot) = NATIVE_SLOTS.try_acquire() {
+            let (encoded, output) = mpsc::channel::<NativePacket>(8);
+            output_rx = Some(OutputRx::Native(output));
             prepackaged = prepack.is_some();
             let (finished, wait) = tokio::sync::oneshot::channel();
             done = Some(wait);
@@ -176,6 +207,8 @@ pub(super) fn start(
             cfg.backend = EncoderBackend::Software;
             cfg.device = None;
         }
+        let (encoded, output) = mpsc::channel::<FfmpegPacket>(8);
+        output_rx = Some(OutputRx::Ffmpeg(output));
         let (ff_tx, ff_rx) = mpsc::channel::<(ShmEyeBuffer, (FramePoseMeta, bool))>(1);
         tokio::spawn(async move {
             let mut raw = raw;
@@ -196,7 +229,7 @@ pub(super) fn start(
     }
     Worker {
         input,
-        output,
+        output: output_rx.unwrap_or_else(|| OutputRx::Native(mpsc::channel(1).1)),
         done,
         prepackaged,
     }
@@ -265,10 +298,10 @@ pub(in super::super) fn spawn(
         },
         move |channels, pair, joint, already_packaged| {
             let [left, right] = if already_packaged {
-                pair.map(|(wire, _)| EyePacket::unprefixed(wire))
+                pair.map(|(pkt, _)| pkt)
             } else {
                 let now = now_ms();
-                pair.map(|(au, meta)| package_shm_eye_parts(format, &hub, meta, au, now))
+                pair.map(|(pkt, meta)| package_shm_eye_parts(format, &hub, meta, pkt.payload, now))
             };
             let mut output = wire.lock().unwrap();
             if *session_stop.borrow()
@@ -329,7 +362,7 @@ pub(super) async fn run(
     dmabuf_stop: watch::Sender<bool>,
     mut launch: impl FnMut(Backend, &VideoEncoderConfig, watch::Receiver<bool>, watch::Receiver<u32>, usize, Arc<AtomicBool>) -> Worker,
     mut retire: impl FnMut([u8; 2]),
-    mut queue: impl FnMut([u8; 2], [(Bytes, FramePoseMeta); 2], bool, bool) -> bool,
+    mut queue: impl FnMut([u8; 2], [(EyePacket, FramePoseMeta); 2], bool, bool) -> bool,
 ) {
     let read_channels = || channels.each_ref().map(|c| c.load(Ordering::Acquire));
     let mut native_shm_retried = false;
@@ -447,7 +480,10 @@ pub(super) async fn run(
             let already_packaged = l_kf.is_some() && r_kf.is_some();
             let joint = match (l_kf, r_kf) {
                 (Some(lk), Some(rk)) => lk && rk,
-                _ => is_vr_encoded_keyframe(cfg.codec, &la) && is_vr_encoded_keyframe(cfg.codec, &ra),
+                _ => {
+                    is_vr_encoded_keyframe(cfg.codec, &la.payload)
+                        && is_vr_encoded_keyframe(cfg.codec, &ra.payload)
+                }
             };
             if gate.admit(lc, rc, joint)
                 && rc == read_channels()
