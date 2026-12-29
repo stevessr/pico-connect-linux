@@ -42,6 +42,12 @@ pub(super) struct PoseArrival {
     pub(super) monotonic: Instant,
 }
 
+#[derive(Default)]
+struct IpcScratch {
+    state: VrTrackingState,
+    buf: Vec<u8>,
+}
+
 /// Shared VR tracking hub receiving 6DoF poses, controller inputs, face tracking & eye tracking.
 pub struct VrTrackingHub {
     pub(super) state: RwLock<VrTrackingState>,
@@ -50,6 +56,7 @@ pub struct VrTrackingHub {
     pub(super) ipc_tx: broadcast::Sender<bytes::Bytes>,
     #[cfg(not(test))]
     ipc_tx: broadcast::Sender<bytes::Bytes>,
+    ipc_scratch: std::sync::Mutex<IpcScratch>,
     pub(super) encoded_receiver: std::sync::Mutex<Option<EncodedReceiver>>,
     osc_tx: mpsc::Sender<()>,
     osc_stop_tx: watch::Sender<bool>,
@@ -117,6 +124,7 @@ impl VrTrackingHub {
             state: RwLock::new(VrTrackingState::default()),
             revision: AtomicU64::new(1),
             ipc_tx,
+            ipc_scratch: Default::default(),
             encoded_receiver: Default::default(),
             osc_tx,
             osc_stop_tx,
@@ -390,10 +398,16 @@ impl VrTrackingHub {
 
     pub(super) fn broadcast_ipc(&self) {
         if self.ipc_tx.receiver_count() > 0 {
-            let mut buf = Vec::with_capacity(4096);
-            if serde_json::to_writer(&mut buf, &self.snapshot()).is_ok() {
+            let mut scratch = self.ipc_scratch.lock().unwrap();
+            let IpcScratch { state, buf } = &mut *scratch;
+            self.snapshot_into_at(Instant::now(), state);
+            buf.clear();
+            if buf.capacity() < 4096 {
+                buf.reserve(4096);
+            }
+            if serde_json::to_writer(&mut *buf, state).is_ok() {
                 buf.push(b'\n');
-                let _ = self.ipc_tx.send(bytes::Bytes::from(buf));
+                let _ = self.ipc_tx.send(bytes::Bytes::copy_from_slice(buf));
             }
         }
     }

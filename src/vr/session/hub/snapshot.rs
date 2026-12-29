@@ -16,6 +16,123 @@ impl VrTrackingHub {
 
     pub(crate) fn snapshot_at(&self, now: Instant) -> VrTrackingState {
         let mut snap = self.state.read().unwrap().clone();
+        finalize_snapshot(&mut snap, now);
+        snap
+    }
+
+    /// Fill `out` with a finalized snapshot while reusing its heap buffers (`Vec` / `String`
+    /// capacities) to avoid per-broadcast allocations on the IPC push path.
+    pub(super) fn snapshot_into_at(&self, now: Instant, out: &mut VrTrackingState) {
+        {
+            let src = self.state.read().unwrap();
+            copy_tracking_state(out, &src);
+        }
+        finalize_snapshot(out, now);
+    }
+}
+
+fn copy_tracking_state(dst: &mut VrTrackingState, src: &VrTrackingState) {
+    let VrTrackingState {
+        hmd,
+        left_controller_pose,
+        right_controller_pose,
+        left_controller,
+        right_controller,
+        left_fov,
+        right_fov,
+        eye_to_head_valid,
+        left_eye_pos,
+        left_eye_rot,
+        right_eye_pos,
+        right_eye_rot,
+        ipd,
+        refresh_rate,
+        render_eye_width,
+        render_eye_height,
+        dp_mode,
+        dp_rotation,
+        enc_codec,
+        enc_bitrate_kbps,
+        enc_force_idr_seq,
+        enc_aadt_mode,
+        dp_relink_seq,
+        hmd_battery_percent,
+        clock_offset_us,
+        face,
+        eye,
+        hand_tracking_active,
+        left_hand,
+        right_hand,
+        body_tracking,
+        motion_trackers,
+        tracking_origin,
+        local_space_height,
+        hmd_adjustment,
+        left_ctrl_adjustment,
+        right_ctrl_adjustment,
+        space_calibration,
+    } = src;
+    dst.hmd = *hmd;
+    dst.left_controller_pose = *left_controller_pose;
+    dst.right_controller_pose = *right_controller_pose;
+    dst.left_controller = *left_controller;
+    dst.right_controller = *right_controller;
+    dst.left_fov = *left_fov;
+    dst.right_fov = *right_fov;
+    dst.eye_to_head_valid = *eye_to_head_valid;
+    dst.left_eye_pos = *left_eye_pos;
+    dst.left_eye_rot = *left_eye_rot;
+    dst.right_eye_pos = *right_eye_pos;
+    dst.right_eye_rot = *right_eye_rot;
+    dst.ipd = *ipd;
+    dst.refresh_rate = *refresh_rate;
+    dst.render_eye_width = *render_eye_width;
+    dst.render_eye_height = *render_eye_height;
+    dst.dp_mode = *dp_mode;
+    dst.dp_rotation = *dp_rotation;
+    dst.enc_codec = *enc_codec;
+    dst.enc_bitrate_kbps = *enc_bitrate_kbps;
+    dst.enc_force_idr_seq = *enc_force_idr_seq;
+    dst.enc_aadt_mode = *enc_aadt_mode;
+    dst.dp_relink_seq = *dp_relink_seq;
+    dst.hmd_battery_percent = *hmd_battery_percent;
+    dst.clock_offset_us = *clock_offset_us;
+    dst.face.copy_from(face);
+    dst.eye = *eye;
+    dst.hand_tracking_active = *hand_tracking_active;
+    dst.left_hand = left_hand.clone();
+    dst.right_hand = right_hand.clone();
+    dst.body_tracking.active = body_tracking.active;
+    dst.body_tracking.calibrated = body_tracking.calibrated;
+    dst.body_tracking.motion_tracker_mode = body_tracking.motion_tracker_mode;
+    dst.body_tracking.tracking_state_code = body_tracking.tracking_state_code;
+    dst.body_tracking.tracking_status_code = body_tracking.tracking_status_code;
+    dst.body_tracking
+        .connected_tracker_ids
+        .clone_from(&body_tracking.connected_tracker_ids);
+    dst.body_tracking
+        .connected_tracker_sns
+        .clone_from(&body_tracking.connected_tracker_sns);
+    dst.body_tracking.enabled_tracker_mask = body_tracking.enabled_tracker_mask;
+    dst.body_tracking.last_updated = body_tracking.last_updated;
+    dst.body_tracking.joints = body_tracking.joints;
+    dst.motion_trackers.roles = motion_trackers.roles;
+    dst.motion_trackers
+        .connected
+        .clone_from(&motion_trackers.connected);
+    dst.motion_trackers.poses.clone_from(&motion_trackers.poses);
+    dst.motion_trackers
+        .updated
+        .clone_from(&motion_trackers.updated);
+    dst.tracking_origin = *tracking_origin;
+    dst.local_space_height = *local_space_height;
+    dst.hmd_adjustment = *hmd_adjustment;
+    dst.left_ctrl_adjustment = *left_ctrl_adjustment;
+    dst.right_ctrl_adjustment = *right_ctrl_adjustment;
+    dst.space_calibration = *space_calibration;
+}
+
+fn finalize_snapshot(snap: &mut VrTrackingState, now: Instant) {
         if snap.left_controller_pose.expire_if_stale(now) {
             snap.left_controller.clear_inputs();
         }
@@ -111,9 +228,9 @@ impl VrTrackingHub {
                 }
             }
         }
-        snap
-    }
+}
 
+impl VrTrackingHub {
     /// Build `BridgeTrackingPacket` directly under the read lock without cloning `VrTrackingState`.
     pub fn build_bridge_packet(&self) -> BridgeTrackingPacket {
         self.build_bridge_packet_at(Instant::now())
