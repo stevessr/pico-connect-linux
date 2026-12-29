@@ -690,7 +690,7 @@ static int encode_direct_dmabuf(PicoVkVideo *s, unsigned num_planes,
     s->vk_frame->pict_type = idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     CHECK_AV(avcodec_send_frame(s->codec, s->vk_frame));
     av_frame_unref(s->cached);
-    s->cached = av_frame_clone(s->vk_frame);
+    CHECK_AV(av_frame_ref(s->cached, s->vk_frame));
     av_frame_unref(s->vk_frame);
 
     av_packet_unref(s->packet);
@@ -729,7 +729,8 @@ PicoVkVideo *pico_vkvideo_open(const char *drm_node, unsigned w, unsigned h, uns
     s->drm_frame = av_frame_alloc();
     s->vk_in_frame = av_frame_alloc();
     s->vk_frame = av_frame_alloc();
-    REQUIRE(s->packet && s->drm_frame && s->vk_in_frame && s->vk_frame);
+    s->cached = av_frame_alloc();
+    REQUIRE(s->packet && s->drm_frame && s->vk_in_frame && s->vk_frame && s->cached);
 
     const char *dev = (drm_node && drm_node[0]) ? drm_node : NULL;
     // Derive Vulkan device from the requested DRM render node so we land on the exact GPU.

@@ -246,7 +246,7 @@ int pico_vkvideo_encode_dmabuf(PicoVkVideo *s, unsigned num_planes,
     s->vk_frame->pict_type = idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     CHECK_AV(avcodec_send_frame(s->codec, s->vk_frame));
     av_frame_unref(s->cached);
-    s->cached = av_frame_clone(s->vk_frame);
+    CHECK_AV(av_frame_ref(s->cached, s->vk_frame));
     av_frame_unref(s->vk_frame);
 
     av_packet_unref(s->packet);
@@ -318,7 +318,7 @@ size_t pico_vkvideo_get_modifiers(const PicoVkVideo *s, uint32_t drm_fourcc,
 
 int pico_vkvideo_repeat_cached(PicoVkVideo *s, int idr,
                                const uint8_t **data, int64_t *pts, char *error) {
-    REQUIRE(s && s->codec && s->cached);
+    REQUIRE(s && s->codec && s->cached && s->cached->buf[0]);
     s->cached->pts = s->pts++;
     s->cached->pict_type = idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     CHECK_AV(avcodec_send_frame(s->codec, s->cached));
