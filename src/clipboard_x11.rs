@@ -3,7 +3,8 @@
 use crate::clipboard::{MAX_BYTES, Payload, choose, from_parts};
 use anyhow::{Result, ensure};
 use std::{
-    sync::{Arc, Weak, mpsc},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd},
+    sync::{Arc, Mutex, Weak},
     thread,
     time::{Duration, Instant},
 };
@@ -15,8 +16,35 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-const POLL: Duration = Duration::from_millis(2);
 const TIMEOUT: Duration = Duration::from_millis(800);
+
+fn poll_fds(fds: &mut [libc::pollfd], timeout_ms: i32) -> std::io::Result<i32> {
+    loop {
+        // SAFETY: `fds` is a valid mutable slice of `pollfd` structs.
+        let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
+        if rc >= 0 {
+            return Ok(rc);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+fn new_wake_eventfd() -> Result<Arc<OwnedFd>> {
+    // SAFETY: creating a non-blocking close-on-exec eventfd.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    ensure!(fd >= 0, "eventfd failed: {}", std::io::Error::last_os_error());
+    // SAFETY: `fd` is freshly created and uniquely owned.
+    Ok(Arc::new(unsafe { OwnedFd::from_raw_fd(fd) }))
+}
+
+fn signal_wake_eventfd(fd: &OwnedFd) {
+    let val: u64 = 1;
+    // SAFETY: `fd` is a valid non-blocking eventfd and `val` is 8 bytes.
+    let _ = unsafe { libc::write(fd.as_raw_fd(), (&val as *const u64).cast(), 8) };
+}
 
 struct Endpoint {
     conn: RustConnection,
@@ -64,12 +92,23 @@ impl Endpoint {
     }
 
     fn next(&self, deadline: Instant) -> Result<Event> {
+        let fd = self.conn.stream().as_raw_fd();
         loop {
-            ensure!(Instant::now() < deadline, "X11 clipboard timeout");
             if let Some(event) = self.conn.poll_for_event()? {
                 return Ok(event);
             }
-            thread::sleep(POLL);
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+                .ok_or_else(|| anyhow::anyhow!("X11 clipboard timeout"))?;
+            let timeout_ms = rem.as_millis().clamp(1, i32::MAX as u128) as i32;
+            let mut pfd = [libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            }];
+            let rc = poll_fds(&mut pfd, timeout_ms)?;
+            ensure!(rc > 0, "X11 clipboard timeout");
         }
     }
 
@@ -239,7 +278,7 @@ impl Endpoint {
         self,
         value: Arc<Payload>,
         formats: Vec<(Atom, bool)>,
-        stop: mpsc::Receiver<()>,
+        stop_fd: Arc<OwnedFd>,
     ) -> Result<()> {
         let offers: Vec<_> = formats
             .into_iter()
@@ -254,7 +293,9 @@ impl Endpoint {
                 )
             })
             .collect();
-        while stop.try_recv() == Err(mpsc::TryRecvError::Empty) {
+        let x11_fd = self.conn.stream().as_raw_fd();
+        let wake_fd = stop_fd.as_raw_fd();
+        loop {
             match self.conn.poll_for_event()? {
                 Some(Event::SelectionClear(_)) => break,
                 Some(Event::SelectionRequest(ev))
@@ -265,9 +306,23 @@ impl Endpoint {
                 }
                 Some(_) => (),
                 None => {
-                    if stop.recv_timeout(Duration::from_millis(10))
-                        != Err(mpsc::RecvTimeoutError::Timeout)
-                    {
+                    let mut pfds = [
+                        libc::pollfd {
+                            fd: x11_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                        libc::pollfd {
+                            fd: wake_fd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        },
+                    ];
+                    let _ = poll_fds(&mut pfds, -1)?;
+                    if (pfds[1].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
+                        break;
+                    }
+                    if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
                         break;
                     }
                 }
@@ -280,13 +335,13 @@ impl Endpoint {
 struct Owner {
     window: Window,
     value: Weak<Payload>,
-    stop: mpsc::SyncSender<()>,
+    stop_fd: Arc<OwnedFd>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Drop for Owner {
     fn drop(&mut self) {
-        let _ = self.stop.send(());
+        signal_wake_eventfd(&self.stop_fd);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -324,7 +379,7 @@ impl Watcher {
             .check()?;
         Ok(Self {
             monitor,
-            clipboard: X11(None),
+            clipboard: X11::new(),
             current: None,
         })
     }
@@ -349,30 +404,60 @@ impl Watcher {
     }
 }
 
-pub(crate) struct X11(Option<Owner>);
+pub(crate) struct X11 {
+    owner: Option<Owner>,
+    reader: Mutex<Option<Endpoint>>,
+}
 
 impl X11 {
+    fn new() -> Self {
+        Self {
+            owner: None,
+            reader: Mutex::new(None),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn open() -> Result<Self> {
-        Endpoint::open()?;
-        Ok(Self(None))
+        let ep = Endpoint::open()?;
+        Ok(Self {
+            owner: None,
+            reader: Mutex::new(Some(ep)),
+        })
     }
 
     pub(crate) fn read(&self) -> Result<Option<Payload>> {
-        // A fresh request window isolates stale notifications after timeouts.
-        let endpoint = Endpoint::open()?;
-        let owner = endpoint.owner()?;
+        let mut reader = self.reader.lock().unwrap();
+        if reader.is_none() {
+            *reader = Some(Endpoint::open()?);
+        }
+        let endpoint = reader.as_ref().unwrap();
+        let owner = match endpoint.owner() {
+            Ok(o) => o,
+            Err(e) => {
+                *reader = None;
+                return Err(e);
+            }
+        };
         if owner == NONE {
             return Ok(None);
         }
         // Avoid re-encoding our own JPEG as PNG and echoing it to the peer.
-        if let Some(ours) = &self.0
+        if let Some(ours) = &self.owner
             && ours.window == owner
             && let Some(value) = ours.value.upgrade()
         {
             return Ok(Some((*value).clone()));
         }
-        endpoint.read(owner)
+        // Drain stale queued notifications only when an earlier read failed; on
+        // error/timeout, drop the cached connection so stale events stay isolated.
+        match endpoint.read(owner) {
+            Ok(payload) => Ok(payload),
+            Err(e) => {
+                *reader = None;
+                Err(e)
+            }
+        }
     }
 
     pub(crate) fn write(&mut self, value: &Payload) -> Result<()> {
@@ -405,19 +490,20 @@ impl X11 {
             .set_selection_owner(endpoint.window, endpoint.selection, CURRENT_TIME)?
             .check()?;
         ensure!(endpoint.owner()? == endpoint.window);
-        let (stop, rx) = mpsc::sync_channel(1);
+        let stop_fd = new_wake_eventfd()?;
+        let stop_fd_thread = Arc::clone(&stop_fd);
         let window = endpoint.window;
         let value = Arc::new(value.clone());
         let cached = Arc::downgrade(&value);
         let thread = thread::Builder::new()
             .name("clipboard-x11".into())
             .spawn(move || {
-                let _ = endpoint.serve(value, formats, rx);
+                let _ = endpoint.serve(value, formats, stop_fd_thread);
             })?;
-        self.0 = Some(Owner {
+        self.owner = Some(Owner {
             window,
             value: cached,
-            stop,
+            stop_fd,
             thread: Some(thread),
         });
         Ok(())

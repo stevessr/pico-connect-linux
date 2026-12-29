@@ -225,6 +225,48 @@ pub fn encode_notify_event_message_into<M: Message>(
     slab.split().freeze()
 }
 
+pub fn encode_request_proto_into<M: Message>(
+    slab: &mut BytesMut,
+    cmd_id: u32,
+    request_id: u32,
+    msg: &M,
+) -> Bytes {
+    let msg_len = msg.encoded_len();
+    let total = 1
+        + if cmd_id != 0 {
+            prost::encoding::uint32::encoded_len(1, &cmd_id)
+        } else {
+            0
+        }
+        + if request_id != 0 {
+            prost::encoding::uint32::encoded_len(2, &request_id)
+        } else {
+            0
+        }
+        + len_delimited_len(3, msg_len);
+    let write_to = |out: &mut BytesMut| {
+        out.put_u8(0x30);
+        if cmd_id != 0 {
+            prost::encoding::uint32::encode(1, &cmd_id, out);
+        }
+        if request_id != 0 {
+            prost::encoding::uint32::encode(2, &request_id, out);
+        }
+        write_message_field(3, msg, msg_len, out);
+    };
+    if total > RPC_TX_SLAB_BYTES {
+        let mut out = BytesMut::with_capacity(total);
+        write_to(&mut out);
+        return out.freeze();
+    }
+    slab.clear();
+    if slab.capacity() < total {
+        slab.reserve(RPC_TX_SLAB_BYTES);
+    }
+    write_to(slab);
+    slab.split().freeze()
+}
+
 pub fn encode_request_proto<M: Message>(cmd_id: u32, request_id: u32, msg: &M) -> Bytes {
     let msg_len = msg.encoded_len();
     let total = 1
@@ -263,6 +305,48 @@ pub fn encode_response(request_id: u32, error_code: i32, body: Vec<u8>) -> Bytes
     out.freeze()
 }
 
+pub fn encode_response_proto_into<M: Message>(
+    slab: &mut BytesMut,
+    request_id: u32,
+    error_code: i32,
+    msg: &M,
+) -> Bytes {
+    let msg_len = msg.encoded_len();
+    let total = 1
+        + if request_id != 0 {
+            prost::encoding::uint32::encoded_len(1, &request_id)
+        } else {
+            0
+        }
+        + if error_code != 0 {
+            prost::encoding::int32::encoded_len(2, &error_code)
+        } else {
+            0
+        }
+        + len_delimited_len(3, msg_len);
+    let write_to = |out: &mut BytesMut| {
+        out.put_u8(0x40);
+        if request_id != 0 {
+            prost::encoding::uint32::encode(1, &request_id, out);
+        }
+        if error_code != 0 {
+            prost::encoding::int32::encode(2, &error_code, out);
+        }
+        write_message_field(3, msg, msg_len, out);
+    };
+    if total > RPC_TX_SLAB_BYTES {
+        let mut out = BytesMut::with_capacity(total);
+        write_to(&mut out);
+        return out.freeze();
+    }
+    slab.clear();
+    if slab.capacity() < total {
+        slab.reserve(RPC_TX_SLAB_BYTES);
+    }
+    write_to(slab);
+    slab.split().freeze()
+}
+
 pub fn encode_response_proto<M: Message>(request_id: u32, error_code: i32, msg: &M) -> Bytes {
     let msg_len = msg.encoded_len();
     let total = 1
@@ -287,6 +371,55 @@ pub fn encode_response_proto<M: Message>(request_id: u32, error_code: i32, msg: 
     }
     write_message_field(3, msg, msg_len, &mut out);
     out.freeze()
+}
+
+/// Encode a `0x40` response wrapping a proto3 `ps_rpc::EventMessage` using a reusable TX slab.
+pub fn encode_response_event_message_into<M: Message>(
+    slab: &mut BytesMut,
+    request_id: u32,
+    error_code: i32,
+    event_type: &str,
+    msg: &M,
+) -> Bytes {
+    let msg_len = msg.encoded_len();
+    let em_len = event_message_len(event_type, msg_len);
+    let total = 1
+        + if request_id != 0 {
+            prost::encoding::uint32::encoded_len(1, &request_id)
+        } else {
+            0
+        }
+        + if error_code != 0 {
+            prost::encoding::int32::encoded_len(2, &error_code)
+        } else {
+            0
+        }
+        + len_delimited_len(3, em_len);
+    let write_to = |out: &mut BytesMut| {
+        out.put_u8(0x40);
+        if request_id != 0 {
+            prost::encoding::uint32::encode(1, &request_id, out);
+        }
+        if error_code != 0 {
+            prost::encoding::int32::encode(2, &error_code, out);
+        }
+        if em_len != 0 {
+            prost::encoding::encode_key(3, prost::encoding::WireType::LengthDelimited, out);
+            prost::encoding::encode_varint(em_len as u64, out);
+            write_event_message_fields(event_type, msg, msg_len, out);
+        }
+    };
+    if total > RPC_TX_SLAB_BYTES {
+        let mut out = BytesMut::with_capacity(total);
+        write_to(&mut out);
+        return out.freeze();
+    }
+    slab.clear();
+    if slab.capacity() < total {
+        slab.reserve(RPC_TX_SLAB_BYTES);
+    }
+    write_to(slab);
+    slab.split().freeze()
 }
 
 /// Encode a `0x40` response wrapping a proto3 `ps_rpc::EventMessage` in one allocation.
@@ -782,5 +915,12 @@ mod tests {
         let b_big_n = encode_notify_event_message_into(&mut slab, 0x00C9, "ps_rpc.Result", &big);
         assert_eq!(b_big_n, encode_notify_event_message(0x00C9, "ps_rpc.Result", &big));
         assert_eq!(slab.capacity(), cap_before);
+
+        let r1 = encode_request_proto_into(&mut slab, 0x12, 7, &small);
+        assert_eq!(r1, encode_request_proto(0x12, 7, &small));
+        let p1 = encode_response_proto_into(&mut slab, 7, -3, &small);
+        assert_eq!(p1, encode_response_proto(7, -3, &small));
+        let e1 = encode_response_event_message_into(&mut slab, 7, 0, "ps_rpc.Result", &small);
+        assert_eq!(e1, encode_response_event_message(7, 0, "ps_rpc.Result", &small));
     }
 }
