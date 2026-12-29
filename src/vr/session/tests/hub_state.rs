@@ -222,3 +222,27 @@ fn broadcast_ipc_emits_shared_newline_terminated_bytes() {
     let parsed: serde_json::Value = serde_json::from_slice(&b1[..b1.len() - 1]).unwrap();
     assert!(parsed.get("hmd").is_some());
 }
+
+#[tokio::test]
+async fn broadcast_ipc_offloads_and_coalesces_on_background_task() {
+    let hub = VrTrackingHub::new();
+    let mut rx1 = hub.ipc_tx.subscribe();
+    let mut rx2 = hub.ipc_tx.subscribe();
+    hub.state.write().unwrap().hmd_battery_percent = 55;
+    hub.broadcast_ipc();
+    hub.state.write().unwrap().hmd_battery_percent = 77;
+    hub.broadcast_ipc();
+    let b1 = tokio::time::timeout(Duration::from_secs(2), rx1.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let b2 = tokio::time::timeout(Duration::from_secs(2), rx2.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(b1.as_ptr(), b2.as_ptr());
+    assert_eq!(b1.last(), Some(&b'\n'));
+    let parsed: serde_json::Value = serde_json::from_slice(&b1[..b1.len() - 1]).unwrap();
+    assert_eq!(parsed["hmd_battery_percent"], 77);
+    hub.shutdown();
+}

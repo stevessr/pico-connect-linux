@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
@@ -19,9 +18,10 @@ pub struct OscFaceForwarder {
     enabled: bool,
     discovery: SharedOscQueryDiscovery,
     mapper: vrcft::PicoMapper,
-    last_avatar_gen: u64,
-    /// Last value sent per address: VRCFT only sends changes.
-    last_sent: HashMap<String, vrcft::OscOut>,
+    /// `None` when emitting built-in native eyes (no OSCQuery avatar), `Some(gen)` when bound.
+    last_binding_key: Option<u64>,
+    /// Last value sent per dense parameter slot: VRCFT only sends changes.
+    last_sent: Vec<Option<vrcft::OscOut>>,
     last_full_refresh: Instant,
     /// Reusable scratch buffer for encoding one OSC message before appending to a bundle.
     msg_buf: BytesMut,
@@ -49,8 +49,8 @@ impl OscFaceForwarder {
             enabled,
             discovery,
             mapper: vrcft::PicoMapper::default(),
-            last_avatar_gen: 0,
-            last_sent: HashMap::new(),
+            last_binding_key: None,
+            last_sent: Vec::new(),
             last_full_refresh: Instant::now() - Duration::from_secs(10),
             msg_buf: BytesMut::with_capacity(256),
             bundles: Vec::with_capacity(4),
@@ -102,12 +102,15 @@ impl OscFaceForwarder {
             // Re-send everything now and then, so a restarted VRChat or a missed packet recovers.
             let mut force = now.duration_since(self.last_full_refresh) >= Duration::from_secs(2);
             let mut used_bundles = 0usize;
-            if let Some(binding) = &avatar_map
-                && binding.generation != self.last_avatar_gen
-            {
-                self.last_avatar_gen = binding.generation;
+            let binding_key = avatar_map.as_ref().map(|b| b.generation);
+            if binding_key != self.last_binding_key {
+                self.last_binding_key = binding_key;
                 self.last_sent.clear();
                 force = true;
+            }
+            let needed_slots = avatar_map.as_ref().map_or(2, |b| b.slot_count());
+            if self.last_sent.len() != needed_slots {
+                self.last_sent.resize(needed_slots, None);
             }
             if force {
                 self.last_full_refresh = now;
@@ -115,9 +118,11 @@ impl OscFaceForwarder {
             let last_sent = &mut self.last_sent;
             let msg_buf = &mut self.msg_buf;
             let bundles = &mut self.bundles;
-            let mut emit = |addr: &str, value: vrcft::OscOut| {
-                let existing = last_sent.get_mut(addr);
-                if !force && existing.as_ref().is_some_and(|prev| **prev == value) {
+            let mut emit = |slot: usize, addr: &str, value: vrcft::OscOut| {
+                if slot >= last_sent.len() {
+                    last_sent.resize(slot + 1, None);
+                }
+                if !force && last_sent[slot].as_ref() == Some(&value) {
                     return;
                 }
                 msg_buf.clear();
@@ -125,7 +130,9 @@ impl OscFaceForwarder {
                     vrcft::OscOut::Float(v) => encode_osc_message_f32_into(msg_buf, addr, *v),
                     vrcft::OscOut::Bool(v) => encode_osc_message_bool_into(msg_buf, addr, *v),
                     vrcft::OscOut::Floats4(v) => encode_osc_message_f32x4_into(msg_buf, addr, *v),
-                    vrcft::OscOut::Blob(v) => encode_osc_message_blob_into(msg_buf, addr, v),
+                    vrcft::OscOut::Blob(v) => {
+                        encode_osc_message_blob_into(msg_buf, addr, v.as_slice())
+                    }
                 }
                 if used_bundles == 0 {
                     if bundles.is_empty() {
@@ -148,16 +155,12 @@ impl OscFaceForwarder {
                 let cur = &mut bundles[used_bundles - 1];
                 cur.put_u32(msg_buf.len() as u32);
                 cur.put_slice(msg_buf);
-                if let Some(slot) = existing {
-                    *slot = value;
-                } else {
-                    last_sent.insert(addr.to_owned(), value);
-                }
+                last_sent[slot] = Some(value);
             };
             match &avatar_map {
-                Some(binding) => binding.evaluate_each(&data, &mut emit),
+                Some(binding) => binding.evaluate_each_indexed(&data, &mut emit),
                 // VRChat's OSCQuery has not answered yet: only its built-in eye tracking.
-                None => vrcft::native_eye_each(&data, true, true, &mut emit),
+                None => vrcft::Binding::native_eye_each_indexed(&data, true, true, 0, &mut emit),
             }
 
             for b in &self.bundles[..used_bundles] {

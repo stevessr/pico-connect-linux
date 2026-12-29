@@ -44,6 +44,7 @@ impl VrTrackingHub {
         type PoseLogSample = (i64, [f32; 4], Option<(i64, [f32; 4])>, u64);
         let mut log_sample: Option<PoseLogSample> = None;
         let mut primary_head_ts_ns = 0i64;
+        let collect_pose_stats = tracing::enabled!(tracing::Level::DEBUG);
         let mut left_ctrl_pose: Option<PoseSnapshot> = None;
         let mut right_ctrl_pose: Option<PoseSnapshot> = None;
         let mut clock_offset_us = 0i64;
@@ -95,8 +96,10 @@ impl VrTrackingHub {
                     }
                     (DeviceType::KDeviceTypeHandController, SideType::KSideLeft) => {
                         let snap = PoseSnapshot::from_proto_at(p, now);
-                        left_ctrl_pose = Some(snap);
-                        clock_offset_us = st.clock_offset_us;
+                        if collect_pose_stats {
+                            left_ctrl_pose = Some(snap);
+                            clock_offset_us = st.clock_offset_us;
+                        }
                         st.left_controller_pose = snap;
                         if !p.active {
                             st.left_controller.clear_inputs();
@@ -104,8 +107,10 @@ impl VrTrackingHub {
                     }
                     (DeviceType::KDeviceTypeHandController, SideType::KSideRight) => {
                         let snap = PoseSnapshot::from_proto_at(p, now);
-                        right_ctrl_pose = Some(snap);
-                        clock_offset_us = st.clock_offset_us;
+                        if collect_pose_stats {
+                            right_ctrl_pose = Some(snap);
+                            clock_offset_us = st.clock_offset_us;
+                        }
                         st.right_controller_pose = snap;
                         if !p.active {
                             st.right_controller.clear_inputs();
@@ -139,7 +144,8 @@ impl VrTrackingHub {
         if primary_head_ts_ns > 0 {
             self.record_pose_arrival_at(primary_head_ts_ns, now);
         }
-        if (left_ctrl_pose.is_some() || right_ctrl_pose.is_some())
+        if collect_pose_stats
+            && (left_ctrl_pose.is_some() || right_ctrl_pose.is_some())
             && let Ok(mut stats) = self.pose_stats.lock()
         {
             if let Some(ref lp) = left_ctrl_pose {

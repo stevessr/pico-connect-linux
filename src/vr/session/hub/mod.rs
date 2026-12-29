@@ -48,6 +48,13 @@ struct IpcScratch {
     buf: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
+struct OscConfig {
+    target: SocketAddr,
+    mode: VrcftOutputMode,
+    eye: crate::vr::vrcft::EyeOptions,
+}
+
 /// Shared VR tracking hub receiving 6DoF poses, controller inputs, face tracking & eye tracking.
 pub struct VrTrackingHub {
     pub(super) state: RwLock<VrTrackingState>,
@@ -57,14 +64,15 @@ pub struct VrTrackingHub {
     #[cfg(not(test))]
     ipc_tx: broadcast::Sender<bytes::Bytes>,
     ipc_scratch: std::sync::Mutex<IpcScratch>,
+    ipc_notify: Arc<Notify>,
+    ipc_bg_active: bool,
     pub(super) encoded_receiver: std::sync::Mutex<Option<EncodedReceiver>>,
     osc_tx: mpsc::Sender<()>,
     osc_stop_tx: watch::Sender<bool>,
     pub(super) bridge_notify: Arc<Notify>,
     pub(super) osc_enabled: AtomicBool,
-    pub(super) osc_target: RwLock<SocketAddr>,
-    pub(super) vrcft_mode: RwLock<VrcftOutputMode>,
-    pub(super) vrcft_eye: RwLock<crate::vr::vrcft::EyeOptions>,
+    osc_cfg: RwLock<OscConfig>,
+    osc_cfg_gen: AtomicU64,
     pub steamvr_frames_captured: AtomicU64,
     /// Controller pose diagnostics (left, right).
     pose_stats: std::sync::Mutex<[crate::vr::pose_stats::ControllerPoseStats; 2]>,
@@ -119,20 +127,26 @@ impl VrTrackingHub {
         let (osc_tx, mut osc_rx) = mpsc::channel::<()>(16);
         let (osc_stop_tx, osc_stop_rx) = watch::channel(false);
         let default_osc: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+        let rt_handle = tokio::runtime::Handle::try_current().ok();
 
         let hub = Arc::new(Self {
             state: RwLock::new(VrTrackingState::default()),
             revision: AtomicU64::new(1),
             ipc_tx,
             ipc_scratch: Default::default(),
+            ipc_notify: Arc::new(Notify::new()),
+            ipc_bg_active: rt_handle.is_some(),
             encoded_receiver: Default::default(),
             osc_tx,
             osc_stop_tx,
             bridge_notify: Arc::new(Notify::new()),
             osc_enabled: AtomicBool::new(true),
-            osc_target: RwLock::new(default_osc),
-            vrcft_mode: RwLock::new(VrcftOutputMode::VrcftStandalone),
-            vrcft_eye: RwLock::new(Default::default()),
+            osc_cfg: RwLock::new(OscConfig {
+                target: default_osc,
+                mode: VrcftOutputMode::VrcftStandalone,
+                eye: Default::default(),
+            }),
+            osc_cfg_gen: AtomicU64::new(1),
             steamvr_frames_captured: AtomicU64::new(0),
             pose_stats: Default::default(),
             pose_arrivals: std::sync::Mutex::new(std::collections::VecDeque::with_capacity(256)),
@@ -148,15 +162,19 @@ impl VrTrackingHub {
         });
 
         // Background VRCFT / OSC forwarder + bidirectional OSCQuery mDNS discovery
-        let hub_weak = Arc::downgrade(&hub);
-        let osc_refresh = Arc::clone(&hub.osc_refresh);
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        // and coalescing JSON IPC broadcaster (offloading ~10 KB JSON serialization from
+        // PeerSession's packet receive hot path).
+        if let Some(rt) = rt_handle {
+            let hub_weak = Arc::downgrade(&hub);
+            let osc_refresh = Arc::clone(&hub.osc_refresh);
             let mut fwd_stop = osc_stop_rx.clone();
+            let ipc_stop_rx = osc_stop_rx.clone();
             rt.spawn(async move {
                 let discovery = Arc::new(RwLock::new(OscQueryDiscoveryState::default()));
                 spawn_vrcft_oscquery_service(osc_stop_rx, Arc::clone(&discovery), osc_refresh);
                 let mut fwd = OscFaceForwarder::new(default_osc, true, discovery);
                 let mut face = crate::vr::face_tracking::FaceTrackingSnapshot::default();
+                let mut last_cfg_gen = 0u64;
                 loop {
                     tokio::select! {
                         res = fwd_stop.changed() => {
@@ -168,23 +186,53 @@ impl VrTrackingHub {
                             if msg.is_none() {
                                 break;
                             }
+                            // Coalesce bursty face + eye wakeups before snapshotting and sending.
+                            while osc_rx.try_recv().is_ok() {}
                             let Some(h) = hub_weak.upgrade() else {
                                 break;
                             };
-                            let enabled = h.osc_enabled.load(Ordering::Relaxed);
+                            let enabled = h.osc_enabled.load(Ordering::Acquire);
                             fwd.set_enabled(enabled);
                             if !enabled {
                                 continue;
                             }
-                            fwd.set_target(*h.osc_target.read().unwrap());
-                            fwd.set_mode(*h.vrcft_mode.read().unwrap());
-                            fwd.set_eye_options(*h.vrcft_eye.read().unwrap());
+                            let cfg_gen = h.osc_cfg_gen.load(Ordering::Acquire);
+                            if cfg_gen != last_cfg_gen {
+                                let cfg = *h.osc_cfg.read().unwrap();
+                                fwd.set_target(cfg.target);
+                                fwd.set_mode(cfg.mode);
+                                fwd.set_eye_options(cfg.eye);
+                                last_cfg_gen = cfg_gen;
+                            }
                             let eye = {
                                 let st = h.state.read().unwrap();
                                 face.copy_from(&st.face);
                                 st.eye
                             };
                             fwd.send_face_and_eye(&face, &eye).await;
+                        }
+                    }
+                }
+            });
+
+            let ipc_hub_weak = Arc::downgrade(&hub);
+            let ipc_notify = Arc::clone(&hub.ipc_notify);
+            let mut ipc_stop = ipc_stop_rx;
+            rt.spawn(async move {
+                loop {
+                    tokio::select! {
+                        res = ipc_stop.changed() => {
+                            if res.is_err() || *ipc_stop.borrow() {
+                                break;
+                            }
+                        }
+                        _ = ipc_notify.notified() => {
+                            let Some(h) = ipc_hub_weak.upgrade() else {
+                                break;
+                            };
+                            if h.ipc_tx.receiver_count() > 0 {
+                                h.flush_ipc_now();
+                            }
                         }
                     }
                 }
@@ -315,16 +363,19 @@ impl VrTrackingHub {
     }
 
     pub fn set_osc_config(&self, enabled: bool, target: SocketAddr) {
-        self.osc_enabled.store(enabled, Ordering::Relaxed);
-        *self.osc_target.write().unwrap() = target;
+        self.osc_cfg.write().unwrap().target = target;
+        self.osc_cfg_gen.fetch_add(1, Ordering::Release);
+        self.osc_enabled.store(enabled, Ordering::Release);
     }
 
     pub fn set_vrcft_eye_options(&self, options: crate::vr::vrcft::EyeOptions) {
-        *self.vrcft_eye.write().unwrap() = options;
+        self.osc_cfg.write().unwrap().eye = options;
+        self.osc_cfg_gen.fetch_add(1, Ordering::Release);
     }
 
     pub fn set_vrcft_mode(&self, mode: VrcftOutputMode) {
-        *self.vrcft_mode.write().unwrap() = mode;
+        self.osc_cfg.write().unwrap().mode = mode;
+        self.osc_cfg_gen.fetch_add(1, Ordering::Release);
     }
 
     pub fn revision(&self) -> u64 {
@@ -396,19 +447,28 @@ impl VrTrackingHub {
         }
     }
 
+    fn flush_ipc_now(&self) {
+        let mut scratch = self.ipc_scratch.lock().unwrap();
+        let IpcScratch { state, buf } = &mut *scratch;
+        self.snapshot_into_at(Instant::now(), state);
+        buf.clear();
+        if buf.capacity() < 4096 {
+            buf.reserve(4096);
+        }
+        if serde_json::to_writer(&mut *buf, state).is_ok() {
+            buf.push(b'\n');
+            let _ = self.ipc_tx.send(bytes::Bytes::copy_from_slice(buf));
+        }
+    }
+
     pub(super) fn broadcast_ipc(&self) {
-        if self.ipc_tx.receiver_count() > 0 {
-            let mut scratch = self.ipc_scratch.lock().unwrap();
-            let IpcScratch { state, buf } = &mut *scratch;
-            self.snapshot_into_at(Instant::now(), state);
-            buf.clear();
-            if buf.capacity() < 4096 {
-                buf.reserve(4096);
-            }
-            if serde_json::to_writer(&mut *buf, state).is_ok() {
-                buf.push(b'\n');
-                let _ = self.ipc_tx.send(bytes::Bytes::copy_from_slice(buf));
-            }
+        if self.ipc_tx.receiver_count() == 0 {
+            return;
+        }
+        if self.ipc_bg_active {
+            self.ipc_notify.notify_one();
+        } else {
+            self.flush_ipc_now();
         }
     }
 

@@ -69,3 +69,56 @@ fn face_snapshot_copy_from_reuses_weight_buffers() {
     assert_eq!(dst.weights.as_ptr(), weights_ptr);
     assert_eq!(dst.lip_weights.as_ptr(), lip_ptr);
 }
+
+#[tokio::test]
+async fn osc_forwarder_deduplicates_dense_slots_and_resets_on_binding_generation() {
+    use std::sync::{Arc, RwLock};
+    use crate::vr::vrcft::{AvatarParam, Binding, ParamType};
+
+    let rx = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = rx.local_addr().unwrap();
+    let discovery = Arc::new(RwLock::new(OscQueryDiscoveryState {
+        vrchat_osc_target: Some(target),
+        avatar_params: Some(Arc::new(Binding::compile(
+            &[AvatarParam {
+                address: "/avatar/parameters/FT/v2/JawOpen".into(),
+                ty: ParamType::Float,
+            }],
+            false,
+            1,
+        ))),
+        ..Default::default()
+    }));
+    let mut fwd = OscFaceForwarder::new(target, true, Arc::clone(&discovery));
+    let mut face = FaceTrackingSnapshot::default();
+    face.active = true;
+    face.weights[7] = 0.5;
+    let eye = EyeTrackingSnapshot::default();
+
+    // First send emits bundle.
+    fwd.send_face_and_eye(&face, &eye).await;
+    let mut buf = [0u8; 2048];
+    let n = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n > 16);
+
+    // Identical second send within 2 s refresh window sends nothing (dense slot cache hit).
+    fwd.send_face_and_eye(&face, &eye).await;
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(40), rx.recv(&mut buf))
+            .await
+            .is_err()
+    );
+
+    // Generation bump to full-face native blob avatar resets slot cache and emits blob inline.
+    discovery.write().unwrap().avatar_params = Some(Arc::new(Binding::compile(&[], true, 2)));
+    fwd.send_face_and_eye(&face, &eye).await;
+    let n2 = tokio::time::timeout(std::time::Duration::from_secs(1), rx.recv(&mut buf))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n2 > 16);
+    assert!(buf[..n2].windows(17).any(|w| w == b"/tracking/face/v1"));
+}

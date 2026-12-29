@@ -180,8 +180,12 @@ fn build_bridge_packet_matches_snapshot_byte_for_byte() {
             snap.right_controller_pose.position,
             snap.right_controller_pose.orientation,
         );
-        crate::vr::controller_offset::apply(&model.offset(true), &mut left_pos, &mut left_rot);
-        crate::vr::controller_offset::apply(&model.offset(false), &mut right_pos, &mut right_rot);
+        if snap.left_controller_pose.active {
+            crate::vr::controller_offset::apply(&model.offset(true), &mut left_pos, &mut left_rot);
+        }
+        if snap.right_controller_pose.active {
+            crate::vr::controller_offset::apply(&model.offset(false), &mut right_pos, &mut right_rot);
+        }
         let steamvr_gaze = snap.eye.steamvr_gaze_dir();
         let expected = BridgeTrackingPacket {
             magic: BRIDGE_MAGIC,

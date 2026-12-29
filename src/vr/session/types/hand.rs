@@ -334,7 +334,10 @@ pub(in crate::vr::session) fn build_bridge_hand(
     apply_cal: bool,
     q_yaw: [f32; 4],
 ) -> BridgeHandData {
-    if hand.active && !hand.is_active_at(now) {
+    if !hand.active {
+        return BridgeHandData::default();
+    }
+    if !hand.is_active_at(now) {
         return BridgeHandData {
             aim_pos: hand.aim_pos,
             aim_rot: hand.aim_rot,
@@ -343,11 +346,11 @@ pub(in crate::vr::session) fn build_bridge_hand(
     }
     let mut aim_pos = hand.aim_pos;
     let mut aim_rot = hand.aim_rot;
-    if hand.active && hand.aim_valid && apply_cal {
+    if hand.aim_valid && apply_cal {
         eff_cal.apply_with_yaw_quat(q_yaw, &mut aim_pos, Some(&mut aim_rot), None);
     }
     let mut out = BridgeHandData {
-        active: u32::from(hand.active),
+        active: 1,
         aim_valid: u32::from(hand.aim_valid) | (u32::from(hand.menu_pressed) << 1),
         aim_pos,
         aim_rot,
@@ -365,7 +368,7 @@ pub(in crate::vr::session) fn build_bridge_hand(
         if j.valid {
             let mut pos = j.pos;
             let mut rot = j.rot;
-            if hand.active && apply_cal {
+            if apply_cal {
                 eff_cal.apply_with_yaw_quat(q_yaw, &mut pos, Some(&mut rot), None);
             }
             out.joint_valid_mask |= 1u32 << i;

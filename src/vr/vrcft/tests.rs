@@ -266,5 +266,11 @@ mod tests {
         let mut actual = Vec::new();
         b.evaluate_each(&d, |addr, val| actual.push((addr.to_owned(), val)));
         assert_eq!(actual, expected);
+
+        // Verify dense indexed slots are strictly increasing and within slot_count().
+        let mut slots = Vec::new();
+        b.evaluate_each_indexed(&d, |slot, _, _| slots.push(slot));
+        assert!(slots.windows(2).all(|w| w[0] < w[1]));
+        assert!(slots.iter().all(|&s| s < b.slot_count()));
     }
 }

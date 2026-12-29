@@ -76,7 +76,7 @@ pub enum OscOut {
     Float(f32),
     Bool(bool),
     Floats4([f32; 4]),
-    Blob(Vec<u8>),
+    Blob([u8; NATIVE_FACE_BLOB_LEN]),
 }
 
 /// The worn avatar's parameters bound to [`param_defs`].
@@ -187,45 +187,110 @@ impl Binding {
                 .sum::<usize>()
     }
 
-    /// Emit everything VRCFT would send for this frame without allocating parameter address strings.
-    pub fn evaluate_each(&self, d: &UnifiedData, mut emit: impl FnMut(&str, OscOut)) {
+    /// Total dense parameter slot count emitted by [`Self::evaluate_each_indexed`],
+    /// including native eye slots when enabled.
+    pub fn slot_count(&self) -> usize {
+        if self.full_face_tracking {
+            1
+        } else {
+            self.bound_count() + usize::from(self.native_gaze) + usize::from(self.native_lid)
+        }
+    }
+
+    /// Emit everything VRCFT would send for this frame with a stable dense slot index per
+    /// parameter so callers can diff against a flat `Vec<Option<OscOut>>` without hashing.
+    pub fn evaluate_each_indexed(
+        &self,
+        d: &UnifiedData,
+        mut emit: impl FnMut(usize, &str, OscOut),
+    ) {
         let defs = param_defs();
         if self.full_face_tracking {
-            emit(
-                "/tracking/face/v1",
-                OscOut::Blob(d.native_face_blob().to_vec()),
-            );
+            emit(0, "/tracking/face/v1", OscOut::Blob(d.native_face_blob()));
             return;
         }
+        let mut slot = 0usize;
         for (i, addr) in &self.floats {
+            let s = slot;
+            slot += 1;
             if let ParamDef::E { val, .. } = &defs[*i] {
-                emit(addr.as_str(), OscOut::Float(finite(val(d))));
+                emit(s, addr.as_str(), OscOut::Float(finite(val(d))));
             }
         }
         for (i, addr) in &self.bools {
+            let s = slot;
+            slot += 1;
             let v = match &defs[*i] {
                 ParamDef::E { val, threshold, .. } => val(d) < *threshold,
                 ParamDef::Bool { val, .. } => val(d),
                 ParamDef::Binary { .. } => continue,
             };
-            emit(addr.as_str(), OscOut::Bool(v));
+            emit(s, addr.as_str(), OscOut::Bool(v));
         }
         for bb in &self.binaries {
             let v = match &defs[bb.def] {
                 ParamDef::E { val, .. } | ParamDef::Binary { val, .. } => finite(val(d)),
-                ParamDef::Bool { .. } => continue,
+                ParamDef::Bool { .. } => {
+                    slot += usize::from(bb.negative.is_some()) + bb.bits.len();
+                    continue;
+                }
             };
             if let Some(neg) = &bb.negative {
-                emit(neg.as_str(), OscOut::Bool(v < 0.0));
+                let s = slot;
+                slot += 1;
+                emit(s, neg.as_str(), OscOut::Bool(v < 0.0));
             }
             for (addr, shift) in &bb.bits {
+                let s = slot;
+                slot += 1;
                 emit(
+                    s,
                     addr.as_str(),
                     OscOut::Bool(binary_bit(v, bb.negative.is_some(), bb.max, *shift)),
                 );
             }
         }
-        native_eye_each(d, self.native_gaze, self.native_lid, emit);
+        Self::native_eye_each_indexed(d, self.native_gaze, self.native_lid, slot, emit);
+    }
+
+    /// VRChat's native `/tracking/eye/*` (`VRCNativeParameters`) emitted with stable slot indices
+    /// starting at `base_slot`.
+    pub fn native_eye_each_indexed(
+        d: &UnifiedData,
+        gaze: bool,
+        lid: bool,
+        base_slot: usize,
+        mut emit: impl FnMut(usize, &str, OscOut),
+    ) {
+        if !d.eye_active {
+            return;
+        }
+        let mut slot = base_slot;
+        if gaze {
+            emit(
+                slot,
+                "/tracking/eye/LeftRightPitchYaw",
+                OscOut::Floats4([
+                    d.left.pitch_deg(),
+                    d.left.yaw_deg(),
+                    d.right.pitch_deg(),
+                    d.right.yaw_deg(),
+                ]),
+            );
+            slot += 1;
+        }
+        if lid {
+            emit(
+                slot,
+                "/tracking/eye/EyesClosedAmount",
+                OscOut::Float(1.0 - d.combined.openness),
+            );
+        }
+    }
+
+    /// Emit everything VRCFT would send for this frame without allocating parameter address strings.
+    pub fn evaluate_each(&self, d: &UnifiedData, mut emit: impl FnMut(&str, OscOut)) {
+        self.evaluate_each_indexed(d, |_, addr, val| emit(addr, val));
     }
 
     /// Everything VRCFT would send for this frame.
@@ -307,26 +372,7 @@ pub fn native_eye_each(
     lid: bool,
     mut emit: impl FnMut(&str, OscOut),
 ) {
-    if !d.eye_active {
-        return;
-    }
-    if gaze {
-        emit(
-            "/tracking/eye/LeftRightPitchYaw",
-            OscOut::Floats4([
-                d.left.pitch_deg(),
-                d.left.yaw_deg(),
-                d.right.pitch_deg(),
-                d.right.yaw_deg(),
-            ]),
-        );
-    }
-    if lid {
-        emit(
-            "/tracking/eye/EyesClosedAmount",
-            OscOut::Float(1.0 - d.combined.openness),
-        );
-    }
+    Binding::native_eye_each_indexed(d, gaze, lid, 0, |_, addr, val| emit(addr, val));
 }
 
 /// VRChat's native `/tracking/eye/*` (`VRCNativeParameters`).

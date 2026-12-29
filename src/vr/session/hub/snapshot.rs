@@ -272,9 +272,13 @@ impl VrTrackingHub {
                 if apply_cal {
                     eff_cal.apply_with_yaw_quat(q_yaw, &mut pos, Some(&mut rot), Some(&mut lin_vel));
                 }
+                // The official driver's controller origin (render models and bindings expect it).
+                crate::vr::controller_offset::apply_compiled(
+                    model.compiled_offset(is_left),
+                    &mut pos,
+                    &mut rot,
+                );
             }
-            // The official driver's controller origin (render models and bindings expect it).
-            crate::vr::controller_offset::apply(&model.offset(is_left), &mut pos, &mut rot);
             let (buttons, joy_x, joy_y, trigger, grip) = if expired {
                 (0, 0.0, 0.0, 0.0, 0.0)
             } else {
