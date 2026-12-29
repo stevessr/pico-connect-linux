@@ -6,12 +6,22 @@
 #include <libavutil/opt.h>
 #include <va/va_drmcommon.h>
 #include <va/va_vpp.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <time.h>
 #include <unistd.h>
 #include <sys/stat.h>
+
+#define PICO_VA_SLOTS 8
+#define PICO_VA_OUT_Q 4
+
+typedef struct {
+    AVPacket *pkt;
+    uint64_t encode_us;
+} VaOutItem;
 
 typedef struct {
     AVBufferRef *va, *pool;
@@ -29,17 +39,56 @@ typedef struct {
     VARectangle region;
     unsigned width, height, rotation;
     int64_t pts, last_packet_pts;
+
+    pthread_t enc_thread;
+    pthread_mutex_t enc_mu;
+    pthread_cond_t enc_cv;
+    int enc_sync_init;
+    int enc_started;
+    int enc_stop;
+    int enc_pending;
+    int enc_pending_idr;
+    AVFrame *enc_pending_frame;
+    VaOutItem enc_out_q[PICO_VA_OUT_Q];
+    int enc_out_head;
+    int enc_out_count;
+    int enc_has_err;
+    char enc_err[256];
+    uint64_t enc_in_flight;
 } PicoVaapi;
 
-#define PICO_VA_SLOTS 8
+static uint64_t va_now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)(ts.tv_nsec / 1000L);
+}
+
+static void stop_vaapi_worker(PicoVaapi *s) {
+    if (!s || !s->enc_started) return;
+    pthread_mutex_lock(&s->enc_mu);
+    s->enc_stop = 1;
+    pthread_cond_broadcast(&s->enc_cv);
+    pthread_mutex_unlock(&s->enc_mu);
+    pthread_join(s->enc_thread, NULL);
+    s->enc_started = 0;
+}
 
 void pico_vaapi_close(PicoVaapi *s) {
     if (!s) return;
+    stop_vaapi_worker(s);
     for (int i = 0; i < PICO_VA_SLOTS; i++) {
         if (s->slot_fence_dst[i] != VA_INVALID_ID) {
             vaSyncSurface(s->display, s->slot_fence_dst[i]);
         }
         av_frame_free(&s->slot_fence_frame[i]);
+    }
+    for (int i = 0; i < PICO_VA_OUT_Q; i++) {
+        av_packet_free(&s->enc_out_q[i].pkt);
+    }
+    av_frame_free(&s->enc_pending_frame);
+    if (s->enc_sync_init) {
+        pthread_cond_destroy(&s->enc_cv);
+        pthread_mutex_destroy(&s->enc_mu);
     }
     av_packet_free(&s->packet);
     av_frame_free(&s->cached);
@@ -133,9 +182,21 @@ PicoVaapi *pico_vaapi_open(const char *node, unsigned w, unsigned h, unsigned pa
     REQUIRE(enc);
     AVCodecContext *c = s->codec = avcodec_alloc_context3(enc);
     s->packet = av_packet_alloc();
+    s->enc_pending_frame = av_frame_alloc();
     s->cached = av_frame_alloc();
     s->work = av_frame_alloc();
-    REQUIRE(c && s->packet && s->cached && s->work);
+    REQUIRE(c && s->packet && s->enc_pending_frame && s->cached && s->work);
+    for (int i = 0; i < PICO_VA_OUT_Q; i++) {
+        s->enc_out_q[i].pkt = av_packet_alloc();
+        REQUIRE(s->enc_out_q[i].pkt);
+    }
+    REQUIRE(pthread_mutex_init(&s->enc_mu, NULL) == 0);
+    if (pthread_cond_init(&s->enc_cv, NULL) != 0) {
+        pthread_mutex_destroy(&s->enc_mu);
+        snprintf(error, 256, "pthread_cond_init failed");
+        goto fail;
+    }
+    s->enc_sync_init = 1;
     for (int i = 0; i < PICO_VA_SLOTS; i++) {
         s->slot_fence_frame[i] = av_frame_alloc();
         REQUIRE(s->slot_fence_frame[i]);
@@ -300,6 +361,7 @@ fail:
 int pico_vaapi_encode_slot(PicoVaapi *s, int slot, int idr,
                            const uint8_t **data, int64_t *pts, char *error) {
     REQUIRE(s);
+    REQUIRE(!s->enc_started);
     if (slot >= 0) {
         if (pico_vaapi_vpp_slot(s, slot, error) < 0) return -1;
     } else {
@@ -321,5 +383,173 @@ int pico_vaapi_encode_slot(PicoVaapi *s, int slot, int idr,
     return s->packet->size;
 fail:
     av_frame_unref(s->work);
+    return -1;
+}
+
+static void *vaapi_encode_worker(void *arg) {
+    PicoVaapi *s = (PicoVaapi *)arg;
+    AVFrame *local = av_frame_alloc();
+    AVPacket *pkt = av_packet_alloc();
+    if (!local || !pkt) {
+        av_frame_free(&local);
+        av_packet_free(&pkt);
+        pthread_mutex_lock(&s->enc_mu);
+        s->enc_has_err = 1;
+        snprintf(s->enc_err, sizeof(s->enc_err), "VA-API worker alloc failed");
+        pthread_cond_broadcast(&s->enc_cv);
+        pthread_mutex_unlock(&s->enc_mu);
+        return NULL;
+    }
+    for (;;) {
+        pthread_mutex_lock(&s->enc_mu);
+        while (!s->enc_stop && (!s->enc_pending || s->enc_out_count >= PICO_VA_OUT_Q)) {
+            pthread_cond_wait(&s->enc_cv, &s->enc_mu);
+        }
+        if (s->enc_stop && !s->enc_pending) {
+            pthread_mutex_unlock(&s->enc_mu);
+            break;
+        }
+        if (s->enc_out_count >= PICO_VA_OUT_Q) {
+            pthread_mutex_unlock(&s->enc_mu);
+            continue;
+        }
+        av_frame_unref(local);
+        av_frame_move_ref(local, s->enc_pending_frame);
+        int idr = s->enc_pending_idr;
+        s->enc_pending = 0;
+        s->enc_in_flight = 1;
+        pthread_cond_broadcast(&s->enc_cv);
+        pthread_mutex_unlock(&s->enc_mu);
+
+        uint64_t t0 = va_now_us();
+        local->pts = s->pts++;
+        local->pict_type = idr ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
+        int rc = avcodec_send_frame(s->codec, local);
+        av_frame_unref(local);
+        if (rc < 0) {
+            pthread_mutex_lock(&s->enc_mu);
+            s->enc_in_flight = 0;
+            s->enc_has_err = 1;
+            snprintf(s->enc_err, sizeof(s->enc_err), "avcodec_send_frame: %s", av_err2str(rc));
+            pthread_cond_broadcast(&s->enc_cv);
+            pthread_mutex_unlock(&s->enc_mu);
+            break;
+        }
+        av_packet_unref(pkt);
+        rc = avcodec_receive_packet(s->codec, pkt);
+        uint64_t dt = va_now_us() - t0;
+        if (dt == 0) dt = 1;
+        if (rc == AVERROR(EAGAIN)) {
+            pthread_mutex_lock(&s->enc_mu);
+            s->enc_in_flight = 0;
+            pthread_cond_broadcast(&s->enc_cv);
+            pthread_mutex_unlock(&s->enc_mu);
+            continue;
+        }
+        if (rc < 0) {
+            pthread_mutex_lock(&s->enc_mu);
+            s->enc_in_flight = 0;
+            s->enc_has_err = 1;
+            snprintf(s->enc_err, sizeof(s->enc_err), "avcodec_receive_packet: %s", av_err2str(rc));
+            pthread_cond_broadcast(&s->enc_cv);
+            pthread_mutex_unlock(&s->enc_mu);
+            break;
+        }
+        if (pkt->pts != AV_NOPTS_VALUE && pkt->pts <= s->last_packet_pts) {
+            pthread_mutex_lock(&s->enc_mu);
+            s->enc_in_flight = 0;
+            s->enc_has_err = 1;
+            snprintf(s->enc_err, sizeof(s->enc_err), "non-monotonic VA-API pts");
+            pthread_cond_broadcast(&s->enc_cv);
+            pthread_mutex_unlock(&s->enc_mu);
+            break;
+        }
+        if (pkt->pts != AV_NOPTS_VALUE) s->last_packet_pts = pkt->pts;
+
+        pthread_mutex_lock(&s->enc_mu);
+        int tail = (s->enc_out_head + s->enc_out_count) % PICO_VA_OUT_Q;
+        av_packet_unref(s->enc_out_q[tail].pkt);
+        av_packet_move_ref(s->enc_out_q[tail].pkt, pkt);
+        s->enc_out_q[tail].encode_us = dt;
+        s->enc_out_count++;
+        s->enc_in_flight = 0;
+        pthread_cond_broadcast(&s->enc_cv);
+        pthread_mutex_unlock(&s->enc_mu);
+    }
+    av_packet_free(&pkt);
+    av_frame_free(&local);
+    return NULL;
+}
+
+int pico_vaapi_submit_cached(PicoVaapi *s, int idr, char *error) {
+    REQUIRE(s && s->cached && s->cached->hw_frames_ctx);
+    if (!s->enc_started) {
+        if (pthread_create(&s->enc_thread, NULL, vaapi_encode_worker, s) != 0) {
+            snprintf(error, 256, "pthread_create(vaapi worker) failed");
+            return -1;
+        }
+        s->enc_started = 1;
+    }
+    pthread_mutex_lock(&s->enc_mu);
+    while (s->enc_pending && s->enc_out_count < PICO_VA_OUT_Q && !s->enc_has_err) {
+        pthread_cond_wait(&s->enc_cv, &s->enc_mu);
+    }
+    if (s->enc_has_err) {
+        snprintf(error, 256, "%s", s->enc_err);
+        pthread_mutex_unlock(&s->enc_mu);
+        return -1;
+    }
+    if (s->enc_pending) {
+        // Output queue is full; caller must poll before submitting again.
+        pthread_mutex_unlock(&s->enc_mu);
+        return 1;
+    }
+    av_frame_unref(s->enc_pending_frame);
+    int rc = av_frame_ref(s->enc_pending_frame, s->cached);
+    if (rc < 0) {
+        pthread_mutex_unlock(&s->enc_mu);
+        snprintf(error, 256, "av_frame_ref: %s", av_err2str(rc));
+        return -1;
+    }
+    s->enc_pending_idr = idr;
+    s->enc_pending = 1;
+    pthread_cond_signal(&s->enc_cv);
+    pthread_mutex_unlock(&s->enc_mu);
+    return 0;
+fail:
+    return -1;
+}
+
+int pico_vaapi_poll_packet(PicoVaapi *s, int wait, const uint8_t **data,
+                           int64_t *pts, uint64_t *encode_us, char *error) {
+    REQUIRE(s);
+    if (!s->enc_started) return 0;
+    pthread_mutex_lock(&s->enc_mu);
+    if (wait) {
+        while (s->enc_out_count == 0 && !s->enc_has_err && (s->enc_pending || s->enc_in_flight)) {
+            pthread_cond_wait(&s->enc_cv, &s->enc_mu);
+        }
+    }
+    if (s->enc_has_err) {
+        snprintf(error, 256, "%s", s->enc_err);
+        pthread_mutex_unlock(&s->enc_mu);
+        return -1;
+    }
+    if (s->enc_out_count == 0) {
+        pthread_mutex_unlock(&s->enc_mu);
+        return 0;
+    }
+    av_packet_unref(s->packet);
+    av_packet_move_ref(s->packet, s->enc_out_q[s->enc_out_head].pkt);
+    uint64_t dt = s->enc_out_q[s->enc_out_head].encode_us;
+    s->enc_out_head = (s->enc_out_head + 1) % PICO_VA_OUT_Q;
+    s->enc_out_count--;
+    pthread_cond_signal(&s->enc_cv);
+    pthread_mutex_unlock(&s->enc_mu);
+    *pts = s->packet->pts;
+    *data = s->packet->data;
+    if (encode_us) *encode_us = dt;
+    return s->packet->size;
+fail:
     return -1;
 }

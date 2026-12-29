@@ -59,6 +59,16 @@ unsafe extern "C" {
     ) -> i32;
     fn pico_vaapi_sync_slot(s: *mut c_void, slot: i32, error: *mut c_char) -> i32;
     fn pico_vaapi_vpp_slot(s: *mut c_void, slot: i32, error: *mut c_char) -> i32;
+    fn pico_vaapi_submit_cached(s: *mut c_void, idr: i32, error: *mut c_char) -> i32;
+    fn pico_vaapi_poll_packet(
+        s: *mut c_void,
+        wait: i32,
+        data: *mut *const u8,
+        pts: *mut i64,
+        encode_us: *mut u64,
+        error: *mut c_char,
+    ) -> i32;
+    #[cfg(test)]
     fn pico_vaapi_encode_slot(
         s: *mut c_void,
         slot: i32,
@@ -202,6 +212,54 @@ impl VaapiEncoder {
         Ok(())
     }
 
+    fn submit_cached(&mut self, idr: bool) -> Result<()> {
+        let mut error = [0 as c_char; 256];
+        let rc = unsafe { pico_vaapi_submit_cached(self.0, i32::from(idr), error.as_mut_ptr()) };
+        ensure!(
+            rc == 0,
+            "{}",
+            if rc > 0 {
+                "VA-API async output queue full".into()
+            } else {
+                unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
+            }
+        );
+        Ok(())
+    }
+
+    fn poll_packet(&mut self, wait: bool) -> Result<Option<(i64, u64, &[u8])>> {
+        let mut error = [0 as c_char; 256];
+        let mut data = std::ptr::null();
+        let mut pts = -1;
+        let mut encode_us = 0u64;
+        let n = unsafe {
+            pico_vaapi_poll_packet(
+                self.0,
+                i32::from(wait),
+                &mut data,
+                &mut pts,
+                &mut encode_us,
+                error.as_mut_ptr(),
+            )
+        };
+        ensure!(
+            n >= 0,
+            "{}",
+            unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
+        );
+        if n == 0 {
+            return Ok(None);
+        }
+        ensure!(
+            !data.is_null() && n <= 16 * 1024 * 1024 && pts >= 0,
+            "invalid native VA-API packet"
+        );
+        Ok(Some((pts, encode_us.max(1), unsafe {
+            std::slice::from_raw_parts(data, n as usize)
+        })))
+    }
+
+    #[cfg(test)]
     fn encode_slot(&mut self, slot: Option<usize>, idr: bool) -> Result<Option<(i64, &[u8])>> {
         let mut error = [0 as c_char; 256];
         let mut data = std::ptr::null();
@@ -354,9 +412,13 @@ pub(super) fn run(
             let va_slot = if let Some(s) = bound.get(key) {
                 s
             } else {
-                ensure!(next_slot < 8, "VA-API DMA-BUF pool exceeded");
-                let s = next_slot;
-                next_slot += 1;
+                let protected = ring_to_va[1 - ring_slot];
+                let mut s = next_slot % 8;
+                if protected == Some(s) {
+                    next_slot = next_slot.wrapping_add(1);
+                    s = next_slot % 8;
+                }
+                next_slot = next_slot.wrapping_add(1);
                 enc.bind_frame(s, &frame)?;
                 bound.insert(key, s);
                 s
@@ -370,14 +432,22 @@ pub(super) fn run(
                 other_synced = true;
                 cap.kick_next_copy_nonblocking()?;
             }
-            let t0 = Instant::now();
-            let res = enc.encode_slot(Some(va_slot), need_idr)?;
-            let us = t0.elapsed().as_micros().max(1) as u64;
-            let packaged = res.map(|(_, au)| {
+            // Reap any completed packet from the previous frame, run VPP for this frame,
+            // then hand off encoding to the worker thread to overlap VPP(N+1) with encode(N).
+            let mut packaged = enc.poll_packet(false)?.map(|(_, enc_us, au)| {
                 let is_key = is_desktop_keyframe_au(cfg.codec, au);
-                let pkt = package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, us);
-                (pkt, is_key)
+                let pkt = package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, enc_us);
+                (pkt, is_key, enc_us)
             });
+            enc.vpp_slot(va_slot)?;
+            enc.submit_cached(need_idr)?;
+            if packaged.is_none() {
+                packaged = enc.poll_packet(false)?.map(|(_, enc_us, au)| {
+                    let is_key = is_desktop_keyframe_au(cfg.codec, au);
+                    let pkt = package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, enc_us);
+                    (pkt, is_key, enc_us)
+                });
+            }
             if cap.next_copy_delay().is_some_and(|d| d.is_zero()) {
                 if !other_synced
                     && let Some(other_va) = ring_to_va[1 - ring_slot]
@@ -386,17 +456,25 @@ pub(super) fn run(
                 }
                 cap.kick_next_copy()?;
             }
-            (packaged, us)
+            match packaged {
+                Some((pkt, is_key, us)) => (Some((pkt, is_key)), us),
+                None => (None, 0),
+            }
+        } else if started && let Some((_, enc_us, au)) = enc.poll_packet(false)? {
+            let is_key = is_desktop_keyframe_au(cfg.codec, au);
+            let pkt = package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, enc_us);
+            (Some((pkt, is_key)), enc_us)
         } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
-            let t0 = Instant::now();
-            let res = enc.encode_slot(None, need_idr)?;
-            let us = t0.elapsed().as_micros().max(1) as u64;
-            let packaged = res.map(|(_, au)| {
+            enc.submit_cached(need_idr)?;
+            let packaged = enc.poll_packet(false)?.map(|(_, enc_us, au)| {
                 let is_key = is_desktop_keyframe_au(cfg.codec, au);
-                let pkt = package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, us);
-                (pkt, is_key)
+                let pkt = package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, enc_us);
+                (pkt, is_key, enc_us)
             });
-            (packaged, us)
+            match packaged {
+                Some((pkt, is_key, us)) => (Some((pkt, is_key)), us),
+                None => (None, 0),
+            }
         } else {
             (None, 0)
         };
@@ -566,7 +644,13 @@ pub(super) fn run_pipewire(
                     bound.insert(key, s);
                     s
                 };
-                let t0 = Instant::now();
+                let mut packaged = enc.poll_packet(false)?.map(|(_, enc_us, au)| {
+                    let is_key = is_desktop_keyframe_au(cfg.codec, au);
+                    let pkt = package_desktop_au_slice_timed_into(
+                        &mut pkt_slab, package, *index, au, enc_us,
+                    );
+                    (pkt, is_key, enc_us)
+                });
                 if let Err(err) = enc.vpp_slot(va_slot) {
                     if !use_deferred {
                         unsafe { pico_pw_release_slot(cap.0, 0) };
@@ -583,31 +667,42 @@ pub(super) fn run_pipewire(
                 } else {
                     held_va_slot[pw_slot] = Some(va_slot);
                 }
-                let res = enc.encode_slot(None, need_idr)?;
-                let us = t0.elapsed().as_micros().max(1) as u64;
-                let packaged = res.map(|(_, au)| {
-                    let is_key = is_desktop_keyframe_au(cfg.codec, au);
-                    let pkt = package_desktop_au_slice_timed_into(
-                        &mut pkt_slab, package, *index, au, us,
-                    );
-                    (pkt, is_key)
-                });
+                enc.submit_cached(need_idr)?;
+                if packaged.is_none() {
+                    packaged = enc.poll_packet(false)?.map(|(_, enc_us, au)| {
+                        let is_key = is_desktop_keyframe_au(cfg.codec, au);
+                        let pkt = package_desktop_au_slice_timed_into(
+                            &mut pkt_slab, package, *index, au, enc_us,
+                        );
+                        (pkt, is_key, enc_us)
+                    });
+                }
                 if use_deferred {
                     next_pw_slot ^= 1;
                 }
-                (packaged, us)
+                match packaged {
+                    Some((pkt, is_key, us)) => (Some((pkt, is_key)), us),
+                    None => (None, 0),
+                }
+            } else if started && let Some((_, enc_us, au)) = enc.poll_packet(false)? {
+                let is_key = is_desktop_keyframe_au(cfg.codec, au);
+                let pkt = package_desktop_au_slice_timed_into(
+                    &mut pkt_slab, package, *index, au, enc_us,
+                );
+                (Some((pkt, is_key)), enc_us)
             } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
-                let t0 = Instant::now();
-                let res = enc.encode_slot(None, need_idr)?;
-                let us = t0.elapsed().as_micros().max(1) as u64;
-                let packaged = res.map(|(_, au)| {
+                enc.submit_cached(need_idr)?;
+                let packaged = enc.poll_packet(false)?.map(|(_, enc_us, au)| {
                     let is_key = is_desktop_keyframe_au(cfg.codec, au);
                     let pkt = package_desktop_au_slice_timed_into(
-                        &mut pkt_slab, package, *index, au, us,
+                        &mut pkt_slab, package, *index, au, enc_us,
                     );
-                    (pkt, is_key)
+                    (pkt, is_key, enc_us)
                 });
-                (packaged, us)
+                match packaged {
+                    Some((pkt, is_key, us)) => (Some((pkt, is_key)), us),
+                    None => (None, 0),
+                }
             } else {
                 (None, 0)
             };
@@ -693,6 +788,62 @@ mod tests {
             eprintln!("native VA-API {codec:?} 10bit={ten_bit}: {produced}/30 frames ({fps:.1} FPS)");
             ensure!(produced >= 25, "too few frames: {produced}");
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Intel UHD 770 VA-API /dev/dri/renderD128"]
+    fn live_native_vaapi_async_overlap_intel() -> Result<()> {
+        use super::super::gbm::{DRM_FORMAT_XRGB8888, GbmDevice};
+        let node = "/dev/dri/renderD128";
+        let gbm = GbmDevice::open_path(node)?;
+        let bo0 = gbm.alloc_linear(1920, 1080, DRM_FORMAT_XRGB8888)?;
+        let bo1 = gbm.alloc_linear(1920, 1080, DRM_FORMAT_XRGB8888)?;
+        let cfg = VideoEncoderConfig {
+            backend: EncoderBackend::Vaapi,
+            device: Some(node.into()),
+            codec: VideoCodecType::KH265,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 20_000,
+            ..Default::default()
+        };
+        let mut enc = VaapiEncoder::open(&cfg, 0, 0, true)?;
+        for (slot, bo) in [(0, &bo0), (1, &bo1)] {
+            let mut f = PwFrame::empty();
+            f.width = 1920;
+            f.height = 1080;
+            f.stride = bo.stride;
+            f.fourcc = DRM_FORMAT_XRGB8888;
+            f.modifier = bo.modifier;
+            f.fd = bo.fd.as_raw_fd();
+            f.num_planes = 1;
+            f.plane_fds[0] = f.fd;
+            f.plane_strides[0] = bo.stride;
+            enc.bind_frame(slot, &f)?;
+        }
+        let t0 = Instant::now();
+        let mut produced = 0u32;
+        for i in 0..30 {
+            while let Some((_, _, au)) = enc.poll_packet(false)? {
+                if produced == 0 {
+                    ensure!(is_desktop_keyframe_au(VideoCodecType::KH265, au), "first async AU not IDR");
+                }
+                produced += 1;
+            }
+            enc.vpp_slot(i & 1)?;
+            enc.submit_cached(i == 0)?;
+        }
+        while let Some((_, _, au)) = enc.poll_packet(true)? {
+            if produced == 0 {
+                ensure!(is_desktop_keyframe_au(VideoCodecType::KH265, au), "first async AU not IDR");
+            }
+            produced += 1;
+        }
+        let fps = f64::from(produced) / t0.elapsed().as_secs_f64();
+        eprintln!("native VA-API async overlap HEVC: {produced}/30 frames ({fps:.1} FPS)");
+        ensure!(produced >= 25, "too few async frames: {produced}");
         Ok(())
     }
 }
