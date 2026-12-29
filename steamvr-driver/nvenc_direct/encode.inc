@@ -111,10 +111,9 @@ inline bool DirectStereoNvenc::EncodeEye(
 inline bool DirectStereoNvenc::UploadDesktopRgb(const uint8_t* pixels, size_t len) {
     if (!desktop_rgb_ || !ready_ || !pixels || len != size_t(desktop_pitch_) * height_ ||
         !PushCtx()) return false;
-    const auto upload = reinterpret_cast<CUresult (*)(CUdeviceptr,const void*,size_t)>(
-        ::dlsym(cuda_lib_, "cuMemcpyHtoD_v2"));
-    const auto sync = reinterpret_cast<CUresult (*)()>(::dlsym(cuda_lib_, "cuCtxSynchronize"));
-    const bool ok = upload && sync && upload(dev_ptr_, pixels, len) == CUDA_SUCCESS && sync() == CUDA_SUCCESS;
+    const bool ok = pfn_cu_memcpy_htod_ && pfn_cu_ctx_sync_ &&
+                    pfn_cu_memcpy_htod_(dev_ptr_, pixels, len) == CUDA_SUCCESS &&
+                    pfn_cu_ctx_sync_() == CUDA_SUCCESS;
     PopCtx();
     return ok;
 }

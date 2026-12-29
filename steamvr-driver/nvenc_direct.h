@@ -225,6 +225,8 @@ private:
     using PFN_cuExternalMemoryGetMappedBuffer = CUresult (*)(CUdeviceptr*, CUexternalMemory, const CUDA_EXTERNAL_MEMORY_BUFFER_DESC*);
     using PFN_cuDestroyExternalMemory = CUresult (*)(CUexternalMemory);
     using PFN_cuMemFree = CUresult (*)(CUdeviceptr);
+    using PFN_cuMemcpyHtoD = CUresult (*)(CUdeviceptr, const void*, size_t);
+    using PFN_cuCtxSynchronize = CUresult (*)();
     using PFN_NvEncodeAPICreateInstance = NVENCSTATUS (*)(NV_ENCODE_API_FUNCTION_LIST*);
 
     void* stereo_timeline_[2]{};
@@ -252,6 +254,8 @@ private:
     PFN_cuExternalMemoryGetMappedBuffer pfn_cu_ext_mem_map_buf_ = nullptr;
     PFN_cuDestroyExternalMemory pfn_cu_destroy_ext_mem_ = nullptr;
     PFN_cuMemFree pfn_cu_mem_free_ = nullptr;
+    PFN_cuMemcpyHtoD pfn_cu_memcpy_htod_ = nullptr;
+    PFN_cuCtxSynchronize pfn_cu_ctx_sync_ = nullptr;
     PFN_NvEncodeAPICreateInstance pfn_nvenc_create_inst_ = nullptr;
 
     CUcontext cu_ctx_ = nullptr;

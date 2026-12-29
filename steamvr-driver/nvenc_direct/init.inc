@@ -292,6 +292,8 @@ inline bool DirectStereoNvenc::LoadLibraries() {
     pfn_cu_ext_mem_map_buf_ = reinterpret_cast<PFN_cuExternalMemoryGetMappedBuffer>(::dlsym(cuda_lib_, "cuExternalMemoryGetMappedBuffer"));
     pfn_cu_destroy_ext_mem_ = reinterpret_cast<PFN_cuDestroyExternalMemory>(::dlsym(cuda_lib_, "cuDestroyExternalMemory"));
     pfn_cu_mem_free_ = reinterpret_cast<PFN_cuMemFree>(::dlsym(cuda_lib_, "cuMemFree_v2"));
+    pfn_cu_memcpy_htod_ = reinterpret_cast<PFN_cuMemcpyHtoD>(::dlsym(cuda_lib_, "cuMemcpyHtoD_v2"));
+    pfn_cu_ctx_sync_ = reinterpret_cast<PFN_cuCtxSynchronize>(::dlsym(cuda_lib_, "cuCtxSynchronize"));
     pfn_nvenc_create_inst_ = reinterpret_cast<PFN_NvEncodeAPICreateInstance>(
         ::dlsym(nvenc_lib_, "NvEncodeAPICreateInstance"));
 
