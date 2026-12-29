@@ -141,6 +141,8 @@ impl FrameConverter {
         frame: PwFrame,
         inverted: bool,
         target_slot: usize,
+        pw_slot: usize,
+        pw_deferred: bool,
         vk: Option<&mut VulkanNv12Stream>,
         in_flight: bool,
         cached_rgb_logged: bool,
@@ -174,6 +176,7 @@ impl FrameConverter {
         }
         self.format = Some(shape);
         let changed = self.damage.changed(frame.damage);
+        let mut hold_pw_slot = false;
         if !self.cached || !config.damage_enabled || changed || color_changed {
             let convert_start = Instant::now();
             self.last_conversion_start = convert_start;
@@ -181,8 +184,8 @@ impl FrameConverter {
                 vk.color_flags = (if config.limited { 2 } else { 0 }) | color_flags;
                 let (fmt, swap) = drm_fourcc_to_vk(frame.fourcc).ok_or_else(|| anyhow::anyhow!("{}", crate::i18n::tr("unsupported RGB format", "不支持的 RGB 格式")))?;
                 if frame.fd >= 0 {
-                    self.convert_dmabuf(
-                        config, enc, cap, &frame, inverted, target_slot, vk,
+                    hold_pw_slot = self.convert_dmabuf(
+                        config, enc, cap, &frame, inverted, target_slot, pw_deferred, vk,
                         fmt, swap, color_flags, color_changed, convert_start,
                     )?;
                 } else {
@@ -210,7 +213,11 @@ impl FrameConverter {
             self.skipped += 1;
         }
         // Only the first packed encode needs a rollback sample.
-        if startup.0.is_none() { startup.release(cap); }
+        // On PipeWire 2-slot async DMA-BUF timeline handoff, keep `pw_slot`
+        // held until the next capture reuses it (or teardown).
+        if startup.0.is_none() && !hold_pw_slot {
+            startup.release_slot(cap, pw_slot);
+        }
         Ok(())
     }
 
@@ -243,9 +250,8 @@ impl FrameConverter {
             && !inverted
             && exact
             && frame.stride % 16 == 0
-            && let ActiveCapture::Wayland(w) = cap
         {
-            let rect = if color_changed { None } else { w.damage_rect() };
+            let rect = if color_changed { None } else { cap.damage_rect() };
             self.surfaces
                 .plan_rows(target_slot, rect, vk_dst_w, vk_dst_h, now)
                 .unwrap_or((0, 0))
@@ -330,13 +336,14 @@ impl FrameConverter {
         frame: &PwFrame,
         inverted: bool,
         target_slot: usize,
+        pw_deferred: bool,
         vk: &mut VulkanNv12Stream,
         fmt: u32,
         swap: bool,
         color_flags: u32,
         color_changed: bool,
         convert_start: Instant,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let output = config.output;
         let plane_count = if (1..=4).contains(&frame.num_planes) {
             frame.num_planes as usize
@@ -406,9 +413,8 @@ impl FrameConverter {
                 }
                 // Only upright 1:1 DMA-BUFs use buffer damage directly.
                 let groups = if config.partial_damage && config.transform == 0 && !inverted
-                    && frame.width == vk.dst_w && frame.height == vk.dst_h
-                    && let ActiveCapture::Wayland(w) = &*cap {
-                    let rect = if color_changed { None } else { w.damage_rect() };
+                    && frame.width == vk.dst_w && frame.height == vk.dst_h {
+                    let rect = if color_changed { None } else { cap.damage_rect() };
                     self.surfaces.plan(target_slot, rect, vk.dst_w, vk.dst_h, vk.padded_w, convert_start)
                 } else {
                     self.surfaces = SurfaceDamage::default();
@@ -416,9 +422,9 @@ impl FrameConverter {
                 };
                 if groups.is_some() { self.partial_frames += 1; }
                 vk.submit_dmabuf(slot, config.transform, inverted, swap, groups)?;
-                // PipeWire releases its buffer immediately at the end of this loop
-                // iteration, so only skip CPU wait when Wayland ring holds the slot.
-                let async_timeline = config.timeline_active && matches!(&cap, ActiveCapture::Wayland(_));
+                // Defer CPU wait on Wayland ring or 3+-buffer PipeWire pools.
+                let async_timeline = config.timeline_active
+                    && (matches!(&cap, ActiveCapture::Wayland(_)) || pw_deferred);
                 finish_vulkan_submit(
                     vk,
                     cap,
@@ -426,9 +432,10 @@ impl FrameConverter {
                     &mut self.pending_timeline_ready,
                     &mut self.pending_kick,
                 )?;
+                return Ok(async_timeline && pw_deferred);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]

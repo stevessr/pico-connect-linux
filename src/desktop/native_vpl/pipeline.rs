@@ -415,6 +415,8 @@ pub(in crate::desktop) fn run_pipewire(
     let mut held_vpl_slot: [Option<usize>; 2] = [None; 2];
     let mut next_pw_slot = 0usize;
     let mut frame = PwFrame::empty();
+    let mut damage = crate::desktop::desktop_adaptation::DamageTracker::default();
+    let use_damage = cfg.tuning.effective_damage_tracking();
     let mut started = false;
     let mut need_idr = true;
     let mut last_ch = 0u8;
@@ -515,6 +517,12 @@ pub(in crate::desktop) fn run_pipewire(
                     unsafe { pico_pw_release_slot(cap.0, pw_slot as i32) };
                     held_pw[pw_slot] = false;
                     anyhow::bail!("PipeWire did not negotiate DMA-BUF");
+                }
+                let changed = damage.changed(frame.damage);
+                if use_damage && started && !need_idr && !changed && last_encode.elapsed() < heartbeat {
+                    unsafe { pico_pw_release_slot(cap.0, pw_slot as i32) };
+                    held_pw[pw_slot] = false;
+                    continue;
                 }
                 let key = DmabufPlaneKey::from_frame(&frame)?;
                 let protected = if use_deferred {

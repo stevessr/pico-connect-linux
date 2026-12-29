@@ -287,6 +287,29 @@ impl Worker {
             } else { Duration::ZERO };
             let mut completed_done = None;
             let held_back = converter.dirty && (in_flight || pending_before);
+            let next_target_slot = conversion_slot(zero_copy, in_flight, encoding_slot, converter.latest_slot);
+            let is_pw = matches!(&cap, ActiveCapture::PipeWire(_));
+            let pw_deferred = is_pw && cap.pool_buffers() >= 3;
+            if is_pw && !pw_deferred {
+                if let Some(vk) = secondary_vk.as_ref() {
+                    vk.wait_convert()?;
+                }
+                cap.release_slot(1);
+            }
+            let pw_slot = if pw_deferred {
+                next_target_slot
+            } else {
+                0
+            };
+            let wait_pw_slot = |slot: usize| -> Result<()> {
+                if is_pw {
+                    let vk = if slot == 1 { secondary_vk.as_ref() } else { primary.as_ref() };
+                    if let Some(vk) = vk {
+                        vk.wait_convert()?;
+                    }
+                }
+                Ok(())
+            };
             let (ready, inverted) = if converter.dirty && in_flight {
                 capture_deferred += 1;
                 completed_done = pipeline.as_ref().expect("pipeline active").poll_timeout(Duration::from_millis(5))?;
@@ -313,7 +336,8 @@ impl Worker {
                         return Err(e);
                     }
                 }
-                cap.next(&mut frame, ms)
+                wait_pw_slot(pw_slot)?;
+                cap.next_slot(&mut frame, ms, pw_slot)
             }) {
                 // A timeout leaves the cached conversion and dirty bit intact.
                 sample?
@@ -351,11 +375,12 @@ impl Worker {
                             other.wait_convert()?;
                         }
                     }
-                    cap.next(&mut frame, timeout)
+                    wait_pw_slot(pw_slot)?;
+                    cap.next_slot(&mut frame, timeout, pw_slot)
                 })?
             };
             if ready {
-                let target_slot = conversion_slot(zero_copy, in_flight, encoding_slot, converter.latest_slot);
+                let target_slot = next_target_slot;
                 let vk = if target_slot == 1 {
                     secondary_vk.as_mut()
                 } else {
@@ -363,7 +388,7 @@ impl Worker {
                 };
                 converter.process_frame(
                     &convert_cfg, &enc, cap, startup, frame, inverted,
-                    target_slot, vk, in_flight, cached_rgb_logged,
+                    target_slot, pw_slot, pw_deferred, vk, in_flight, cached_rgb_logged,
                 )?;
                 if converter.pending_kick && (in_flight || pipeline.is_none()) {
                     if let ActiveCapture::Wayland(w) = &mut *cap {
@@ -629,6 +654,12 @@ impl Worker {
                 gpu_deferred = 0; unbound_deferred = 0;
                 converter.reset_stats();
             }
+        }
+        if matches!(&cap, ActiveCapture::PipeWire(_)) {
+            if let Some(vk) = primary.as_ref() { let _ = vk.wait_convert(); }
+            if let Some(vk) = secondary_vk.as_ref() { let _ = vk.wait_convert(); }
+            cap.release_slot(0);
+            cap.release_slot(1);
         }
         Ok(())
     }

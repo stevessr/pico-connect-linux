@@ -4,7 +4,10 @@ use anyhow::{Result, bail};
 use crate::desktop::vulkan_nv12::VulkanNv12Stream;
 use crate::media::encoder::{NvencQualityMode, VideoEncoderConfig};
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
-use super::ffi::{Capture, PwFrame, pico_pw_input_color, pico_pw_next, pico_pw_release};
+use super::ffi::{
+    Capture, PwFrame, pico_pw_input_color, pico_pw_last_damage, pico_pw_next_slot,
+    pico_pw_pool_buffers, pico_pw_release_slot,
+};
 
 pub(super) enum ActiveCapture {
     PipeWire(Capture),
@@ -133,14 +136,49 @@ impl RecoveryPoll {
 }
 
 impl ActiveCapture {
-    pub(super) fn next(&mut self, frame: &mut PwFrame, timeout: i32) -> Result<(bool, bool)> {
+    pub(super) fn pool_buffers(&self) -> u32 {
+        match self {
+            Self::PipeWire(p) => unsafe { pico_pw_pool_buffers(p.0) },
+            Self::Wayland(_) => 0,
+        }
+    }
+
+    pub(super) fn damage_rect(&self) -> Option<crate::desktop::desktop_adaptation::DamageRect> {
         match self {
             Self::PipeWire(p) => {
-                let rc = unsafe { pico_pw_next(p.0, timeout, frame) };
+                let (mut x, mut y, mut w, mut h) = (0u32, 0u32, 0u32, 0u32);
+                let ok = unsafe { pico_pw_last_damage(p.0, &mut x, &mut y, &mut w, &mut h) };
+                (ok == 1)
+                    .then(|| crate::desktop::desktop_adaptation::DamageRect::from_xywh(x, y, w, h))
+                    .flatten()
+            }
+            Self::Wayland(w) => w.damage_rect(),
+        }
+    }
+
+    pub(super) fn next_slot(
+        &mut self,
+        frame: &mut PwFrame,
+        timeout: i32,
+        slot: usize,
+    ) -> Result<(bool, bool)> {
+        match self {
+            Self::PipeWire(p) => {
+                let rc = unsafe { pico_pw_next_slot(p.0, timeout, slot as i32, frame) };
                 if rc < 0 { bail!("native PipeWire stopped or negotiated unsupported buffer"); }
                 Ok((rc == 1, false))
             }
             Self::Wayland(w) => Ok((w.next_with_timeout(frame, timeout)?, w.inverted())),
+        }
+    }
+
+    pub(super) fn next(&mut self, frame: &mut PwFrame, timeout: i32) -> Result<(bool, bool)> {
+        self.next_slot(frame, timeout, 0)
+    }
+
+    pub(super) fn release_slot(&self, slot: usize) {
+        if let Self::PipeWire(p) = self {
+            unsafe { pico_pw_release_slot(p.0, slot as i32) };
         }
     }
 
@@ -225,7 +263,11 @@ impl StartupSample {
     }
 
     pub(super) fn release(&mut self, cap: &ActiveCapture) {
+        self.release_slot(cap, 0);
+    }
+
+    pub(super) fn release_slot(&mut self, cap: &ActiveCapture, slot: usize) {
         self.0 = None;
-        if let ActiveCapture::PipeWire(p) = cap { unsafe { pico_pw_release(p.0) }; }
+        cap.release_slot(slot);
     }
 }

@@ -122,8 +122,10 @@ type PicoNvencBitstreamCb = unsafe extern "C" fn(*const u8, usize, i32, *mut c_v
 unsafe extern "C" {
     pub(super) fn pico_pw_open(fd: i32, node: u32, fps: u32,
         bgra: *const u64, bgra_count: usize, rgba: *const u64, rgba_count: usize) -> *mut c_void;
-    pub(super) fn pico_pw_next(p: *mut c_void, timeout: i32, frame: *mut PwFrame) -> i32;
-    pub(super) fn pico_pw_release(p: *mut c_void);
+    pub(super) fn pico_pw_pool_buffers(p: *mut c_void) -> u32;
+    pub(super) fn pico_pw_next_slot(p: *mut c_void, timeout: i32, slot: i32, frame: *mut PwFrame) -> i32;
+    pub(super) fn pico_pw_release_slot(p: *mut c_void, slot: i32);
+    pub(super) fn pico_pw_last_damage(p: *mut c_void, x: *mut u32, y: *mut u32, w: *mut u32, h: *mut u32) -> i32;
     pub(super) fn pico_pw_input_color(p: *mut c_void) -> u32;
     fn pico_pw_close(p: *mut c_void);
     pub(super) fn pico_nvenc_open_rgb(uuid: *const u8, width: u32, height: u32, stride: u32,
