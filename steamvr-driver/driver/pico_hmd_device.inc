@@ -241,9 +241,13 @@ public:
             }
             if (pkt.eye_width >= 320 && pkt.eye_width <= 8192 &&
                 pkt.eye_height >= 320 && pkt.eye_height <= 8192) {
-                eye_w_ = pkt.eye_width & ~1u;
-                eye_h_ = pkt.eye_height & ~1u;
-                direct_vk_.SetTargetEyeSize(eye_w_, eye_h_);
+                const uint32_t next_w = pkt.eye_width & ~1u;
+                const uint32_t next_h = pkt.eye_height & ~1u;
+                if (next_w != eye_w_ || next_h != eye_h_) {
+                    eye_w_ = next_w;
+                    eye_h_ = next_h;
+                    direct_vk_.SetTargetEyeSize(eye_w_, eye_h_);
+                }
             }
             if (valid_fov(pkt.left_fov) && valid_fov(pkt.right_fov)) {
                 for (int i = 0; i < 4; ++i) {
@@ -316,9 +320,12 @@ public:
             ml.gaze[1] = pkt.left_gaze[1];
             mr.gaze[0] = pkt.right_gaze[0];
             mr.gaze[1] = pkt.right_gaze[1];
-            direct_vk_.SetDpState(pkt.dp_mode, pkt.dp_rotation, ml, mr);
             direct_vk_.SetDpRelinkSeq(pkt.dp_relink_seq);
-            direct_vk_.SetStreamState(
+            direct_vk_.SetBridgeState(
+                pkt.dp_mode,
+                pkt.dp_rotation,
+                ml,
+                mr,
                 pkt.enc_codec,
                 pkt.enc_bitrate_kbps,
                 static_cast<uint32_t>(std::lround(new_fps)),

@@ -72,7 +72,9 @@ public:
     void SetRefreshRate(float fps) {
         if (fps >= 30.0f && fps <= 144.0f) {
             const int64_t iv_ns = static_cast<int64_t>(std::llround(1e9 / static_cast<double>(fps)));
-            vsync_interval_ns_.store(iv_ns, std::memory_order_relaxed);
+            if (vsync_interval_ns_.load(std::memory_order_relaxed) != iv_ns) {
+                vsync_interval_ns_.store(iv_ns, std::memory_order_relaxed);
+            }
         }
     }
     void SetDpState(uint32_t dp_mode, uint32_t dp_rotation,
@@ -102,7 +104,10 @@ public:
     uint32_t DpStatus() const { return dp_out_.Status(); }
     uint32_t DpModesets() const { return dp_out_.Modesets(); }
 
-    void SetStreamState(uint32_t enc_codec, uint32_t enc_bitrate_kbps, uint32_t fps,
+    void SetBridgeState(uint32_t dp_mode, uint32_t dp_rotation,
+                        const pico_dp::DpEyeMetadata& left_meta,
+                        const pico_dp::DpEyeMetadata& right_meta,
+                        uint32_t enc_codec, uint32_t enc_bitrate_kbps, uint32_t fps,
                         uint32_t force_idr_seq, const float hmd_rot[4],
                         const float hmd_pos[3], const float hmd_ang_vel[3],
                         int64_t pose_ts_ns, uint32_t aadt_mode = 0);

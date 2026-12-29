@@ -1,14 +1,22 @@
-// SetStreamState, swap texture lifecycle, and SubmitLayer (part 1/3 of present.inc).
+// SetBridgeState, swap texture lifecycle, and SubmitLayer (part 1/3 of present.inc).
 // Included in order by ../present.inc inside the anonymous namespace.
 
-void LinuxDirectModeVulkan::SetStreamState(uint32_t enc_codec, uint32_t enc_bitrate_kbps, uint32_t fps,
-                    uint32_t force_idr_seq, const float hmd_rot[4],
-                    const float hmd_pos[3], const float hmd_ang_vel[3],
-                    int64_t pose_ts_ns, uint32_t aadt_mode) {
+void LinuxDirectModeVulkan::SetBridgeState(
+    uint32_t dp_mode, uint32_t dp_rotation,
+    const pico_dp::DpEyeMetadata& left_meta,
+    const pico_dp::DpEyeMetadata& right_meta,
+    uint32_t enc_codec, uint32_t enc_bitrate_kbps, uint32_t fps,
+    uint32_t force_idr_seq, const float hmd_rot[4],
+    const float hmd_pos[3], const float hmd_ang_vel[3],
+    int64_t pose_ts_ns, uint32_t aadt_mode) {
     if (fps >= 30 && fps <= 144) {
         SetRefreshRate(static_cast<float>(fps));
     }
     std::lock_guard<std::mutex> lk(dp_meta_mu_);
+    dp_mode_ = dp_mode;
+    dp_rotation_ = dp_rotation;
+    dp_meta_left_ = left_meta;
+    dp_meta_right_ = right_meta;
     const uint32_t prev_codec = enc_codec_;
     enc_codec_ = enc_codec;
     if (prev_codec == 0 && enc_codec != 0) {
