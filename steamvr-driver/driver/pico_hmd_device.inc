@@ -110,6 +110,7 @@ public:
         direct_vk_.Shutdown();
         direct_mode_enabled_ = false;
         object_id_ = vr::k_unTrackedDeviceIndexInvalid;
+        eye_dedup_.Reset();
     }
 
     void EnterStandby() override {}
@@ -148,6 +149,8 @@ public:
             d.bActive = d.bValid = d.bTracked = true;
             d.vGazeTarget = {pkt.gaze_dir[0] * inv, pkt.gaze_dir[1] * inv, pkt.gaze_dir[2] * inv};
         }
+        const float target[3]{d.vGazeTarget.v[0], d.vGazeTarget.v[1], d.vGazeTarget.v[2]};
+        if (!eye_dedup_.ShouldEmit(valid, target)) return;
         vr::VRDriverInput()->UpdateEyeTrackingComponent(eye_tracking_, &d, 0.0);
     }
 
@@ -555,6 +558,7 @@ private:
     uint32_t last_dp_mode_ = 0;
     float last_ipd_ = 0.064f;
     vr::VRInputComponentHandle_t eye_tracking_ = vr::k_ulInvalidInputComponentHandle;
+    pico_bridge::EyeTrackingDedup eye_dedup_;
     AudioNodes audio_nodes_;
     std::chrono::steady_clock::time_point next_audio_check_{};
     bool has_eye_to_head_ = false;

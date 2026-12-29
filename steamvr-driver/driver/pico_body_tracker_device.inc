@@ -25,7 +25,10 @@ public:
         return vr::VRInitError_None;
     }
 
-    void Deactivate() override { object_id_ = vr::k_unTrackedDeviceIndexInvalid; }
+    void Deactivate() override {
+        object_id_ = vr::k_unTrackedDeviceIndexInvalid;
+        dedup_.Reset();
+    }
     void EnterStandby() override {}
     void* GetComponent(const char*) override { return nullptr; }
     void DebugRequest(const char*, char* pchResponseBuffer, uint32_t unResponseBufferSize) override {
@@ -39,6 +42,7 @@ public:
     void UpdateFromBridge(const BridgeBodyTrackerData& t) {
         if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
         const bool active = t.active != 0;
+        if (!dedup_.ShouldEmit(active, t)) return;
         vr::DriverPose_t p = MakePose(active, t.pos, t.rot, t.lin_vel, t.ang_vel);
         if (!active) {
             p.deviceIsConnected = false;
@@ -49,10 +53,7 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             pose_ = p;
         }
-        if (active || was_connected_) {
-            vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, p, sizeof(vr::DriverPose_t));
-            was_connected_ = active;
-        }
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, p, sizeof(vr::DriverPose_t));
     }
 
     size_t slot() const { return slot_; }
@@ -61,7 +62,7 @@ private:
     size_t slot_;
     const char* serial_;
     const char* controller_type_;
-    bool was_connected_ = false;
+    pico_bridge::BodyTrackerDedup<BridgeBodyTrackerData> dedup_;
     uint32_t object_id_ = vr::k_unTrackedDeviceIndexInvalid;
     vr::PropertyContainerHandle_t prop_container_ = vr::k_ulInvalidPropertyContainer;
     std::mutex mu_;

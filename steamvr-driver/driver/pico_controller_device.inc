@@ -422,6 +422,8 @@ public:
     void Deactivate() override {
         skeleton_ = vr::k_ulInvalidInputComponentHandle;
         object_id_ = vr::k_unTrackedDeviceIndexInvalid;
+        was_connected_ = false;
+        input_dedup_.Reset();
     }
     void EnterStandby() override {}
     void* GetComponent(const char*) override { return nullptr; }
@@ -441,20 +443,6 @@ public:
                           float jx, float jy, float trig, float grip, float battery, const float acc[3]) {
         if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
 
-        vr::DriverPose_t p = MakePose(ctrl_active, pos, rot, lin, ang);
-        // Like the official driver: the headset's linear acceleration too (angular stays 0).
-        if (ctrl_active && acc) {
-            for (int i = 0; i < 3; ++i) p.vecAcceleration[i] = std::isfinite(acc[i]) ? acc[i] : 0.0;
-        }
-        if (!ctrl_active) {
-            p.deviceIsConnected = false;
-            p.poseIsValid = false;
-            p.result = vr::TrackingResult_Running_OutOfRange;
-        }
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            pose_ = p;
-        }
         const bool prev_connected = was_connected_;
         // Bridge packets also go out for head poses, buttons and hands, each carrying the last
         // controller pose. SteamVR takes every update as "the pose now" and extrapolates it with
@@ -465,6 +453,20 @@ public:
                                std::memcmp(pos, last_pos_, sizeof(last_pos_)) == 0 &&
                                std::memcmp(rot, last_rot_, sizeof(last_rot_)) == 0;
         if ((ctrl_active || prev_connected) && !same_pose) {
+            vr::DriverPose_t p = MakePose(ctrl_active, pos, rot, lin, ang);
+            // Like the official driver: the headset's linear acceleration too (angular stays 0).
+            if (ctrl_active && acc) {
+                for (int i = 0; i < 3; ++i) p.vecAcceleration[i] = std::isfinite(acc[i]) ? acc[i] : 0.0;
+            }
+            if (!ctrl_active) {
+                p.deviceIsConnected = false;
+                p.poseIsValid = false;
+                p.result = vr::TrackingResult_Running_OutOfRange;
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                pose_ = p;
+            }
             vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, p, sizeof(vr::DriverPose_t));
             was_connected_ = ctrl_active;
             if (ctrl_active) {
@@ -487,29 +489,40 @@ public:
         }
         auto* inp = vr::VRDriverInput();
         if (ctrl_active) {
-            inp->UpdateBooleanComponent(ax_click_, (btns & kBtnAXClick) != 0, 0.0);
-            inp->UpdateBooleanComponent(ax_touch_, (btns & kBtnAXTouch) != 0, 0.0);
-            inp->UpdateBooleanComponent(by_click_, (btns & kBtnBYClick) != 0, 0.0);
-            inp->UpdateBooleanComponent(by_touch_, (btns & kBtnBYTouch) != 0, 0.0);
-            inp->UpdateBooleanComponent(trig_click_, (btns & kBtnTriggerClick) != 0, 0.0);
-            inp->UpdateBooleanComponent(trig_touch_, (btns & kBtnTriggerTouch) != 0, 0.0);
-            inp->UpdateScalarComponent(trig_val_, trig, 0.0);
-            inp->UpdateBooleanComponent(grip_click_, (btns & kBtnGripClick) != 0, 0.0);
-            inp->UpdateBooleanComponent(grip_touch_, grip > 0.1f, 0.0);
-            inp->UpdateScalarComponent(grip_val_, grip, 0.0);
-            inp->UpdateBooleanComponent(joy_click_, (btns & kBtnRockerClick) != 0, 0.0);
-            inp->UpdateBooleanComponent(joy_touch_, (btns & kBtnRockerTouch) != 0, 0.0);
-            inp->UpdateScalarComponent(joy_x_, jx, 0.0);
-            inp->UpdateScalarComponent(joy_y_, jy, 0.0);
             const bool thumb_t = (btns & (kBtnThumbrestTouch | kBtnRockerTouch | kBtnAXTouch | kBtnBYTouch)) != 0;
-            inp->UpdateBooleanComponent(thumbrest_touch_, (btns & kBtnThumbrestTouch) != 0, 0.0);
-            if (is_left_) {
-                inp->UpdateBooleanComponent(menu_click_, (btns & kBtnMenuClick) != 0, 0.0);
-                inp->UpdateBooleanComponent(menu_touch_, (btns & kBtnMenuClick) != 0, 0.0);
-            } else {
-                inp->UpdateBooleanComponent(home_click_, (btns & kBtnHomeClick) != 0, 0.0);
+            const auto delta = input_dedup_.Update(btns, jx, jy, trig, grip, thumb_t);
+            if (delta.buttons) {
+                inp->UpdateBooleanComponent(ax_click_, (btns & kBtnAXClick) != 0, 0.0);
+                inp->UpdateBooleanComponent(ax_touch_, (btns & kBtnAXTouch) != 0, 0.0);
+                inp->UpdateBooleanComponent(by_click_, (btns & kBtnBYClick) != 0, 0.0);
+                inp->UpdateBooleanComponent(by_touch_, (btns & kBtnBYTouch) != 0, 0.0);
+                inp->UpdateBooleanComponent(trig_click_, (btns & kBtnTriggerClick) != 0, 0.0);
+                inp->UpdateBooleanComponent(trig_touch_, (btns & kBtnTriggerTouch) != 0, 0.0);
+                inp->UpdateBooleanComponent(grip_click_, (btns & kBtnGripClick) != 0, 0.0);
+                inp->UpdateBooleanComponent(joy_click_, (btns & kBtnRockerClick) != 0, 0.0);
+                inp->UpdateBooleanComponent(joy_touch_, (btns & kBtnRockerTouch) != 0, 0.0);
+                inp->UpdateBooleanComponent(thumbrest_touch_, (btns & kBtnThumbrestTouch) != 0, 0.0);
+                if (is_left_) {
+                    inp->UpdateBooleanComponent(menu_click_, (btns & kBtnMenuClick) != 0, 0.0);
+                    inp->UpdateBooleanComponent(menu_touch_, (btns & kBtnMenuClick) != 0, 0.0);
+                } else {
+                    inp->UpdateBooleanComponent(home_click_, (btns & kBtnHomeClick) != 0, 0.0);
+                }
             }
-            if (skeleton_ != vr::k_ulInvalidInputComponentHandle) {
+            if (delta.trig) {
+                inp->UpdateScalarComponent(trig_val_, trig, 0.0);
+            }
+            if (delta.grip) {
+                inp->UpdateBooleanComponent(grip_touch_, grip > 0.1f, 0.0);
+                inp->UpdateScalarComponent(grip_val_, grip, 0.0);
+            }
+            if (delta.joy_x) {
+                inp->UpdateScalarComponent(joy_x_, jx, 0.0);
+            }
+            if (delta.joy_y) {
+                inp->UpdateScalarComponent(joy_y_, jy, 0.0);
+            }
+            if (delta.skeleton && skeleton_ != vr::k_ulInvalidInputComponentHandle) {
                 vr::VRBoneTransform_t bones[kOpenVrBoneCount]{};
                 BuildControllerOpenVrSkeleton(is_left_, trig, grip, thumb_t, bones);
                 inp->UpdateSkeletonComponent(skeleton_, vr::VRSkeletalMotionRange_WithController,
@@ -518,6 +531,7 @@ public:
                                              bones, kOpenVrBoneCount);
             }
         } else if (prev_connected) {
+            input_dedup_.Reset();
             inp->UpdateBooleanComponent(ax_click_, false, 0.0);
             inp->UpdateBooleanComponent(ax_touch_, false, 0.0);
             inp->UpdateBooleanComponent(by_click_, false, 0.0);
@@ -548,6 +562,7 @@ private:
     float last_pos_[3]{};
     float last_rot_[4]{};
     bool was_connected_ = false;
+    pico_bridge::ControllerInputDedup input_dedup_;
     uint32_t object_id_ = vr::k_unTrackedDeviceIndexInvalid;
     vr::PropertyContainerHandle_t prop_container_ = vr::k_ulInvalidPropertyContainer;
     std::mutex mu_;

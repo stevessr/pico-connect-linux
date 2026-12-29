@@ -19,6 +19,7 @@
 
 #include "dp_direct_output.h"
 #include "nvenc_direct.h"
+#include "bridge_dedup.h"
 #include "hand_gestures.h"
 #include "swap_index.h"
 #include "stream_aadt_spv.h"

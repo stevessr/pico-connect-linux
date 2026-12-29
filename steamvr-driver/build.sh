@@ -178,6 +178,9 @@ g++ -O2 -std=c++20 -fPIC -shared -fvisibility=hidden \
 
 echo "Running driver tests..."
 g++ -O2 -std=c++20 -Wall -Wextra -Werror \
+  "${SCRIPT_DIR}/tests/bridge_dedup_test.cpp" -o "${OUT_DIR}/bridge_dedup_test"
+"${OUT_DIR}/bridge_dedup_test"
+g++ -O2 -std=c++20 -Wall -Wextra -Werror \
   "${SCRIPT_DIR}/tests/hand_gestures_test.cpp" -o "${OUT_DIR}/hand_gestures_test"
 "${OUT_DIR}/hand_gestures_test"
 g++ -O2 -std=c++20 -Wall -Wextra -Werror \
