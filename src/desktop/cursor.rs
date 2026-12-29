@@ -1,6 +1,7 @@
 //! Desktop mouse cursor style mapping (Wayland `cursor-shape-v1` + XCursor) -> PICO Connect
 //! `MouseCursorStyle`.
 
+use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_int, c_long, c_ulong, c_void};
 use std::os::fd::{AsRawFd, RawFd};
 
@@ -8,9 +9,11 @@ use crate::proto::ps_rpc::pico_connect::MouseCursorStyle;
 
 // Constants from <X11/extensions/xfixeswire.h> and <X11/Xlib.h>.
 const XFIXES_CURSOR_NOTIFY: c_int = 1;
+const XFIXES_DISPLAY_CURSOR_NOTIFY: c_int = 0;
 const XFIXES_DISPLAY_CURSOR_NOTIFY_MASK: c_ulong = 1;
 const QUEUED_ALREADY: c_int = 0;
 const QUEUED_AFTER_READING: c_int = 1;
+const ATOM_CACHE_LIMIT: usize = 1024;
 
 struct BorrowedFd(RawFd);
 
@@ -54,9 +57,23 @@ pub fn wayland_cursor_shape_to_pico_style(shape: u32) -> MouseCursorStyle {
 /// or legacy XCursor theme name (e.g. `"left_ptr"`, `"xterm"`, `"hand2"`, `"sb_h_double_arrow"`)
 /// to PICO Connect's `MouseCursorStyle`.
 pub fn cursor_name_to_pico_style(name: &str) -> MouseCursorStyle {
-    let norm = name.trim().to_ascii_lowercase().replace('_', "-");
-    match norm.as_str() {
-        "" => MouseCursorStyle::KMouseCursorStyleUnknown,
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return MouseCursorStyle::KMouseCursorStyleUnknown;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.len() > 64 {
+        return MouseCursorStyle::KMouseCursorStyleDefault;
+    }
+    let mut buf = [0u8; 64];
+    for (dst, &b) in buf.iter_mut().zip(bytes) {
+        *dst = match b {
+            b'_' => b'-',
+            _ => b.to_ascii_lowercase(),
+        };
+    }
+    let norm = std::str::from_utf8(&buf[..bytes.len()]).unwrap_or("");
+    match norm {
         "default" | "left-ptr" | "arrow" | "top-left-arrow" | "context-menu" | "help"
         | "question-arrow" | "progress" | "left-ptr-watch" | "half-busy" | "wait" | "watch"
         | "alias" | "link" | "copy" | "dnd-copy" | "dnd-link" | "zoom-in" | "zoom-out" => {
@@ -99,6 +116,32 @@ pub fn cursor_name_to_pico_style(name: &str) -> MouseCursorStyle {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct XFixesCursorNotifyEvent {
+    type_: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut c_void,
+    window: c_ulong,
+    subtype: c_int,
+    cursor_serial: c_ulong,
+    timestamp: c_ulong,
+    cursor_name: c_ulong,
+}
+
+const _: () =
+    assert!(std::mem::size_of::<XFixesCursorNotifyEvent>() <= std::mem::size_of::<[c_long; 24]>());
+const _: () = assert!(
+    std::mem::align_of::<XFixesCursorNotifyEvent>() <= std::mem::align_of::<[c_long; 24]>()
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CursorNotify {
+    cursor_serial: c_ulong,
+    cursor_name: c_ulong,
+}
+
+#[repr(C)]
 struct XFixesCursorImage {
     x: i16,
     y: i16,
@@ -119,10 +162,70 @@ type FnXConnectionNumber = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnXFlush = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnXEventsQueued = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type FnXNextEvent = unsafe extern "C" fn(*mut c_void, *mut c_long) -> c_int;
+type FnXGetAtomName = unsafe extern "C" fn(*mut c_void, c_ulong) -> *mut c_char;
 type FnXFixesQueryExtension = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> c_int;
 type FnXFixesSelectCursorInput = unsafe extern "C" fn(*mut c_void, c_ulong, c_ulong);
 type FnXFixesGetCursorImage = unsafe extern "C" fn(*mut c_void) -> *mut XFixesCursorImage;
 type FnXFree = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+#[derive(Default)]
+struct CursorNotifyTracker {
+    last_serial: c_ulong,
+    last_style: MouseCursorStyle,
+    atom_cache: HashMap<c_ulong, MouseCursorStyle>,
+}
+
+impl CursorNotifyTracker {
+    fn new() -> Self {
+        Self {
+            last_serial: 0,
+            last_style: MouseCursorStyle::KMouseCursorStyleUnknown,
+            atom_cache: HashMap::new(),
+        }
+    }
+
+    fn record_style(&mut self, style: MouseCursorStyle) -> Option<MouseCursorStyle> {
+        if style != self.last_style {
+            self.last_style = style;
+            Some(style)
+        } else {
+            None
+        }
+    }
+
+    fn cache_atom(&mut self, atom: c_ulong, style: MouseCursorStyle) {
+        if atom != 0 && self.atom_cache.len() < ATOM_CACHE_LIMIT {
+            self.atom_cache.insert(atom, style);
+        }
+    }
+
+    /// Resolve a parsed `XFixesCursorNotifyEvent` without transferring cursor RGBA bitmaps.
+    /// Returns `Ok(changed_style)` when handled via serial/atom cache (or `XGetAtomName`),
+    /// or `Err(())` when `cursor_name == 0` and the caller should fall back to
+    /// `XFixesGetCursorImage`.
+    fn handle_notify(
+        &mut self,
+        notify: CursorNotify,
+        mut resolve_atom: impl FnMut(c_ulong) -> Option<MouseCursorStyle>,
+    ) -> Result<Option<MouseCursorStyle>, ()> {
+        if notify.cursor_serial == self.last_serial {
+            return Ok(None);
+        }
+        if notify.cursor_name == 0 {
+            return Err(());
+        }
+        self.last_serial = notify.cursor_serial;
+        let style = if let Some(&cached) = self.atom_cache.get(&notify.cursor_name) {
+            cached
+        } else if let Some(resolved) = resolve_atom(notify.cursor_name) {
+            self.cache_atom(notify.cursor_name, resolved);
+            resolved
+        } else {
+            MouseCursorStyle::KMouseCursorStyleDefault
+        };
+        Ok(self.record_style(style))
+    }
+}
 
 /// Optional runtime cursor-shape observer via XWayland/X11 `libXfixes.so.3` (`dlopen`, no
 /// link-time X11 dependency). Uses `XFixesSelectCursorInput` + `AsyncFd` for zero-polling
@@ -139,10 +242,10 @@ pub struct CursorStyleObserver {
     x_close_display: FnXCloseDisplay,
     x_events_queued: FnXEventsQueued,
     x_next_event: FnXNextEvent,
+    x_get_atom_name: FnXGetAtomName,
     xfixes_get_cursor_image: FnXFixesGetCursorImage,
     x_free: FnXFree,
-    last_serial: c_ulong,
-    last_style: MouseCursorStyle,
+    tracker: CursorNotifyTracker,
 }
 
 // SAFETY: Only accessed from the single polling task that owns it (`&mut self`).
@@ -172,6 +275,7 @@ impl CursorStyleObserver {
             let sym_flush = libc::dlsym(x11_lib, c"XFlush".as_ptr());
             let sym_queued = libc::dlsym(x11_lib, c"XEventsQueued".as_ptr());
             let sym_next = libc::dlsym(x11_lib, c"XNextEvent".as_ptr());
+            let sym_atom_name = libc::dlsym(x11_lib, c"XGetAtomName".as_ptr());
             let sym_free = libc::dlsym(x11_lib, c"XFree".as_ptr());
             let sym_query = libc::dlsym(xfixes_lib, c"XFixesQueryExtension".as_ptr());
             let sym_select = libc::dlsym(xfixes_lib, c"XFixesSelectCursorInput".as_ptr());
@@ -183,6 +287,7 @@ impl CursorStyleObserver {
                 || sym_flush.is_null()
                 || sym_queued.is_null()
                 || sym_next.is_null()
+                || sym_atom_name.is_null()
                 || sym_free.is_null()
                 || sym_query.is_null()
                 || sym_select.is_null()
@@ -200,6 +305,7 @@ impl CursorStyleObserver {
             let x_flush = std::mem::transmute::<*mut c_void, FnXFlush>(sym_flush);
             let x_events_queued = std::mem::transmute::<*mut c_void, FnXEventsQueued>(sym_queued);
             let x_next_event = std::mem::transmute::<*mut c_void, FnXNextEvent>(sym_next);
+            let x_get_atom_name = std::mem::transmute::<*mut c_void, FnXGetAtomName>(sym_atom_name);
             let x_free = std::mem::transmute::<*mut c_void, FnXFree>(sym_free);
             let xfixes_query_ext =
                 std::mem::transmute::<*mut c_void, FnXFixesQueryExtension>(sym_query);
@@ -246,10 +352,10 @@ impl CursorStyleObserver {
                 x_close_display,
                 x_events_queued,
                 x_next_event,
+                x_get_atom_name,
                 xfixes_get_cursor_image,
                 x_free,
-                last_serial: 0,
-                last_style: MouseCursorStyle::KMouseCursorStyleUnknown,
+                tracker: CursorNotifyTracker::new(),
             })
         }
     }
@@ -260,19 +366,47 @@ impl CursorStyleObserver {
         x_next_event: FnXNextEvent,
         cursor_notify_event: c_int,
         mode: c_int,
-    ) -> bool {
-        let mut saw = false;
+    ) -> Option<CursorNotify> {
+        let mut latest = None;
         let mut ev_buf = [0 as c_long; 24];
         unsafe {
             while x_events_queued(display, mode) > 0 {
                 x_next_event(display, ev_buf.as_mut_ptr());
                 let ev_type = (ev_buf.as_ptr() as *const c_int).read();
                 if ev_type == cursor_notify_event {
-                    saw = true;
+                    let ev = &*(ev_buf.as_ptr() as *const XFixesCursorNotifyEvent);
+                    if ev.subtype == XFIXES_DISPLAY_CURSOR_NOTIFY {
+                        latest = Some(CursorNotify {
+                            cursor_serial: ev.cursor_serial,
+                            cursor_name: ev.cursor_name,
+                        });
+                    }
                 }
             }
         }
-        saw
+        latest
+    }
+
+    fn resolve_cursor_notify(&mut self, notify: CursorNotify) -> Option<MouseCursorStyle> {
+        let display = self.display;
+        let x_get_atom_name = self.x_get_atom_name;
+        let x_free = self.x_free;
+        match self.tracker.handle_notify(notify, |atom| unsafe {
+            let name_ptr = x_get_atom_name(display, atom);
+            if name_ptr.is_null() {
+                return None;
+            }
+            let cstr = CStr::from_ptr(name_ptr);
+            let style = match cstr.to_str() {
+                Ok(s) => cursor_name_to_pico_style(s),
+                Err(_) => cursor_name_to_pico_style(&cstr.to_string_lossy()),
+            };
+            x_free(name_ptr.cast());
+            Some(style)
+        }) {
+            Ok(changed) => changed,
+            Err(()) => self.poll_changed(),
+        }
     }
 
     /// Wait until the XFixes cursor style changes (cancel-safe).
@@ -298,13 +432,13 @@ impl CursorStyleObserver {
         let x_next_event = self.x_next_event;
         let cursor_notify_event = self.cursor_notify_event;
         loop {
-            if Self::drain_cursor_events(
+            if let Some(notify) = Self::drain_cursor_events(
                 self.display,
                 x_events_queued,
                 x_next_event,
                 cursor_notify_event,
                 QUEUED_ALREADY,
-            ) && let Some(style) = self.poll_changed()
+            ) && let Some(style) = self.resolve_cursor_notify(notify)
             {
                 return Some(style);
             }
@@ -330,7 +464,7 @@ impl CursorStyleObserver {
                     _ => return None,
                 }
             }
-            let saw = Self::drain_cursor_events(
+            let notify = Self::drain_cursor_events(
                 self.display,
                 x_events_queued,
                 x_next_event,
@@ -339,7 +473,9 @@ impl CursorStyleObserver {
             );
             guard.clear_ready();
             drop(guard);
-            if saw && let Some(style) = self.poll_changed() {
+            if let Some(notify) = notify
+                && let Some(style) = self.resolve_cursor_notify(notify)
+            {
                 return Some(style);
             }
         }
@@ -353,25 +489,25 @@ impl CursorStyleObserver {
                 return None;
             }
             let serial = (*img).cursor_serial;
-            let style = if serial == self.last_serial {
+            if serial == self.tracker.last_serial {
                 (self.x_free)(img.cast());
                 return None;
+            }
+            self.tracker.last_serial = serial;
+            let atom = (*img).atom;
+            let style = if (*img).name.is_null() {
+                MouseCursorStyle::KMouseCursorStyleDefault
             } else {
-                self.last_serial = serial;
-                if (*img).name.is_null() {
-                    MouseCursorStyle::KMouseCursorStyleDefault
-                } else {
-                    let s = CStr::from_ptr((*img).name).to_string_lossy();
-                    cursor_name_to_pico_style(&s)
-                }
+                let cstr = CStr::from_ptr((*img).name);
+                let style = match cstr.to_str() {
+                    Ok(s) => cursor_name_to_pico_style(s),
+                    Err(_) => cursor_name_to_pico_style(&cstr.to_string_lossy()),
+                };
+                self.tracker.cache_atom(atom, style);
+                style
             };
             (self.x_free)(img.cast());
-            if style != self.last_style {
-                self.last_style = style;
-                Some(style)
-            } else {
-                None
-            }
+            self.tracker.record_style(style)
         }
     }
 }
@@ -488,8 +624,139 @@ mod tests {
     #[test]
     fn xfixes_and_xlib_wire_constants_match_headers() {
         assert_eq!(XFIXES_CURSOR_NOTIFY, 1);
+        assert_eq!(XFIXES_DISPLAY_CURSOR_NOTIFY, 0);
         assert_eq!(XFIXES_DISPLAY_CURSOR_NOTIFY_MASK, 1);
         assert_eq!(QUEUED_ALREADY, 0);
         assert_eq!(QUEUED_AFTER_READING, 1);
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn xfixes_cursor_notify_event_layout_matches_lp64_header() {
+        use std::mem::{offset_of, size_of};
+        assert_eq!(offset_of!(XFixesCursorNotifyEvent, type_), 0);
+        assert_eq!(offset_of!(XFixesCursorNotifyEvent, serial), 8);
+        assert_eq!(offset_of!(XFixesCursorNotifyEvent, send_event), 16);
+        assert_eq!(offset_of!(XFixesCursorNotifyEvent, display), 24);
+        assert_eq!(offset_of!(XFixesCursorNotifyEvent, window), 32);
+        assert_eq!(offset_of!(XFixesCursorNotifyEvent, subtype), 40);
+        assert_eq!(offset_of!(XFixesCursorNotifyEvent, cursor_serial), 48);
+        assert_eq!(offset_of!(XFixesCursorNotifyEvent, timestamp), 56);
+        assert_eq!(offset_of!(XFixesCursorNotifyEvent, cursor_name), 64);
+        assert_eq!(size_of::<XFixesCursorNotifyEvent>(), 72);
+    }
+
+    #[test]
+    fn cursor_name_normalization_handles_edge_cases_without_allocating() {
+        assert_eq!(
+            cursor_name_to_pico_style(""),
+            MouseCursorStyle::KMouseCursorStyleUnknown
+        );
+        assert_eq!(
+            cursor_name_to_pico_style("   \t\n "),
+            MouseCursorStyle::KMouseCursorStyleUnknown
+        );
+        assert_eq!(
+            cursor_name_to_pico_style("  SB_H_DOUBLE_ARROW \n"),
+            MouseCursorStyle::KMouseCursorStyleResizeHorizontal
+        );
+        assert_eq!(
+            cursor_name_to_pico_style(&"a".repeat(80)),
+            MouseCursorStyle::KMouseCursorStyleDefault
+        );
+        assert_eq!(
+            cursor_name_to_pico_style("自定义光标"),
+            MouseCursorStyle::KMouseCursorStyleDefault
+        );
+    }
+
+    #[test]
+    fn cursor_notify_tracker_caches_atoms_skips_same_serial_and_falls_back_for_unnamed() {
+        let mut tracker = CursorNotifyTracker::new();
+        let mut lookups = 0usize;
+
+        // First unseen atom resolves once and emits style change.
+        let r1 = tracker.handle_notify(
+            CursorNotify {
+                cursor_serial: 10,
+                cursor_name: 42,
+            },
+            |atom| {
+                assert_eq!(atom, 42);
+                lookups += 1;
+                Some(MouseCursorStyle::KMouseCursorStyleText)
+            },
+        );
+        assert_eq!(r1, Ok(Some(MouseCursorStyle::KMouseCursorStyleText)));
+        assert_eq!(lookups, 1);
+
+        // Same serial skips completely without atom lookup.
+        let r2 = tracker.handle_notify(
+            CursorNotify {
+                cursor_serial: 10,
+                cursor_name: 42,
+            },
+            |_| {
+                lookups += 1;
+                Some(MouseCursorStyle::KMouseCursorStyleHand)
+            },
+        );
+        assert_eq!(r2, Ok(None));
+        assert_eq!(lookups, 1);
+
+        // Different serial with cached atom reuses cache (0 lookups) and suppresses unchanged style.
+        let r3 = tracker.handle_notify(
+            CursorNotify {
+                cursor_serial: 11,
+                cursor_name: 42,
+            },
+            |_| {
+                lookups += 1;
+                Some(MouseCursorStyle::KMouseCursorStyleHand)
+            },
+        );
+        assert_eq!(r3, Ok(None));
+        assert_eq!(lookups, 1);
+
+        // Different atom resolves once and emits new style; switching back to atom 42 hits cache.
+        let r4 = tracker.handle_notify(
+            CursorNotify {
+                cursor_serial: 12,
+                cursor_name: 99,
+            },
+            |_| {
+                lookups += 1;
+                Some(MouseCursorStyle::KMouseCursorStyleHand)
+            },
+        );
+        assert_eq!(r4, Ok(Some(MouseCursorStyle::KMouseCursorStyleHand)));
+        assert_eq!(lookups, 2);
+
+        let r5 = tracker.handle_notify(
+            CursorNotify {
+                cursor_serial: 13,
+                cursor_name: 42,
+            },
+            |_| {
+                lookups += 1;
+                None
+            },
+        );
+        assert_eq!(r5, Ok(Some(MouseCursorStyle::KMouseCursorStyleText)));
+        assert_eq!(lookups, 2);
+
+        // Unnamed cursor (cursor_name == 0) requests XFixesGetCursorImage fallback.
+        let r6 = tracker.handle_notify(
+            CursorNotify {
+                cursor_serial: 14,
+                cursor_name: 0,
+            },
+            |_| {
+                lookups += 1;
+                None
+            },
+        );
+        assert_eq!(r6, Err(()));
+        assert_eq!(lookups, 2);
     }
 }
