@@ -51,7 +51,7 @@ pub(super) fn stream(
         output,
         cfg.fps,
         node,
-        sender.benchmark_origin.is_some(),
+        sender.benchmark_origin.is_some() || !cfg.tuning.effective_damage_tracking(),
         current_mode.tiled,
     )?;
     cap.set_output_refresh_mhz(output_refresh_mhz);

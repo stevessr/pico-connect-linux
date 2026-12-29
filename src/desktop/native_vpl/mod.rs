@@ -35,6 +35,7 @@ unsafe extern "C" {
         low_power: i32,
         tile_cols: i32,
         async_depth: i32,
+        intra_refresh: i32,
         error: *mut c_char,
     ) -> *mut c_void;
     fn pico_vpl_set_bitrate(s: *mut c_void, kbps: i32, error: *mut c_char) -> i32;
@@ -212,6 +213,7 @@ impl Encoder {
                 i32::from(low_power),
                 tile_cols as i32,
                 async_depth.clamp(1, 2) as i32,
+                i32::from(cfg.tuning.effective_intra_refresh()),
                 error.as_mut_ptr(),
             )
         };

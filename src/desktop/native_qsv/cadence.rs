@@ -88,7 +88,7 @@ pub(super) fn fast_mode_for(cfg: &VideoEncoderConfig, pad: u32, active_streams: 
     FastMode {
         low_power,
         tile_cols: tile_cols_for(cfg, pad, low_power, vcs_engines, active_streams),
-        tiled: std::env::var_os("PICO_QSV_TILED").is_none_or(|v| v != "0"),
+        tiled: cfg.tuning.effective_intel_tiled_dmabuf(),
     }
 }
 

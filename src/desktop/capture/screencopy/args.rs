@@ -245,11 +245,13 @@ pub(in crate::desktop::capture) fn should_skip_dmabuf_for_intel_hevc(
         && intel_hevc_no_pframes
 }
 
-pub(in crate::desktop::capture) fn vaapi_prefer_low_power() -> bool {
+pub(in crate::desktop::capture) fn vaapi_prefer_low_power(
+    tuning: crate::media::encoder::PerformanceTuning,
+) -> bool {
     if let Ok(v) = std::env::var("PICO_VAAPI_LOW_POWER") {
         return v != "0";
     }
-    is_intel_vaapi_render_node()
+    tuning.vaapi_low_power && is_intel_vaapi_render_node()
 }
 
 pub(in crate::desktop::capture) fn vaapi_dmabuf_device_eligible(device: Option<&str>) -> bool {

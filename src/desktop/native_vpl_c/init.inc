@@ -30,7 +30,8 @@ static int load_vpl_syms(PicoVpl *s, char *error) {
 PicoVpl *pico_vpl_open(const char *node, unsigned w, unsigned h, unsigned pad,
                        unsigned rotation, int codec_id, int fps, int kbps,
                        int bt601, int full, int p010, int low_power,
-                       int tile_cols, int async_depth, char *error) {
+                       int tile_cols, int async_depth, int intra_refresh,
+                       char *error) {
     PicoVpl *s = calloc(1, sizeof(*s));
     REQUIRE(s);
     if (async_depth < 1) async_depth = 1;
@@ -168,7 +169,11 @@ PicoVpl *pico_vpl_open(const char *node, unsigned w, unsigned h, unsigned pad,
     int want_gdr = (codec_id == 1 || codec_id == 2);
     if (want_gdr) {
         const char *gdr_env = getenv("PICO_INTRA_REFRESH");
-        if (gdr_env && strcmp(gdr_env, "0") == 0) want_gdr = 0;
+        if (gdr_env) {
+            want_gdr = strcmp(gdr_env, "0") != 0;
+        } else if (intra_refresh == 0 || intra_refresh == 1) {
+            want_gdr = intra_refresh != 0;
+        }
     }
     if (want_gdr) {
         int refresh_cnt = fps / 2;

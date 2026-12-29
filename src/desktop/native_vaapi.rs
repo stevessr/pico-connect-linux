@@ -223,9 +223,14 @@ pub(super) fn run(
     crate::thread_sched::configure_realtime_media_thread("desktop-vaapi");
     let node = cfg.device.as_deref().unwrap_or("/dev/dri/renderD128");
     let measuring = sender.benchmark_origin.is_some();
-    let mut cap = Capture::open_qsv(output, cfg.fps, node, measuring, true)?;
-    let low_power = cfg.codec != VideoCodecType::KAv1
-        && std::env::var_os("PICO_VAAPI_LOW_POWER").is_none_or(|v| v != "0");
+    let mut cap = Capture::open_qsv(
+        output,
+        cfg.fps,
+        node,
+        measuring || !cfg.tuning.effective_damage_tracking(),
+        cfg.tuning.effective_intel_tiled_dmabuf(),
+    )?;
+    let low_power = cfg.codec != VideoCodecType::KAv1 && cfg.tuning.effective_vaapi_low_power();
     let mut enc = match VaapiEncoder::open(cfg, pad, rotation, low_power) {
         Ok(e) => e,
         Err(err) if low_power => {
@@ -352,8 +357,7 @@ pub(super) fn run_pipewire(
         pico_pw_open(fd, pw.node_id, cfg.fps, mods.as_ptr(), mods.len(), mods.as_ptr(), mods.len())
     });
     ensure!(!cap.0.is_null(), "native PipeWire open failed for VA-API");
-    let low_power = cfg.codec != VideoCodecType::KAv1
-        && std::env::var_os("PICO_VAAPI_LOW_POWER").is_none_or(|v| v != "0");
+    let low_power = cfg.codec != VideoCodecType::KAv1 && cfg.tuning.effective_vaapi_low_power();
     let mut enc = match VaapiEncoder::open(cfg, pad, rotation, low_power) {
         Ok(e) => e,
         Err(_err) if low_power => VaapiEncoder::open(cfg, pad, rotation, false)?,

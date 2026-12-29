@@ -81,7 +81,7 @@ pub(super) async fn run_ffmpeg_loop(
     );
     let mut dma = transform.filter(|_| vaapi_candidate && !skip_vaapi_hevc);
     let mut nvenc = transform.filter(|_| nvenc_candidate);
-    let mut vaapi_low_power = vaapi_prefer_low_power();
+    let mut vaapi_low_power = vaapi_prefer_low_power(cfg.tuning);
 
     'encoder_loop: while !*stop_rx.borrow() {
         let direct = dma.is_some() || nvenc.is_some();

@@ -226,6 +226,12 @@ fn hevc_prefers_low_power_and_dual_vdbox_tiling() {
         assert!(!mode.low_power);
         assert_eq!(mode.tile_cols, 0);
     }
+    if std::env::var_os("PICO_QSV_TILED").is_none() {
+        cfg.tuning.intel_tiled_dmabuf = false;
+        assert!(!fast_mode_for(&cfg, 0, 1).tiled);
+        cfg.tuning.intel_tiled_dmabuf = true;
+        assert!(fast_mode_for(&cfg, 0, 1).tiled);
+    }
 }
 
 #[test]

@@ -208,7 +208,7 @@ pub(in crate::desktop) fn run(
     let transform = layout.output_transform(output).context(OutputUnknown)?;
     let rotation = native_transform(transform).context("unsupported rotation")?;
     let lp = low_power_enabled(cfg);
-    let tiled = std::env::var_os("PICO_QSV_TILED").is_none_or(|v| v != "0");
+    let tiled = cfg.tuning.effective_intel_tiled_dmabuf();
     let vcs = cfg
         .device
         .as_deref()
@@ -276,15 +276,18 @@ fn stream(
 ) -> Result<()> {
     let node = cfg.device.as_deref().context("missing VPL DRM node")?;
     let measuring = sender.benchmark_origin.is_some();
-    let mut cap = Capture::open_qsv(output, cfg.fps, node, measuring, tiled)?;
+    let mut cap = Capture::open_qsv(
+        output,
+        cfg.fps,
+        node,
+        measuring || !cfg.tuning.effective_damage_tracking(),
+        tiled,
+    )?;
     cap.set_output_refresh_mhz(output_refresh_mhz);
     let kbps = cfg
         .bitrate_kbps
         .clamp(500, crate::session::MAX_DESKTOP_BITRATE_KBPS);
-    let async_depth = std::env::var("PICO_VPL_ASYNC_DEPTH")
-        .ok()
-        .and_then(|v| v.trim().parse::<u32>().ok())
-        .map_or(2, |d| d.clamp(1, 2));
+    let async_depth = cfg.tuning.effective_vpl_async_depth();
     let mut encoder =
         Encoder::open_at_rate(cfg, pad, rotation, low_power, tile_cols, kbps, async_depth)?;
     info!(

@@ -255,3 +255,80 @@ fn live_native_vpl_desktop_async_pipeline() {
         );
     }
 }
+
+#[test]
+#[ignore = "benchmarks Intel oneVPL async_depth and intra_refresh tuning toggles"]
+fn live_native_vpl_tuning_toggles() {
+    use super::super::gbm::{DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, GbmDevice};
+
+    let (_, device) = crate::media::gpu::resolve_gpu(EncoderBackend::Vpl, None).unwrap();
+    let node = device.as_deref().unwrap();
+    let gbm = GbmDevice::open_path(node).unwrap();
+    let bos = [0, 1].map(|_| gbm.alloc_linear(1920, 1080, DRM_FORMAT_ABGR8888).unwrap());
+    let vcs = crate::media::gpu::intel_vcs_engines(node);
+    let tile_cols = if vcs >= 2 { 2 } else { 0 };
+
+    for (label, async_depth, intra_refresh) in [
+        ("depth1+gdr", 1u32, true),
+        ("depth2+gdr", 2u32, true),
+        ("depth2+no-gdr", 2u32, false),
+    ] {
+        let mut cfg = VideoEncoderConfig {
+            backend: EncoderBackend::Vpl,
+            device: device.clone(),
+            codec: VideoCodecType::KH265,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            bitrate_kbps: 25_000,
+            ..Default::default()
+        };
+        cfg.tuning.intra_refresh = intra_refresh;
+        let mut enc =
+            Encoder::open_at_rate(&cfg, 0, 0, true, tile_cols, 25_000, async_depth).unwrap();
+        let active_ir = enc.intra_refresh_active();
+        if std::env::var_os("PICO_INTRA_REFRESH").is_none() {
+            assert_eq!(active_ir, intra_refresh, "{label}: intra_refresh mismatch");
+        }
+        let t0 = Instant::now();
+        let mut count = 0usize;
+        for i in 0..30usize {
+            let slot = i & 1;
+            enc.sync_slot(slot).unwrap();
+            let frame = QsvFrame {
+                slot,
+                allocation: (slot + 1) as u64,
+                fd: std::os::fd::AsFd::as_fd(&bos[slot].fd),
+                width: 1920,
+                height: 1080,
+                stride: bos[slot].stride,
+                fourcc: DRM_FORMAT_ABGR8888,
+                modifier: DRM_FORMAT_MOD_LINEAR,
+            };
+            if enc.inflight() >= async_depth as usize
+                && let Some((pts, au)) = enc.collect().unwrap()
+            {
+                if pts == 0 {
+                    assert!(is_desktop_keyframe_au(cfg.codec, au));
+                }
+                count += 1;
+            }
+            let _ = enc.submit(Some(&frame), i == 0).unwrap();
+        }
+        while enc.inflight() > 0 {
+            if let Some((pts, au)) = enc.collect().unwrap() {
+                if pts == 0 {
+                    assert!(is_desktop_keyframe_au(cfg.codec, au));
+                }
+                count += 1;
+            }
+        }
+        let elapsed = t0.elapsed();
+        let fps = count as f64 / elapsed.as_secs_f64();
+        eprintln!(
+            "oneVPL {label}: {count}/30 frames ({fps:.1} FPS, avg {:.2} ms) intra_refresh={active_ir}",
+            elapsed.as_secs_f64() * 1000.0 / count.max(1) as f64
+        );
+        assert!(count >= 29, "{label}: unexpected buffering {count}/30");
+    }
+}
