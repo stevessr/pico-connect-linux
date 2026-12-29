@@ -133,21 +133,16 @@ pub(super) fn spawn_fallback_pipeline(
                 let mut logged_first_pose = false;
                 let mut last_rate_change = Instant::now();
                 let mut rate = per_eye_cfg.bitrate_kbps;
-
-                while !*stop_prod.borrow() {
-                    if left_raw_tx.is_closed() && right_raw_tx.is_closed() {
-                        break;
-                    }
-
+                let mut last_hmd_active = false;
+                let mut last_hmd_pos = [0.0f32; 3];
+                let sample_pose = |logged_first_pose: &mut bool,
+                                       last_hmd_active: &mut bool,
+                                       last_hmd_pos: &mut [f32; 3]| {
                     let snap = hub.capture_pose_sample();
-                    // Apply only the latest target on a shared clock.
-                    if fallback_rate_due(rate, snap.enc_bitrate_kbps, last_rate_change.elapsed()) {
-                        rate = snap.enc_bitrate_kbps;
-                        last_rate_change = Instant::now();
-                        rate_tx.send_replace(rate);
-                    }
-                    if snap.hmd_active && !logged_first_pose {
-                        logged_first_pose = true;
+                    *last_hmd_active = snap.hmd_active;
+                    *last_hmd_pos = snap.hmd_position;
+                    if snap.hmd_active && !*logged_first_pose {
+                        *logged_first_pose = true;
                         debug!(
                             pos = ?snap.hmd_position,
                             rot = ?snap.hmd_orientation,
@@ -181,6 +176,21 @@ pub(super) fn spawn_fallback_pipeline(
                     } else {
                         [0.5, 0.5]
                     };
+                    (snap, capture_ns, pose_hdr, pose_ts, left_gaze, right_gaze)
+                };
+
+                while !*stop_prod.borrow() {
+                    if left_raw_tx.is_closed() && right_raw_tx.is_closed() {
+                        break;
+                    }
+
+                    // Check bitrate target lock-free; defer pose lock + now_ns() until a frame arrives.
+                    let cur_bitrate = hub.enc_bitrate_kbps();
+                    if fallback_rate_due(rate, cur_bitrate, last_rate_change.elapsed()) {
+                        rate = cur_bitrate;
+                        last_rate_change = Instant::now();
+                        rate_tx.send_replace(rate);
+                    }
                     let sanitize_gaze = |g: [f32; 2], fallback: [f32; 2]| {
                         if g[0].is_finite()
                             && g[1].is_finite()
@@ -206,6 +216,8 @@ pub(super) fn spawn_fallback_pipeline(
                         if let Some(rx) = dmabuf_receiver.as_mut() {
                             let timeout_ms = if rx.is_connected() { 50 } else { 0 };
                             if let Some(df) = rx.poll_next(timeout_ms) {
+                                let (snap, capture_ns, pose_hdr, pose_ts, left_gaze, right_gaze) =
+                                    sample_pose(&mut logged_first_pose, &mut last_hmd_active, &mut last_hmd_pos);
                                 let meta_ts = if df.timestamp_ns > 0 {
                                     df.timestamp_ns
                                 } else {
@@ -325,6 +337,8 @@ pub(super) fn spawn_fallback_pipeline(
                             if let Some((shm_ts, shm_lg, shm_rg, shm_pose)) = reader.try_read_stereo_rgba_into(
                                 w, h, left_rgba.bytes_mut(), right_rgba.bytes_mut(),
                             ) {
+                                let (_snap, capture_ns, pose_hdr, pose_ts, left_gaze, right_gaze) =
+                                    sample_pose(&mut logged_first_pose, &mut last_hmd_active, &mut last_hmd_pos);
                                 let meta_ts = if shm_ts > 0 { shm_ts } else { capture_ns };
                                 let (frame_pose, frame_pose_ts) = if let Some(p) = shm_pose {
                                     (
@@ -381,8 +395,8 @@ pub(super) fn spawn_fallback_pipeline(
                     if last_stat_at.elapsed() >= Duration::from_secs(5) {
                         debug!(
                             shm_frames_5s = stat_shm_frames,
-                            hmd_active = snap.hmd_active,
-                            hmd_pos = ?snap.hmd_position,
+                            hmd_active = last_hmd_active,
+                            hmd_pos = ?last_hmd_pos,
                             "{}",
                             crate::i18n::tr("VR capture stats", "VR 采集统计")
                         );
@@ -394,6 +408,8 @@ pub(super) fn spawn_fallback_pipeline(
                         && frame_source != VrFrameSource::SteamVrOnly
                         && last_shm_frame_at.elapsed() > SHM_IDLE_SYNTHETIC_FALLBACK
                         && let Some((left_slot, right_slot)) = shm_encoder::reserve_raw_pair(&left_raw_tx, &right_raw_tx) {
+                            let (snap, capture_ns, pose_hdr, pose_ts, left_gaze, right_gaze) =
+                                sample_pose(&mut logged_first_pose, &mut last_hmd_active, &mut last_hmd_pos);
                             let fidx = pair_frame_index;
                             pair_frame_index = pair_frame_index.wrapping_add(1).max(1);
                             let mut left_rgba = shm_pool.acquire_for(eye_bytes);

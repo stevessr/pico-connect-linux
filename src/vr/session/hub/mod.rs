@@ -87,6 +87,8 @@ pub struct VrTrackingHub {
     /// The peer session whose headset this hub currently describes (0 = none). A session that is
     /// shutting down after a newer one took over must not reset the newer session's state.
     pub(super) owner_session: AtomicU64,
+    /// Lock-free mirror of `state.enc_bitrate_kbps` for miss-poll checks.
+    enc_bitrate_kbps: AtomicU32,
     /// DP output state last reported by the driver (`DP_STATUS_*`, `DP_STATUS_UNKNOWN` = none)
     /// and its full-modeset count.
     dp_driver_status: AtomicU32,
@@ -129,8 +131,10 @@ impl VrTrackingHub {
         let default_osc: SocketAddr = "127.0.0.1:9000".parse().unwrap();
         let rt_handle = tokio::runtime::Handle::try_current().ok();
 
+        let initial_state = VrTrackingState::default();
+        let initial_bitrate = initial_state.enc_bitrate_kbps;
         let hub = Arc::new(Self {
-            state: RwLock::new(VrTrackingState::default()),
+            state: RwLock::new(initial_state),
             revision: AtomicU64::new(1),
             ipc_tx,
             ipc_scratch: Default::default(),
@@ -155,6 +159,7 @@ impl VrTrackingHub {
                 crate::vr::controller_offset::ControllerModel::Pico4S,
             )),
             owner_session: AtomicU64::new(0),
+            enc_bitrate_kbps: AtomicU32::new(initial_bitrate),
             dp_driver_status: AtomicU32::new(DP_STATUS_UNKNOWN),
             dp_driver_modesets: AtomicU32::new(0),
             dp_reconnect_req: AtomicBool::new(false),
@@ -281,9 +286,15 @@ impl VrTrackingHub {
         st.enc_codec = codec;
         if per_eye_bitrate_kbps >= 2_000 {
             st.enc_bitrate_kbps = per_eye_bitrate_kbps;
+            self.enc_bitrate_kbps
+                .store(per_eye_bitrate_kbps, Ordering::Release);
         }
         drop(st);
         self.bridge_notify.notify_one();
+    }
+
+    pub fn enc_bitrate_kbps(&self) -> u32 {
+        self.enc_bitrate_kbps.load(Ordering::Acquire)
     }
 
     /// Update both eyes through the existing bridge without changing the
@@ -295,6 +306,7 @@ impl VrTrackingHub {
             return;
         }
         st.enc_bitrate_kbps = kbps;
+        self.enc_bitrate_kbps.store(kbps, Ordering::Release);
         drop(st);
         self.bridge_notify.notify_one();
     }

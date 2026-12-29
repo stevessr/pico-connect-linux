@@ -155,7 +155,7 @@ pub(super) enum RawEyeFrame {
     },
 }
 
-pub(super) const VR_AU_SLAB_BYTES: usize = 256 * 1024;
+pub(super) const VR_AU_SLAB_BYTES: usize = 1024 * 1024;
 
 type Raw = (RawEyeFrame, FramePoseMeta);
 type Job = (RawEyeFrame, (FramePoseMeta, bool));

@@ -382,6 +382,7 @@ pub(super) async fn run(
         });
         let mut gate = EncodedStereoGate::default();
         let mut pending = [None, None];
+        let mut latest_raw: Option<(Raw, Raw)> = None;
         let mut force = false;
         let mut first = true;
         let mut has_output = false;
@@ -434,9 +435,51 @@ pub(super) async fn run(
                         if has_output && !gate.ready { continue; }
                         force = false;
                     }
-                    // Either submit both or drop both before encoding.
-                    if lm.frame_index == rm.frame_index
-                        && let (Ok(lp), Ok(rp)) = (l.input.try_reserve(), r.input.try_reserve()) {
+                    // Either submit both or keep the newest pair for when both inputs free up.
+                    if lm.frame_index == rm.frame_index {
+                        if let (Ok(lp), Ok(rp)) = (l.input.try_reserve(), r.input.try_reserve()) {
+                            latest_raw = None;
+                            if crate::media::timing::enabled()
+                                && let Some(at) = lm.captured_at
+                            {
+                                raw_queue_samples.record(
+                                    "vr_raw_queue",
+                                    "vr",
+                                    read_channels()[0],
+                                    now.saturating_duration_since(at).as_micros() as u64,
+                                );
+                            }
+                            progress.submitted(now);
+                            lp.send((lrgb, (lm, force)));
+                            rp.send((rrgb, (rm, force)));
+                            force = false;
+                        } else {
+                            if latest_raw.is_some() {
+                                tracing::trace!(
+                                    frame_index = lm.frame_index,
+                                    "replaced pending unsubmitted VR raw pair with newest capture"
+                                );
+                            }
+                            latest_raw = Some(((lrgb, lm), (rrgb, rm)));
+                        }
+                    }
+                }
+                reserved = async { tokio::join!(l.input.reserve(), r.input.reserve()) }, if latest_raw.is_some() => {
+                    let (Ok(lp), Ok(rp)) = reserved else { break Exit::Fault };
+                    if let Some(((lrgb, lm), (rrgb, rm))) = latest_raw.take() {
+                        let now = Instant::now();
+                        if progress.stalled(now) { break Exit::Stall; }
+                        for rx in &mut requests {
+                            for _ in 0..rx.len() { force |= rx.try_recv().is_ok(); }
+                        }
+                        if !matches!(
+                            backend,
+                            Backend::Native | Backend::NativeVpl | Backend::NativeSvtHevc
+                        ) && force {
+                            if has_output && started.elapsed() >= Duration::from_millis(250) { break Exit::Reload; }
+                            if has_output && !gate.ready { continue; }
+                            force = false;
+                        }
                         if crate::media::timing::enabled()
                             && let Some(at) = lm.captured_at
                         {

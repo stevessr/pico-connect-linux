@@ -471,7 +471,6 @@ impl VrTrackingHub {
             eye_active: st.eye.active,
             left_gaze_2d: st.eye.left_gaze_2d,
             right_gaze_2d: st.eye.right_gaze_2d,
-            enc_bitrate_kbps: st.enc_bitrate_kbps,
         }
     }
 

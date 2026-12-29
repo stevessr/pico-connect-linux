@@ -81,7 +81,6 @@ pub(crate) struct CapturePoseSample {
     pub eye_active: bool,
     pub left_gaze_2d: [f32; 2],
     pub right_gaze_2d: [f32; 2],
-    pub enc_bitrate_kbps: u32,
 }
 
 impl Default for VrTrackingState {

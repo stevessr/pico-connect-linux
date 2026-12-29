@@ -663,3 +663,72 @@ fn live_native_vr_qsv_stereo() {
         "excessive buffering: {next:?}"
     );
 }
+
+#[tokio::test]
+async fn backpressure_keeps_newest_raw_pair_instead_of_dropping_it() {
+    let (stop, stop_rx) = watch::channel(false);
+    let (_rate, rate_rx) = watch::channel(config().bitrate_kbps);
+    let (l, lr) = mpsc::channel(4);
+    let (r, rr) = mpsc::channel(4);
+    let (workers, mut launched) = mpsc::unbounded_channel();
+    let (dmabuf_stop, _dmabuf_stop_rx) = watch::channel(false);
+    let task = tokio::spawn(run(
+        Backend::Native,
+        config(),
+        [lr, rr],
+        [0, 1].map(|_| mpsc::channel(1).1),
+        stop_rx,
+        rate_rx,
+        [5, 7].map(|c| Arc::new(AtomicU8::new(c))),
+        Arc::new(AtomicBool::new(false)),
+        dmabuf_stop,
+        move |backend, _, _, _, _, _| {
+            let (input, raw) = mpsc::channel(1);
+            let (tx, output) = mpsc::channel(8);
+            let (done_tx, done) = tokio::sync::oneshot::channel();
+            workers.send((backend, raw, tx, done_tx)).unwrap();
+            Worker {
+                input,
+                output: OutputRx::Ffmpeg(output),
+                done: Some(done),
+                prepackaged: false,
+            }
+        },
+        |_| {},
+        |_, _, _, _| true,
+    ));
+
+    let (_, mut li, _ltx, _ldone) = launched.recv().await.unwrap();
+    let (_, mut ri, _rtx, _rdone) = launched.recv().await.unwrap();
+
+    // Send frame 1 (occupies the 1-slot worker input queues).
+    l.send((RawEyeFrame::Shm(vec![1; 4].into()), meta(1))).await.unwrap();
+    r.send((RawEyeFrame::Shm(vec![1; 4].into()), meta(1))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // While frame 1 blocks the worker inputs, push frames 2 and 3.
+    l.send((RawEyeFrame::Shm(vec![2; 4].into()), meta(2))).await.unwrap();
+    r.send((RawEyeFrame::Shm(vec![2; 4].into()), meta(2))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    l.send((RawEyeFrame::Shm(vec![3; 4].into()), meta(3))).await.unwrap();
+    r.send((RawEyeFrame::Shm(vec![3; 4].into()), meta(3))).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // Drain frame 1; the next pair delivered must be newest frame 3, NOT dropped!
+    let (_, (m1l, _)) = li.recv().await.unwrap();
+    let (_, (m1r, _)) = ri.recv().await.unwrap();
+    assert_eq!((m1l.frame_index, m1r.frame_index), (1, 1));
+
+    let (_, (m2l, _)) = tokio::time::timeout(Duration::from_secs(1), li.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, (m2r, _)) = tokio::time::timeout(Duration::from_secs(1), ri.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((m2l.frame_index, m2r.frame_index), (3, 3));
+
+    let _ = stop.send(true);
+    let _ = task.await;
+}
