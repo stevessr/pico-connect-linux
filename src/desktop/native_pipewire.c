@@ -36,7 +36,10 @@ struct capture {
     struct pw_stream *stream;
     struct spa_hook listener;
     struct spa_video_info_raw fmt;
-    struct pw_buffer *held;
+    struct pw_buffer *held[2];
+    int pool_buffers;
+    int damage_valid;
+    uint32_t damage_x, damage_y, damage_w, damage_h;
     int failed, entered, ready, dma;
 };
 static pthread_once_t init_once = PTHREAD_ONCE_INIT;
@@ -45,6 +48,18 @@ static void state(void *arg, enum pw_stream_state old, enum pw_stream_state now,
     (void)old; (void)error;
     struct capture *c = arg;
     if (now == PW_STREAM_STATE_ERROR || now == PW_STREAM_STATE_UNCONNECTED) c->failed = 1;
+}
+static void add_buffer(void *arg, struct pw_buffer *b) {
+    (void)b;
+    struct capture *c = arg;
+    c->pool_buffers++;
+}
+static void remove_buffer(void *arg, struct pw_buffer *b) {
+    struct capture *c = arg;
+    if (c->pool_buffers > 0) c->pool_buffers--;
+    for (int i = 0; i < 2; ++i) {
+        if (c->held[i] == b) c->held[i] = NULL;
+    }
 }
 static void format(void *arg, uint32_t id, const struct spa_pod *param) {
     struct capture *c = arg;
@@ -68,11 +83,11 @@ static void format(void *arg, uint32_t id, const struct spa_pod *param) {
     const struct spa_pod *params[2];
     if (dma) {
         params[0] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
-            SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(2, 2, 4),
+            SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(3, 2, 4),
             SPA_PARAM_BUFFERS_blocks, SPA_POD_CHOICE_RANGE_Int(1, 1, 4),
             SPA_PARAM_BUFFERS_dataType, SPA_POD_CHOICE_FLAGS_Int(1 << SPA_DATA_DmaBuf));
     } else params[0] = spa_pod_builder_add_object(&b, SPA_TYPE_OBJECT_ParamBuffers, SPA_PARAM_Buffers,
-        SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(2, 2, 4),
+        SPA_PARAM_BUFFERS_buffers, SPA_POD_CHOICE_RANGE_Int(3, 2, 4),
         SPA_PARAM_BUFFERS_blocks, SPA_POD_Int(1),
         SPA_PARAM_BUFFERS_size, SPA_POD_Int(f.size.width * f.size.height * 4),
         SPA_PARAM_BUFFERS_stride, SPA_POD_Int(f.size.width * 4),
@@ -86,13 +101,21 @@ static void format(void *arg, uint32_t id, const struct spa_pod *param) {
 static void process(void *arg) { (void)arg; /* dequeue in the owning loop after dispatch */ }
 static const struct pw_stream_events events = {
     .version = PW_VERSION_STREAM_EVENTS, .state_changed = state,
-    .param_changed = format, .process = process,
+    .param_changed = format, .add_buffer = add_buffer,
+    .remove_buffer = remove_buffer, .process = process,
 };
 void pico_pw_close(void *ptr) {
     struct capture *c = ptr;
     if (!c) return;
-    if (c->held) pw_stream_queue_buffer(c->stream, c->held);
-    if (c->stream) pw_stream_destroy(c->stream);
+    if (c->stream) {
+        for (int i = 0; i < 2; ++i) {
+            if (c->held[i]) {
+                pw_stream_queue_buffer(c->stream, c->held[i]);
+                c->held[i] = NULL;
+            }
+        }
+        pw_stream_destroy(c->stream);
+    }
     if (c->core) pw_core_disconnect(c->core);
     if (c->context) pw_context_destroy(c->context);
     if (c->entered) pw_loop_leave(pw_main_loop_get_loop(c->loop));
@@ -171,20 +194,61 @@ fail:
     pico_pw_close(c);
     return NULL;
 }
-static int damage(struct spa_buffer *b) {
+static int damage_bbox(struct spa_buffer *b, uint32_t fw, uint32_t fh,
+                       int *bbox_state, uint32_t *bx, uint32_t *by,
+                       uint32_t *bw, uint32_t *bh) {
     struct spa_meta *m = spa_buffer_find_meta(b, SPA_META_VideoDamage);
-    if (!m || !m->data || m->size < sizeof(struct spa_meta_region)) return -1;
-    if (m->size % sizeof(struct spa_meta_region)) return -1;
+    if (!m || !m->data || m->size < sizeof(struct spa_meta_region)) {
+        *bbox_state = 0;
+        return -1;
+    }
+    if (m->size % sizeof(struct spa_meta_region)) {
+        *bbox_state = 0;
+        return -1;
+    }
     const struct spa_meta_region *r = m->data;
     size_t n = m->size / sizeof(*r);
-    if (n > 64) return -1;
+    if (n > 64) {
+        *bbox_state = 0;
+        return -1;
+    }
     // Conservatively examine all advertised entries. Empty entries are
     // harmless; malformed half-empty rectangles mean unknown damage.
     int dirty = 0;
     for (size_t i = 0; i < n; ++i) {
-        uint32_t w = r[i].region.size.width, h = r[i].region.size.height;
-        if (w && h) dirty = 1;
-        else if (w || h) return -1;
+        int32_t rx = r[i].region.position.x;
+        int32_t ry = r[i].region.position.y;
+        uint32_t rw = r[i].region.size.width;
+        uint32_t rh = r[i].region.size.height;
+        if (rw && rh) {
+            dirty = 1;
+            int64_t x0 = (int64_t)rx;
+            int64_t y0 = (int64_t)ry;
+            int64_t x1 = x0 + (int64_t)rw;
+            int64_t y1 = y0 + (int64_t)rh;
+            if (x0 < 0 || y0 < 0 || x1 > (int64_t)fw || y1 > (int64_t)fh ||
+                x1 <= x0 || y1 <= y0) {
+                *bbox_state = 0;
+            } else if (*bbox_state == 1) {
+                int64_t ux0 = (int64_t)*bx < x0 ? (int64_t)*bx : x0;
+                int64_t uy0 = (int64_t)*by < y0 ? (int64_t)*by : y0;
+                int64_t ux1 = (int64_t)*bx + (int64_t)*bw > x1 ? (int64_t)*bx + (int64_t)*bw : x1;
+                int64_t uy1 = (int64_t)*by + (int64_t)*bh > y1 ? (int64_t)*by + (int64_t)*bh : y1;
+                *bx = (uint32_t)ux0;
+                *by = (uint32_t)uy0;
+                *bw = (uint32_t)(ux1 - ux0);
+                *bh = (uint32_t)(uy1 - uy0);
+            } else if (*bbox_state == -1) {
+                *bx = (uint32_t)x0;
+                *by = (uint32_t)y0;
+                *bw = (uint32_t)(x1 - x0);
+                *bh = (uint32_t)(y1 - y0);
+                *bbox_state = 1;
+            }
+        } else if (rw || rh) {
+            *bbox_state = 0;
+            return -1;
+        }
     }
     return dirty;
 }
@@ -205,29 +269,65 @@ uint32_t pico_pw_input_color(void *ptr) {
     return range;
 #endif
 }
-void pico_pw_release(void *ptr) {
+uint32_t pico_pw_pool_buffers(void *ptr) {
     struct capture *c = ptr;
-    if (c->held) { pw_stream_queue_buffer(c->stream, c->held); c->held = NULL; }
+    return (c && c->pool_buffers > 0) ? (uint32_t)c->pool_buffers : 0;
 }
-/* Returns one newest frame, 0 on timeout, -1 on failure. Damage from discarded
- * buffers is retained so skipping a newest undamaged buffer cannot hide changes. */
-int pico_pw_next(void *ptr, int timeout, struct pico_pw_frame *out) {
+void pico_pw_release_slot(void *ptr, int slot) {
     struct capture *c = ptr;
-    pico_pw_release(c);
+    if (!c || (slot != 0 && slot != 1)) return;
+    if (c->held[slot]) {
+        pw_stream_queue_buffer(c->stream, c->held[slot]);
+        c->held[slot] = NULL;
+    }
+}
+void pico_pw_release(void *ptr) {
+    pico_pw_release_slot(ptr, 0);
+}
+int pico_pw_last_damage(void *ptr, uint32_t *x, uint32_t *y, uint32_t *w, uint32_t *h) {
+    struct capture *c = ptr;
+    if (!c || !c->damage_valid) return 0;
+    if (x) *x = c->damage_x;
+    if (y) *y = c->damage_y;
+    if (w) *w = c->damage_w;
+    if (h) *h = c->damage_h;
+    return 1;
+}
+/* Returns one newest frame in `slot` (0 or 1), 0 on timeout, -1 on failure.
+ * Damage from discarded buffers is retained so skipping a newest undamaged
+ * buffer cannot hide changes. */
+int pico_pw_next_slot(void *ptr, int timeout, int slot, struct pico_pw_frame *out) {
+    struct capture *c = ptr;
+    if (!c || !out || (slot != 0 && slot != 1)) return -1;
+    pico_pw_release_slot(c, slot);
+    c->damage_valid = 0;
+    c->damage_x = 0;
+    c->damage_y = 0;
+    c->damage_w = 0;
+    c->damage_h = 0;
     int rc = pw_loop_iterate(pw_main_loop_get_loop(c->loop), timeout);
     if (c->failed || (rc < 0 && rc != -EINTR)) return -1;
     if (!c->ready) return 0;
     int dirty = 0;
+    int bbox_state = -1;
+    uint32_t bx = 0, by = 0, bw = 0, bh = 0;
+    uint32_t w = c->fmt.size.width, h = c->fmt.size.height;
     struct pw_buffer *b;
     for (int i = 0; i < 8 && (b = pw_stream_dequeue_buffer(c->stream)); ++i) {
-        int d = damage(b->buffer);
+        int d = damage_bbox(b->buffer, w, h, &bbox_state, &bx, &by, &bw, &bh);
         if (d != 0) dirty = d == 1 || dirty == 1 ? 1 : -1;
-        if (c->held) pw_stream_queue_buffer(c->stream, c->held);
-        c->held = b;
+        if (c->held[slot]) pw_stream_queue_buffer(c->stream, c->held[slot]);
+        c->held[slot] = b;
     }
-    if (!c->held) return 0;
-    struct spa_buffer *buf = c->held->buffer;
-    uint32_t w = c->fmt.size.width, h = c->fmt.size.height;
+    if (!c->held[slot]) return 0;
+    if (dirty == 1 && bbox_state == 1) {
+        c->damage_valid = 1;
+        c->damage_x = bx;
+        c->damage_y = by;
+        c->damage_w = bw;
+        c->damage_h = bh;
+    }
+    struct spa_buffer *buf = c->held[slot]->buffer;
     int fd = -1;
     uint32_t stride = 0, off = 0;
     size_t len = 0;
@@ -281,4 +381,7 @@ int pico_pw_next(void *ptr, int timeout, struct pico_pw_frame *out) {
         {plane_strides[0], plane_strides[1], plane_strides[2], plane_strides[3]},
         {plane_offsets[0], plane_offsets[1], plane_offsets[2], plane_offsets[3]}};
     return 1;
+}
+int pico_pw_next(void *ptr, int timeout, struct pico_pw_frame *out) {
+    return pico_pw_next_slot(ptr, timeout, 0, out);
 }
