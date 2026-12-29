@@ -109,6 +109,10 @@ impl Gui {
                 }
             }
         }
+        if !self.window_visible {
+            self.persist_settings(false);
+            return false;
+        }
         if !self.demo {
             let mut st_changed = false;
             if let Ok(g) = self.core.status.read()
@@ -119,14 +123,19 @@ impl Gui {
                 st_changed = true;
                 dirty = true;
             }
-            let captured = self
-                .core
-                .hub
-                .steamvr_frames_captured
-                .load(Ordering::Relaxed);
-            if captured != self.captured {
-                self.captured = captured;
-                dirty = true;
+            if self.page == crate::state::Page::SteamVr
+                && self.now - self.captured_checked_at >= 0.5
+            {
+                self.captured_checked_at = self.now;
+                let captured = self
+                    .core
+                    .hub
+                    .steamvr_frames_captured
+                    .load(Ordering::Relaxed);
+                if captured != self.captured {
+                    self.captured = captured;
+                    dirty = true;
+                }
             }
             let live_vr_page = matches!(
                 self.page,
@@ -134,14 +143,29 @@ impl Gui {
                     | crate::state::Page::Tracking
                     | crate::state::Page::Desktop
             );
-            let vr_rev = self.core.hub.revision();
-            let vr_due = (live_vr_page && (vr_rev != self.vr_rev || self.now - self.vr_checked_at >= 1.0))
-                || (!live_vr_page && vr_rev != self.vr_rev && self.now - self.vr_checked_at >= 1.0);
-            if st_changed || (self.st.connected_peer.is_some() && vr_due) {
-                self.vr = self.core.hub.snapshot();
-                self.vr_rev = vr_rev;
-                self.vr_checked_at = self.now;
-                dirty = true;
+            if live_vr_page {
+                let vr_rev = self.core.hub.revision();
+                let vr_streaming = self
+                    .st
+                    .connected_peer
+                    .as_ref()
+                    .is_some_and(|p| p.vr_streaming)
+                    || self.st.connected_peers.values().any(|p| p.vr_streaming);
+                let vr_min_interval =
+                    if self.page == crate::state::Page::Overview && vr_streaming {
+                        0.1
+                    } else {
+                        0.0
+                    };
+                let vr_due = (vr_rev != self.vr_rev
+                    && self.now - self.vr_checked_at >= vr_min_interval)
+                    || self.now - self.vr_checked_at >= 1.0;
+                if st_changed || (self.st.connected_peer.is_some() && vr_due) {
+                    self.vr = self.core.hub.snapshot();
+                    self.vr_rev = vr_rev;
+                    self.vr_checked_at = self.now;
+                    dirty = true;
+                }
             }
         }
         // Auto detection can change the protocol when a headset connects.

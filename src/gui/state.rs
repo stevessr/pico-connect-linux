@@ -172,6 +172,8 @@ pub struct Gui {
     /// Headless snapshot or demo scene: the view shows fixed data and no service runs.
     pub demo: bool,
     pub tray: Option<rune::Tray>,
+    /// False while closed to the tray or hidden/occluded; `poll()` skips snapshot work then.
+    pub window_visible: bool,
     pub lang: Lang,
     pub page: Page,
     pub stream_tab: crate::pages::stream::StreamTab,
@@ -231,6 +233,7 @@ pub struct Gui {
     pub encoder_gpus: Vec<pico_connect_linux::media::gpu::EncoderGpu>,
     pub display_gpus: std::collections::HashMap<String, Option<pico_connect_linux::media::gpu::EncoderGpu>>,
     pub captured: u64,
+    pub captured_checked_at: f64,
     pub steamvr: SteamVrStatus,
     pub steamvr_logs: Vec<pico_connect_linux::vr::steamvr_logs::SteamVrLogSource>,
     /// Index into `steamvr_logs` of the log shown on the SteamVR page.
@@ -287,6 +290,7 @@ impl Gui {
             },
             demo,
             tray: None,
+            window_visible: true,
             lang: Lang::detect(),
             page: Page::Overview,
             stream_tab: crate::pages::stream::StreamTab::Vr,
@@ -337,6 +341,7 @@ impl Gui {
             encoder_gpus: Vec::new(),
             display_gpus: std::collections::HashMap::new(),
             captured: 0,
+            captured_checked_at: -1.0,
             steamvr: SteamVrStatus::default(),
             steamvr_logs: Vec::new(),
             steamvr_log_source: 0,
@@ -404,11 +409,39 @@ impl Gui {
         Page::ALL.into_iter().filter(|&page| self.page_visible(page))
     }
 
+    pub fn sync_page_live_state(&mut self) {
+        if self.demo || !self.window_visible {
+            return;
+        }
+        match self.page {
+            Page::SteamVr => {
+                self.captured = self
+                    .core
+                    .hub
+                    .steamvr_frames_captured
+                    .load(std::sync::atomic::Ordering::Relaxed);
+                self.captured_checked_at = self.now;
+            }
+            Page::Overview | Page::Tracking | Page::Desktop => {
+                self.vr = self.core.hub.snapshot();
+                self.vr_rev = self.core.hub.revision();
+                self.vr_checked_at = self.now;
+            }
+            _ => {}
+        }
+    }
+
     pub fn set_page(&mut self, page: Page) {
-        if self.page != page { self.measure_press = None; }
+        let changed = self.page != page;
+        if changed {
+            self.measure_press = None;
+        }
         self.page = page;
         self.last_jump = None;
         self.open = None;
+        if changed {
+            self.sync_page_live_state();
+        }
     }
 
     pub fn ensure_visible_page(&mut self) {

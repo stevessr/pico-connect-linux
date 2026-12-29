@@ -42,6 +42,62 @@ fn gui_tick_skips_redundant_redraw_when_state_revision_unchanged() {
 }
 
 #[test]
+fn gui_tick_gates_captured_vr_snapshots_and_tray_hidden_polling() {
+    use std::sync::atomic::Ordering;
+    let mut s = Gui::new(false);
+    // Keep Settings clean so the test never triggers autosave or disk writes.
+    s.saved_settings = Some(settings::Settings::capture(&s));
+    // Initial sync on Overview.
+    assert!(s.tick(1.0));
+    assert_eq!(s.vr.refresh_rate, 90.0);
+
+    // Switch to Tuning: neither steamvr_frames_captured nor hub.snapshot() should trigger updates,
+    // even when RuntimeState itself changes (`st_changed = true`).
+    s.set_page(Page::Tuning);
+    s.core.hub.steamvr_frames_captured.store(42, Ordering::Relaxed);
+    s.core.hub.set_refresh_rate(120.0);
+    assert!(!s.tick(2.0));
+    assert_eq!(s.captured, 0);
+    assert_eq!(s.vr.refresh_rate, 90.0);
+    if let Ok(mut g) = s.core.status.write() {
+        g.running = true;
+        g.mark_changed();
+    }
+    assert!(s.tick(2.1));
+    assert!(s.st.running);
+    assert_eq!(s.vr.refresh_rate, 90.0);
+
+    // Entering SteamVr immediately syncs captured; rapid ticks within 0.5 s are throttled.
+    s.set_page(Page::SteamVr);
+    assert_eq!(s.captured, 42);
+    s.last_steamvr_poll = s.now;
+    s.core.hub.steamvr_frames_captured.store(99, Ordering::Relaxed);
+    assert!(!s.tick(2.3));
+    assert_eq!(s.captured, 42);
+    assert!(s.tick(2.7));
+    assert_eq!(s.captured, 99);
+
+    // Entering Overview syncs hub snapshot immediately.
+    s.set_page(Page::Overview);
+    assert_eq!(s.vr.refresh_rate, 120.0);
+
+    // Hidden in tray: slow >= 1000 ms poll cadence and tick skips RuntimeState cloning.
+    s.window_visible = false;
+    assert!(poll_interval_ms(&s) >= 1000);
+    if let Ok(mut g) = s.core.status.write() {
+        g.running = false;
+        g.mark_changed();
+    }
+    assert!(!s.tick(4.0));
+    assert!(s.st.running);
+
+    // Becoming visible again resumes polling and syncs RuntimeState.
+    s.window_visible = true;
+    assert!(s.tick(5.0));
+    assert!(!s.st.running);
+}
+
+#[test]
 fn overview_reports_the_active_encoder_not_an_installed_gpu_sensor() {
     use pico_connect_linux::{
         desktop::nvidia_budget::GpuSample,

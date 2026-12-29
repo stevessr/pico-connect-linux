@@ -13,6 +13,8 @@ const ATLAS: usize = 512 * 512 * 3;
 const TRI: usize = 1 + 3 * 8 * 4;
 
 const QUAT_DEADBAND_DOT: f32 = 0.999_997_6; // cos(0.25° / 2)
+/// Cap software 3D preview redraws to 10 Hz while actively VR streaming.
+const LIVE_PREVIEW_VR_STREAM_MIN_INTERVAL: f64 = 0.1;
 
 #[derive(Clone, Copy, PartialEq)]
 struct Pose {
@@ -44,16 +46,18 @@ fn orientation_close(a: [f32; 4], b: [f32; 4]) -> bool {
 struct Scratch {
     depth: Vec<f32>,
     parts: Vec<u8>,
+    rgba: Vec<u8>,
 }
 
 struct Frame {
     pose: Pose,
     pixels: Pixels,
     hits: [Option<[f32; 4]>; 7],
+    rendered_at: f64,
 }
 thread_local! {
     static CACHE:RefCell<[Option<Frame>;2]>=const {RefCell::new([None,None])};
-    static SCRATCH: RefCell<Scratch> = const { RefCell::new(Scratch { depth: Vec::new(), parts: Vec::new() }) };
+    static SCRATCH: RefCell<Scratch> = const { RefCell::new(Scratch { depth: Vec::new(), parts: Vec::new(), rgba: Vec::new() }) };
 }
 
 // OpenVR model coordinates and pose snapshots both use XYZW rotations.
@@ -79,7 +83,7 @@ fn rotation([x, y, z, w]: [f32; 4]) -> impl Fn([f32; 3]) -> [f32; 3] {
     move |[a, b, c]| rows.map(|r| r[0] * a + r[1] * b + r[2] * c)
 }
 
-fn render<const EDITOR: bool>(data: &[u8], pose: Pose, pixels: Pixels) -> Frame {
+fn render<const EDITOR: bool>(data: &[u8], pose: Pose, pixels: Pixels, rendered_at: f64) -> Frame {
     let scale = if EDITOR { 2 } else { 1 };
     let width = SIZE as usize * scale;
     let height = 218 * scale;
@@ -97,7 +101,9 @@ fn render<const EDITOR: bool>(data: &[u8], pose: Pose, pixels: Pixels) -> Frame 
         }
         let depth = &mut scratch.depth;
         let parts = &mut scratch.parts;
-        let mut rgba = vec![0u8; len * 4];
+        let mut rgba = std::mem::take(&mut scratch.rgba);
+        rgba.resize(len * 4, 0);
+        rgba.fill(0);
         for tri in data[ATLAS..].as_chunks::<TRI>().0 {
             let slot = tri[0];
             let vertex = |n: usize| {
@@ -197,8 +203,13 @@ fn render<const EDITOR: bool>(data: &[u8], pose: Pose, pixels: Pixels) -> Frame 
                 h,
             ])
         });
-        pixels.set(width as u32, height as u32, rgba);
-        Frame { pose, pixels, hits }
+        scratch.rgba = pixels.replace(width as u32, height as u32, rgba);
+        Frame {
+            pose,
+            pixels,
+            hits,
+            rendered_at,
+        }
     })
 }
 
@@ -220,7 +231,8 @@ pub(super) fn draw(
     let (pixels, hits) = CACHE.with_borrow_mut(|cache| {
         let entry = &mut cache[index];
         if entry.as_ref().is_none_or(|f| f.pose != pose) {
-            *entry = Some(render::<true>(DATA[index], pose, Pixels::new()));
+            let pixels = entry.take().map_or_else(Pixels::new, |frame| frame.pixels);
+            *entry = Some(render::<true>(DATA[index], pose, pixels, s.now));
         }
         let frame = entry.as_ref().unwrap();
         (frame.pixels.clone(), frame.hits)
@@ -275,12 +287,27 @@ fn live_pixels(s: &Gui, hand: Hand, orientation: Option<[f32; 4]>) -> Pixels {
                     || (i == 4 && c.grip > 0.05))
         }),
     };
+    let vr_streaming = !s.demo
+        && (s.st.connected_peer.as_ref().is_some_and(|p| p.vr_streaming)
+            || s.st.connected_peers.values().any(|p| p.vr_streaming));
     LIVE.with_borrow_mut(|cache| {
         let entry = &mut cache[index];
-        if entry.as_ref().is_none_or(|frame| !frame.pose.approx_eq(&pose)) {
+        let needs_render = match entry.as_ref() {
+            None => true,
+            Some(frame) => {
+                if frame.pose.approx_eq(&pose) {
+                    false
+                } else {
+                    !(vr_streaming
+                        && s.now > frame.rendered_at
+                        && s.now - frame.rendered_at < LIVE_PREVIEW_VR_STREAM_MIN_INTERVAL)
+                }
+            }
+        };
+        if needs_render {
             // Keep the texture identity stable as tracking samples arrive.
             let pixels = entry.take().map_or_else(Pixels::new, |frame| frame.pixels);
-            *entry = Some(render::<false>(DATA[index], pose, pixels));
+            *entry = Some(render::<false>(DATA[index], pose, pixels, s.now));
         }
         entry.as_ref().unwrap().pixels.clone()
     })
@@ -321,7 +348,7 @@ mod tests {
             pressed: [false; 7],
         };
         let pixels = Pixels::new();
-        let draw = |pose| render::<false>(DATA[0], pose, pixels.clone()).pixels.rgba();
+        let draw = |pose| render::<false>(DATA[0], pose, pixels.clone(), 0.0).pixels.rgba();
         let neutral = draw(base);
         assert!(neutral.chunks_exact(4).any(|p| p[3] != 0));
         for axis in 0..3 {
@@ -339,5 +366,24 @@ mod tests {
                 ..base
             }) != neutral
         );
+    }
+
+    #[test]
+    fn live_preview_throttles_rerender_during_active_vr_streaming() {
+        let mut s = Gui::new(false);
+        crate::demo::fill(&mut s);
+        s.vr.left_controller.active = true;
+        s.now = 10.0;
+        let q0 = Some([0.0, 0.0, 0.0, 1.0]);
+        let q1 = Some([0.0, 0.38268343, 0.0, 0.92387953]);
+        let sig0 = live_pixels(&s, Hand::Left, q0).signature();
+        // Within 100 ms while vr_streaming is active, pose churn reuses cached preview pixels.
+        s.now = 10.033;
+        let sig_throttled = live_pixels(&s, Hand::Left, q1).signature();
+        assert_eq!(sig_throttled, sig0);
+        // Once the 100 ms window elapses, preview updates.
+        s.now = 10.12;
+        let sig_updated = live_pixels(&s, Hand::Left, q1).signature();
+        assert_ne!(sig_updated, sig0);
     }
 }

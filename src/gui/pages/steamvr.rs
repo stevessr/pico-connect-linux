@@ -170,7 +170,7 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
         .unwrap_or_else(||s.t("进程内日志 / 尚无日志文件","In-process log / no log file yet").to_owned());
     let lines=col().w_full().gap(3.0).padding(8.0).children(
         source.into_iter().flat_map(|l|l.lines.iter()).enumerate().map(|(i,l)|
-            text(l.clone()).w_full().wrap().font(k.ty.mono).color(k.c.text_base).selectable(true).key(format!("vr-log-{i}"))));
+            text(l.as_str()).w_full().wrap().font(k.ty.mono).color(k.c.text_base).selectable(true).key(format!("vr-log-{i}"))));
     let body=if source.is_none_or(|l|l.lines.is_empty()){
         col().w_full().h(300.0).center().child(text(s.t("暂无该来源的日志","No logs from this source yet")).color(k.c.text_faint))
     }else{

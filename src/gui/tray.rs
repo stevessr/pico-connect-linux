@@ -83,6 +83,7 @@ pub fn run(app: App<Gui>) {
             return app.run();
         }
     };
+    let start_hidden = mode == Mode::Background;
     let app = app
         .keep_running()
         .release_gpu_when_closed()
@@ -91,8 +92,12 @@ pub fn run(app: App<Gui>) {
             let mut gui = crate::init();
             tray.set_menu(menu(gui.lang));
             gui.tray = Some(tray);
+            if start_hidden {
+                gui.window_visible = false;
+            }
             if !gui.running() {
                 // Don't hide service startup errors behind a tray icon.
+                gui.window_visible = true;
                 handle.show();
             }
             gui
@@ -111,6 +116,7 @@ fn on_close(s: &mut Gui, tx: &mut Tx) {
         tx.quit();
         return;
     }
+    s.window_visible = false;
     if s.pad_active {
         s.set_pad_active(false);
     }

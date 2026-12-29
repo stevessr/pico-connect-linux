@@ -28,11 +28,22 @@ mod tests;
 use shell::*;
 
 fn poll_interval_ms(s: &Gui) -> u64 {
+    if !s.window_visible {
+        return 1000;
+    }
     let live_preview = s.page == Page::Overview
         && s.st.connected_peer.is_some()
         && (s.vr.left_controller_pose.active || s.vr.right_controller_pose.active
             || s.vr.left_controller.active || s.vr.right_controller.active);
-    if live_preview { return 33; }
+    if live_preview {
+        let vr_streaming = s.st.connected_peer.as_ref().is_some_and(|p| p.vr_streaming)
+            || s.st.connected_peers.values().any(|p| p.vr_streaming);
+        return if s.core.handle.is_some() && vr_streaming {
+            100
+        } else {
+            33
+        };
+    }
     // Discovery/status still uses a bounded poll. Keep the normal cadence for
     // all connected sessions, calibration, lifecycle operations and UI timers.
     if !s.demo && s.st.connected_peer.is_none() && s.st.connected_peers.is_empty()
@@ -49,8 +60,22 @@ fn setup_gui(s: &mut Gui, waker: rune::Waker) {
     s.core.tx.setup(waker);
 }
 
+fn on_visibility(s: &mut Gui, visible: bool, _tx: &mut Tx) {
+    let became_visible = visible && !s.window_visible;
+    s.window_visible = visible;
+    if became_visible {
+        s.sync_page_live_state();
+    }
+}
+
 fn poll(s: &mut Gui, t: f64, tx: &mut Tx) -> bool {
-    let dirty = s.tick(t);
+    let visible = tx.window_visible();
+    let became_visible = visible && !s.window_visible;
+    s.window_visible = visible;
+    if became_visible {
+        s.sync_page_live_state();
+    }
+    let dirty = s.tick(t) || became_visible;
     tx.wake_after(Duration::from_millis(poll_interval_ms(s)));
     dirty
 }
@@ -174,6 +199,10 @@ fn main() {
         on_key: Some(on_key),
         ..AppSpec::new("PICO Connect", (1120.0, 760.0), init, view)
     };
-    tray::run(rune::App::new(spec).on_quit(on_quit));
+    tray::run(
+        rune::App::new(spec)
+            .on_visibility(on_visibility)
+            .on_quit(on_quit),
+    );
 }
 
