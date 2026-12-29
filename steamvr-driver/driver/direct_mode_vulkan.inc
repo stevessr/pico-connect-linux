@@ -329,7 +329,13 @@ private:
     void DestroyAllTexturesLocked();
 
     void InvalidateFusedDescriptorsLocked() {
-        for(auto& slot:fused_desc_cache_)for(auto& entry:slot)entry={};
+        for (auto& slot : fused_desc_cache_)
+            for (auto& eye_cache : slot) eye_cache.InvalidateKeys();
+    }
+
+    void InvalidateAadtDescriptorsLocked() {
+        for (auto& slot : aadt_desc_cache_)
+            for (auto& layer_cache : slot) layer_cache.InvalidateKeys();
     }
 
     void EnsurePipelineCacheLocked();
@@ -492,8 +498,15 @@ private:
     bool aadt_failed_ = false;
     VkSampler aadt_sampler_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout aadt_dsl_ = VK_NULL_HANDLE;
+    static constexpr size_t kAadtDescPoolEntries = 4;
+    struct AadtDescKey {
+        VkImageView view_l = VK_NULL_HANDLE;
+        VkImageView view_r = VK_NULL_HANDLE;
+        bool operator==(const AadtDescKey&) const = default;
+    };
     VkDescriptorPool aadt_desc_pool_ = VK_NULL_HANDLE;
-    VkDescriptorSet aadt_dsets_[kMaxStreamLayers * 2u]{};
+    VkDescriptorSet aadt_dsets_[2][kMaxStreamLayers][kAadtDescPoolEntries][2]{};
+    pico_nv12::DescriptorLruCache<AadtDescKey, kAadtDescPoolEntries> aadt_desc_cache_[2][kMaxStreamLayers]{};
     VkRenderPass aadt_rp_ = VK_NULL_HANDLE;
     VkPipelineLayout aadt_pipe_layout_ = VK_NULL_HANDLE;
     VkPipeline aadt_pipe_ = VK_NULL_HANDLE;
@@ -513,13 +526,15 @@ private:
     int64_t async_encode_us_=0,async_last_us_=0,async_wait_us_=0;
     std::chrono::steady_clock::time_point fused_retry_after_{};
     VkDescriptorSetLayout fused_dsl_ = VK_NULL_HANDLE;
+    static constexpr size_t kFusedDescPoolEntries = 6;
+    struct FusedDescKey {
+        std::array<VkImageView, kFusedNv12Layers> views{};
+        VkBuffer buffer = VK_NULL_HANDLE;
+        bool operator==(const FusedDescKey&) const = default;
+    };
     VkDescriptorPool fused_pool_ = VK_NULL_HANDLE;
-    VkDescriptorSet fused_sets_[2][2]{};
-    struct FusedDescriptorCache {
-        bool valid=false;
-        VkImageView views[kFusedNv12Layers]{};
-        VkBuffer buffer=VK_NULL_HANDLE;
-    } fused_desc_cache_[2][2]{};
+    VkDescriptorSet fused_sets_[2][2][kFusedDescPoolEntries]{};
+    pico_nv12::DescriptorLruCache<FusedDescKey, kFusedDescPoolEntries> fused_desc_cache_[2][2]{};
     uint32_t fused_desc_writes_=0;
     VkPipelineLayout fused_layout_ = VK_NULL_HANDLE;
     VkPipeline fused_pipe_ = VK_NULL_HANDLE;

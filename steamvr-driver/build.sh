@@ -122,6 +122,7 @@ echo "Running driver tests..."
 run_test bridge_dedup_test
 run_test hand_gestures_test
 run_test swap_index_test
+run_test descriptor_cache_test
 run_test stereo_nv12_layout_test
 run_test aadt_mesh_test
 run_test single_flight_worker_test -pthread

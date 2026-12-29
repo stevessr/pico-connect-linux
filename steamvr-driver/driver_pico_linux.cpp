@@ -33,6 +33,7 @@
 #include <stream_aadt_nv12_halfwarp_generated.h>
 #include <stream_aadt_nv12_halfwarpwide_generated.h>
 #include "aadt_axis_table.h"
+#include "descriptor_cache.h"
 #include "sampling_quality.h"
 #include "tile_tuner.h"
 #include "external_timeline_slot.h"

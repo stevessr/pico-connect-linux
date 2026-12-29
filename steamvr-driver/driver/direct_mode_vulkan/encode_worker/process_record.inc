@@ -1,33 +1,6 @@
 // ProcessEncodeJobLocked() command recording: descriptors, acquire barriers, fused/copy/AADT/blit/4-BPP (part 3/4 of encode_worker.inc).
 // Continuation of process_setup.inc; continues in process_submit.inc; included in order by ../encode_worker.inc.
 
-    if (use_aadt) {
-        VkDescriptorImageInfo dii[kMaxStreamLayers * 2u]{};
-        VkWriteDescriptorSet writes[kMaxStreamLayers * 2u]{};
-        for (uint32_t li = 0; li < aadt_layer_cnt; ++li) {
-            const uint32_t idx_l = li * 2u;
-            const uint32_t idx_r = li * 2u + 1u;
-            dii[idx_l] = {aadt_sampler_, resolved_layers[li].view_l,
-                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            dii[idx_r] = {aadt_sampler_, resolved_layers[li].view_r,
-                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-            writes[idx_l].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[idx_l].dstSet = aadt_dsets_[idx_l];
-            writes[idx_l].dstBinding = 0;
-            writes[idx_l].descriptorCount = 1;
-            writes[idx_l].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            writes[idx_l].pImageInfo = &dii[idx_l];
-
-            writes[idx_r].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            writes[idx_r].dstSet = aadt_dsets_[idx_r];
-            writes[idx_r].dstBinding = 0;
-            writes[idx_r].descriptorCount = 1;
-            writes[idx_r].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-            writes[idx_r].pImageInfo = &dii[idx_r];
-        }
-        pfn_update_desc_(device_, aadt_layer_cnt * 2u, writes, 0, nullptr);
-    }
-
     const bool use_dmabuf_sync = use_dmabuf && dmabuf_sync_sems_[dmabuf_slot] &&
         dmabuf_fences_[dmabuf_slot] && dmabuf_cmd_bufs_[dmabuf_slot] && pfn_get_sem_fd_;
     const VkCommandBuffer active_cmd = use_dmabuf_sync ? dmabuf_cmd_bufs_[dmabuf_slot] : cmd_buf_;
@@ -36,6 +9,54 @@
         const VkResult wr = pfn_wait_fences_(device_, 1, &active_fence, VK_TRUE, 200'000'000ULL);
         if (wr != VK_SUCCESS) return false;
         dmabuf_fence_inflight_[dmabuf_slot] = false;
+    } else if (!use_dmabuf_sync && (use_fused || use_aadt)) {
+        // Guard against a prior async DMA-BUF submit on the same descriptor slot before mutating it.
+        const unsigned guard_slot = use_fused ? ((use_dmabuf && dmabuf_is_nv12) ? dmabuf_slot : encode_slot) : 0u;
+        if (dmabuf_fence_inflight_[guard_slot] && dmabuf_fences_[guard_slot]) {
+            const VkResult wr = pfn_wait_fences_(device_, 1, &dmabuf_fences_[guard_slot], VK_TRUE, 200'000'000ULL);
+            if (wr != VK_SUCCESS) return false;
+            dmabuf_fence_inflight_[guard_slot] = false;
+        }
+    }
+
+    VkDescriptorSet selected_aadt_l[kMaxStreamLayers]{};
+    VkDescriptorSet selected_aadt_r[kMaxStreamLayers]{};
+    if (use_aadt) {
+        const unsigned aadt_slot = use_dmabuf_sync ? dmabuf_slot : 0u;
+        VkDescriptorImageInfo dii[kMaxStreamLayers * 2u]{};
+        VkWriteDescriptorSet writes[kMaxStreamLayers * 2u]{};
+        uint32_t write_count = 0;
+        for (uint32_t li = 0; li < aadt_layer_cnt; ++li) {
+            const AadtDescKey key{resolved_layers[li].view_l, resolved_layers[li].view_r};
+            const auto res = aadt_desc_cache_[aadt_slot][li].Acquire(key);
+            selected_aadt_l[li] = aadt_dsets_[aadt_slot][li][res.index][0];
+            selected_aadt_r[li] = aadt_dsets_[aadt_slot][li][res.index][1];
+            if (!res.hit) {
+                if (!res.was_valid || res.prev_key.view_l != key.view_l) {
+                    const uint32_t wi = write_count++;
+                    dii[wi] = {aadt_sampler_, key.view_l, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    writes[wi].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    writes[wi].dstSet = selected_aadt_l[li];
+                    writes[wi].dstBinding = 0;
+                    writes[wi].descriptorCount = 1;
+                    writes[wi].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                    writes[wi].pImageInfo = &dii[wi];
+                }
+                if (!res.was_valid || res.prev_key.view_r != key.view_r) {
+                    const uint32_t wi = write_count++;
+                    dii[wi] = {aadt_sampler_, key.view_r, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    writes[wi].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    writes[wi].dstSet = selected_aadt_r[li];
+                    writes[wi].dstBinding = 0;
+                    writes[wi].descriptorCount = 1;
+                    writes[wi].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                    writes[wi].pImageInfo = &dii[wi];
+                }
+            }
+        }
+        if (write_count > 0) {
+            pfn_update_desc_(device_, write_count, writes, 0, nullptr);
+        }
     }
     if(pfn_reset_fences_(device_,1,&active_fence)!=VK_SUCCESS ||
        pfn_reset_cmd_buf_(active_cmd,0)!=VK_SUCCESS)return false;
@@ -121,106 +142,148 @@
             pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &acquire, 0, nullptr);
         }
-        // Per-slot descriptors: the output buffer binding stays fixed across frames.
-        // Image bindings only change when SteamVR rotates swapchain views.
-        VkDescriptorBufferInfo storage{target_buf,0,VK_WHOLE_SIZE};
+        // Per-(slot, eye) LRU descriptor pool: keeps all 3 rotating SteamVR swapchain views
+        // (plus overlay combinations) resident across 2 ping-pong target slots (0 steady-state writes).
+        VkDescriptorBufferInfo storage{target_buf, 0, VK_WHOLE_SIZE};
         VkDescriptorImageInfo images[2][kFusedNv12Layers]{};
         VkWriteDescriptorSet writes[6]{};
         VkDescriptorBufferInfo axes[2]{};
-        uint32_t write_count=0;
-        for(uint32_t eye=0;eye<2;++eye) {
-            auto& cached=fused_desc_cache_[target_slot][eye];
-            bool image_changed=!cached.valid;
-            VkImageView views[kFusedNv12Layers]{};
-            for(uint32_t li=0;li<kFusedNv12Layers;++li) {
-                views[li]=fused_views[eye][li<resolved_cnt?li:0];
-                images[eye][li]={aadt_sampler_,views[li],VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
-                image_changed |= cached.views[li]!=views[li];
+        VkDescriptorSet selected_fused_sets[2]{};
+        uint32_t write_count = 0;
+        for (uint32_t eye = 0; eye < 2; ++eye) {
+            FusedDescKey key{};
+            key.buffer = target_buf;
+            for (uint32_t li = 0; li < kFusedNv12Layers; ++li) {
+                key.views[li] = fused_views[eye][li < resolved_cnt ? li : 0];
             }
-            if(image_changed) {
-                auto& w=writes[write_count++];
-                w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                w.dstSet=fused_sets_[target_slot][eye];w.dstBinding=0;
-                w.descriptorCount=kFusedNv12Layers;
-                w.descriptorType=VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                w.pImageInfo=images[eye];
-                std::copy_n(views,kFusedNv12Layers,cached.views);
+            auto& cache = fused_desc_cache_[target_slot][eye];
+            const auto res = cache.Acquire(key);
+            selected_fused_sets[eye] = fused_sets_[target_slot][eye][res.index];
+            if (!res.hit) {
+                if (!res.was_valid || res.prev_key.views != key.views) {
+                    for (uint32_t li = 0; li < kFusedNv12Layers; ++li) {
+                        images[eye][li] = {aadt_sampler_, key.views[li], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    }
+                    auto& w = writes[write_count++];
+                    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    w.dstSet = selected_fused_sets[eye];
+                    w.dstBinding = 0;
+                    w.descriptorCount = kFusedNv12Layers;
+                    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                    w.pImageInfo = images[eye];
+                }
+                if (!res.was_valid || res.prev_key.buffer != key.buffer) {
+                    auto& w = writes[write_count++];
+                    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    w.dstSet = selected_fused_sets[eye];
+                    w.dstBinding = 1;
+                    w.descriptorCount = 1;
+                    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    w.pBufferInfo = &storage;
+                }
+                if (!cache.IsInitialized(res.index)) {
+                    axes[eye] = {fused_axis_buf_, VkDeviceSize(eye) * pico_nv12::kAxisBytes, pico_nv12::kAxisBytes};
+                    auto& w = writes[write_count++];
+                    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                    w.dstSet = selected_fused_sets[eye];
+                    w.dstBinding = 2;
+                    w.descriptorCount = 1;
+                    w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+                    w.pBufferInfo = &axes[eye];
+                    cache.MarkInitialized(res.index);
+                }
             }
-            if(!cached.valid || cached.buffer!=target_buf) {
-                auto& w=writes[write_count++];
-                w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                w.dstSet=fused_sets_[target_slot][eye];w.dstBinding=1;
-                w.descriptorCount=1;w.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-                w.pBufferInfo=&storage;
-                cached.buffer=target_buf;
-            }
-            if(!cached.valid) {
-                axes[eye]={fused_axis_buf_,VkDeviceSize(eye)*pico_nv12::kAxisBytes,pico_nv12::kAxisBytes};
-                auto& w=writes[write_count++];w.sType=VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-                w.dstSet=fused_sets_[target_slot][eye];w.dstBinding=2;
-                w.descriptorCount=1;w.descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;w.pBufferInfo=&axes[eye];
-            }
-            cached.valid=true;
         }
-        if(write_count) {
-            pfn_update_desc_(device_,write_count,writes,0,nullptr);
-            fused_desc_writes_+=write_count;
+        if (write_count) {
+            pfn_update_desc_(device_, write_count, writes, 0, nullptr);
+            fused_desc_writes_ += write_count;
         }
-        if(timestamp_pool_)pfn_write_timestamp_(cmd_buf_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,timestamp_pool_,2);
-        const VkPipeline sample_pipe=frame_variant?SelectFusedVariantLocked(aadt_mode,frame_variant):
-            SelectFusedPipelineLocked(resolved_cnt,aadt_mode);
-        pfn_cmd_bind_pipe_(cmd_buf_,VK_PIPELINE_BIND_POINT_COMPUTE,sample_pipe);
+        if (timestamp_pool_) pfn_write_timestamp_(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, timestamp_pool_, 2);
+
+        StreamNv12Push pcs[2]{};
+        bool need_lut[2]{};
         for (uint32_t eye = 0; eye < 2; ++eye) {
             const float* gaze = eye ? used_gaze_r : used_gaze_l;
-            StreamNv12Push pc{};
-            for(uint32_t li=0;li<resolved_cnt;++li) {
-                const auto& layer=resolved_layers[li];
-                const auto& bounds=eye?layer.right_bounds:layer.left_bounds;
-                const auto format=eye?layer.tr.format:layer.tl.format;
-                bool u=std::fabs(bounds.uMax-bounds.uMin)>1e-4f;
-                bool v=std::fabs(bounds.vMax-bounds.vMin)>1e-4f;
-                pc.bounds[li][0]=u?bounds.uMin:0.0f;
-                pc.bounds[li][1]=u?bounds.uMax:1.0f;
-                pc.bounds[li][2]=v?bounds.vMin:0.0f;
-                pc.bounds[li][3]=v?bounds.vMax:1.0f;
-                pc.decode_srgb[li]=(format==VK_FORMAT_R8G8B8A8_UNORM ||
-                    format==VK_FORMAT_B8G8R8A8_UNORM || format==VK_FORMAT_A8B8G8R8_UNORM_PACK32)?1:0;
+            auto& pc = pcs[eye];
+            for (uint32_t li = 0; li < resolved_cnt; ++li) {
+                const auto& layer = resolved_layers[li];
+                const auto& bounds = eye ? layer.right_bounds : layer.left_bounds;
+                const auto format = eye ? layer.tr.format : layer.tl.format;
+                bool u = std::fabs(bounds.uMax - bounds.uMin) > 1e-4f;
+                bool v = std::fabs(bounds.vMax - bounds.vMin) > 1e-4f;
+                pc.bounds[li][0] = u ? bounds.uMin : 0.0f;
+                pc.bounds[li][1] = u ? bounds.uMax : 1.0f;
+                pc.bounds[li][2] = v ? bounds.vMin : 0.0f;
+                pc.bounds[li][3] = v ? bounds.vMax : 1.0f;
+                pc.decode_srgb[li] = (format == VK_FORMAT_R8G8B8A8_UNORM ||
+                    format == VK_FORMAT_B8G8R8A8_UNORM || format == VK_FORMAT_A8B8G8R8_UNORM_PACK32) ? 1 : 0;
             }
-            pc.gaze[0]=gaze[0]; pc.gaze[1]=gaze[1];
-            pc.large_size=aadt_large?1:0;
-            pc.aadt_mode=static_cast<int32_t>(aadt_mode);
-            pc.layer_count=resolved_cnt;
-            pc.sample_quality=sample_quality;
-            pc.anisotropic=fused_anisotropic_?1u:0u;
+            pc.gaze[0] = gaze[0]; pc.gaze[1] = gaze[1];
+            pc.large_size = aadt_large ? 1 : 0;
+            pc.aadt_mode = static_cast<int32_t>(aadt_mode);
+            pc.layer_count = resolved_cnt;
+            pc.sample_quality = sample_quality;
+            pc.anisotropic = fused_anisotropic_ ? 1u : 0u;
             pc.width = eye_w; pc.height = eye_h; pc.pitch = fused_pitch;
             pc.base_words = eye * fused_layout.eye_words;
-            axis_pending[eye]=pico_nv12::AxisKey::Make(eye_w,eye_h,aadt_mode,pc.large_size,pc.gaze[0],pc.gaze[1]);
-            pc.use_lut=fused_lut_pipe_ && axis_pending[eye].Valid() && aadt_mode!=2;
-            pfn_cmd_bind_desc_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, fused_layout_,
-                0, 1, &fused_sets_[target_slot][eye], 0, nullptr);
-            pfn_cmd_push_const_(cmd_buf_, fused_layout_, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
-            if(pc.use_lut && !(axis_pending[eye]==fused_axis_keys_[eye])) {
-                // The preceding frame's fence has retired reads of this eye's table.
-                VkBufferMemoryBarrier before{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
-                before.srcAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
-                before.dstAccessMask=VK_ACCESS_SHADER_WRITE_BIT;
-                before.srcQueueFamilyIndex=before.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
-                before.buffer=fused_axis_buf_;before.offset=VkDeviceSize(eye)*pico_nv12::kAxisBytes;
-                before.size=pico_nv12::kAxisBytes;
-                pfn_cmd_barrier_(cmd_buf_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    0,0,nullptr,1,&before,0,nullptr);
-                pfn_cmd_bind_pipe_(cmd_buf_,VK_PIPELINE_BIND_POINT_COMPUTE,fused_lut_pipe_);
-                pfn_cmd_dispatch_(cmd_buf_,(eye_w+eye_h+63u)/64u,1,1);
-                before.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;before.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
-                pfn_cmd_barrier_(cmd_buf_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    0,0,nullptr,1,&before,0,nullptr);
-                fused_axis_keys_[eye]={}; // publish only after successful fence
-                axis_generated[eye]=true;
+            axis_pending[eye] = pico_nv12::AxisKey::Make(eye_w, eye_h, aadt_mode, pc.large_size, pc.gaze[0], pc.gaze[1]);
+            pc.use_lut = fused_lut_pipe_ && axis_pending[eye].Valid() && aadt_mode != 2;
+            if (pc.use_lut) {
+                if (!(axis_pending[eye] == fused_axis_keys_[eye])) {
+                    need_lut[eye] = true;
+                } else {
+                    ++axis_lut_hits_;
+                }
+            }
+        }
+
+        // Phase 1: build any needed axis LUT(s) with one pre-barrier and one post-barrier.
+        if (need_lut[0] || need_lut[1]) {
+            VkBufferMemoryBarrier lut_bar{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+            lut_bar.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            lut_bar.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            lut_bar.srcQueueFamilyIndex = lut_bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            lut_bar.buffer = fused_axis_buf_;
+            if (need_lut[0] && need_lut[1]) {
+                lut_bar.offset = 0;
+                lut_bar.size = 2u * pico_nv12::kAxisBytes;
+            } else {
+                lut_bar.offset = need_lut[1] ? pico_nv12::kAxisBytes : 0;
+                lut_bar.size = pico_nv12::kAxisBytes;
+            }
+            pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &lut_bar, 0, nullptr);
+            pfn_cmd_bind_pipe_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, fused_lut_pipe_);
+            const uint32_t lut_groups = (eye_w + eye_h + 63u) / 64u;
+            for (uint32_t eye = 0; eye < 2; ++eye) {
+                if (!need_lut[eye]) continue;
+                pfn_cmd_bind_desc_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, fused_layout_,
+                    0, 1, &selected_fused_sets[eye], 0, nullptr);
+                pfn_cmd_push_const_(cmd_buf_, fused_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
+                    0, sizeof(pcs[eye]), &pcs[eye]);
+                pfn_cmd_dispatch_(cmd_buf_, lut_groups, 1, 1);
+                fused_axis_keys_[eye] = {}; // publish only after successful fence
+                axis_generated[eye] = true;
                 ++axis_lut_builds_;
-                pfn_cmd_bind_pipe_(cmd_buf_,VK_PIPELINE_BIND_POINT_COMPUTE,sample_pipe);
-            } else if(pc.use_lut) ++axis_lut_hits_;
-            pfn_cmd_dispatch_(cmd_buf_, (eye_w+fused_tile_w_-1u)/fused_tile_w_,
-                (eye_h+fused_tile_h_-1u)/fused_tile_h_, 1);
+            }
+            lut_bar.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            lut_bar.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            pfn_cmd_barrier_(cmd_buf_, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 1, &lut_bar, 0, nullptr);
+        }
+
+        // Phase 2: bind sample_pipe once and dispatch Eye 0 and Eye 1 back-to-back with no barrier.
+        const VkPipeline sample_pipe = frame_variant ? SelectFusedVariantLocked(aadt_mode, frame_variant) :
+            SelectFusedPipelineLocked(resolved_cnt, aadt_mode);
+        pfn_cmd_bind_pipe_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, sample_pipe);
+        const uint32_t sample_gx = (eye_w + fused_tile_w_ - 1u) / fused_tile_w_;
+        const uint32_t sample_gy = (eye_h + fused_tile_h_ - 1u) / fused_tile_h_;
+        for (uint32_t eye = 0; eye < 2; ++eye) {
+            pfn_cmd_bind_desc_(cmd_buf_, VK_PIPELINE_BIND_POINT_COMPUTE, fused_layout_,
+                0, 1, &selected_fused_sets[eye], 0, nullptr);
+            pfn_cmd_push_const_(cmd_buf_, fused_layout_, VK_SHADER_STAGE_COMPUTE_BIT,
+                0, sizeof(pcs[eye]), &pcs[eye]);
+            pfn_cmd_dispatch_(cmd_buf_, sample_gx, sample_gy, 1);
         }
         if(timestamp_pool_)pfn_write_timestamp_(cmd_buf_,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,timestamp_pool_,3);
         VkBufferMemoryBarrier release{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
@@ -277,7 +340,7 @@
             pfn_cmd_set_vp_(cmd_buf_, 0, 1, &vp_l);
             pfn_cmd_set_sc_(cmd_buf_, 0, 1, &sc_l);
             pfn_cmd_bind_desc_(cmd_buf_, VK_PIPELINE_BIND_POINT_GRAPHICS, aadt_pipe_layout_,
-                               0, 1, &aadt_dsets_[li * 2u], 0, nullptr);
+                               0, 1, &selected_aadt_l[li], 0, nullptr);
             StreamAadtPush pc_l{};
             sanitize_bounds(resolved_layers[li].left_bounds, pc_l.bounds);
             pc_l.gaze[0] = used_gaze_l[0];
@@ -301,7 +364,7 @@
             pfn_cmd_set_vp_(cmd_buf_, 0, 1, &vp_r);
             pfn_cmd_set_sc_(cmd_buf_, 0, 1, &sc_r);
             pfn_cmd_bind_desc_(cmd_buf_, VK_PIPELINE_BIND_POINT_GRAPHICS, aadt_pipe_layout_,
-                               0, 1, &aadt_dsets_[li * 2u + 1u], 0, nullptr);
+                               0, 1, &selected_aadt_r[li], 0, nullptr);
             StreamAadtPush pc_r{};
             sanitize_bounds(resolved_layers[li].right_bounds, pc_r.bounds);
             pc_r.gaze[0] = used_gaze_r[0];

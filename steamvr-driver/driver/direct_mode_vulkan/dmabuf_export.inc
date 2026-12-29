@@ -55,6 +55,7 @@ void LinuxDirectModeVulkan::DestroyDmabufExportLocked() {
     dmabuf_flags_ = 0;
     dmabuf_vk_fmt_ = VK_FORMAT_UNDEFINED;
     dmabuf_sent_init_ = false;
+    InvalidateFusedDescriptorsLocked();
 }
 
 uint32_t LinuxDirectModeVulkan::FindDmabufMemoryType(uint32_t type_bits) const {

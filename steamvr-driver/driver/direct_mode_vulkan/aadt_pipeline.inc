@@ -223,8 +223,11 @@ void LinuxDirectModeVulkan::DestroyFusedNv12Locked() {
     fused_single_pipe_ = VK_NULL_HANDLE;
     fused_pipe_ = VK_NULL_HANDLE; fused_layout_ = VK_NULL_HANDLE;
     fused_pool_ = VK_NULL_HANDLE; fused_dsl_ = VK_NULL_HANDLE;
-    for(auto& slot:fused_sets_) for(auto& set:slot) set=VK_NULL_HANDLE;
-    InvalidateFusedDescriptorsLocked();
+    for (auto& slot : fused_sets_)
+        for (auto& eye : slot)
+            for (auto& set : eye) set = VK_NULL_HANDLE;
+    for (auto& slot : fused_desc_cache_)
+        for (auto& eye_cache : slot) eye_cache.ResetAll();
     if(fused_axis_buf_)pfn_destroy_buf_(device_,fused_axis_buf_,nullptr);
     if(fused_axis_mem_)pfn_free_mem_(device_,fused_axis_mem_,nullptr);
     fused_axis_buf_=VK_NULL_HANDLE;fused_axis_mem_=VK_NULL_HANDLE;
@@ -258,16 +261,24 @@ bool LinuxDirectModeVulkan::EnsureFusedNv12PipelineLocked() {
     bindings[2]={2,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
     dsl.bindingCount = 3; dsl.pBindings = bindings;
     if (pfn_create_dsl_(device_, &dsl, nullptr, &fused_dsl_) != VK_SUCCESS) return fail();
-    VkDescriptorPoolSize sizes[2]{{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,4*kFusedNv12Layers},{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,8}};
+    constexpr uint32_t kFusedTotalSets = 2u * 2u * static_cast<uint32_t>(kFusedDescPoolEntries);
+    VkDescriptorPoolSize sizes[2]{
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kFusedTotalSets * kFusedNv12Layers},
+        {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, kFusedTotalSets * 2u},
+    };
     VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    pool.maxSets=4; pool.poolSizeCount=2; pool.pPoolSizes=sizes;
+    pool.maxSets = kFusedTotalSets; pool.poolSizeCount = 2; pool.pPoolSizes = sizes;
     if (pfn_create_desc_pool_(device_, &pool, nullptr, &fused_pool_) != VK_SUCCESS) return fail();
-    VkDescriptorSetLayout layouts[4]{fused_dsl_,fused_dsl_,fused_dsl_,fused_dsl_};
+    VkDescriptorSetLayout layouts[kFusedTotalSets]{};
+    for (auto& l : layouts) l = fused_dsl_;
     VkDescriptorSetAllocateInfo alloc{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    alloc.descriptorPool=fused_pool_; alloc.descriptorSetCount=4; alloc.pSetLayouts=layouts;
-    VkDescriptorSet sets[4]{};
+    alloc.descriptorPool = fused_pool_; alloc.descriptorSetCount = kFusedTotalSets; alloc.pSetLayouts = layouts;
+    VkDescriptorSet sets[kFusedTotalSets]{};
     if (pfn_alloc_desc_(device_, &alloc, sets) != VK_SUCCESS) return fail();
-    for(unsigned slot=0;slot<2;++slot)for(unsigned eye=0;eye<2;++eye)fused_sets_[slot][eye]=sets[slot*2+eye];
+    for (unsigned slot = 0; slot < 2; ++slot)
+        for (unsigned eye = 0; eye < 2; ++eye)
+            for (size_t k = 0; k < kFusedDescPoolEntries; ++k)
+                fused_sets_[slot][eye][k] = sets[(slot * 2u + eye) * kFusedDescPoolEntries + k];
     VkPushConstantRange range{VK_SHADER_STAGE_COMPUTE_BIT,0,sizeof(StreamNv12Push)};
     VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     layout.setLayoutCount=1; layout.pSetLayouts=&fused_dsl_;
@@ -418,7 +429,8 @@ bool LinuxDirectModeVulkan::EnsureStreamAadtPipelineLocked() {
         return false;
     }
 
-    constexpr uint32_t kTotalSets = kMaxStreamLayers * 2u;
+    constexpr uint32_t kTotalSets =
+        2u * kMaxStreamLayers * static_cast<uint32_t>(kAadtDescPoolEntries) * 2u;
     VkDescriptorPoolSize pool_sz{VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kTotalSets};
     VkDescriptorPoolCreateInfo dpci{};
     dpci.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
@@ -438,11 +450,19 @@ bool LinuxDirectModeVulkan::EnsureStreamAadtPipelineLocked() {
     dsai.descriptorPool = aadt_desc_pool_;
     dsai.descriptorSetCount = kTotalSets;
     dsai.pSetLayouts = dsls;
-    if (pfn_alloc_desc_(device_, &dsai, aadt_dsets_) != VK_SUCCESS) {
+    VkDescriptorSet flat_sets[kTotalSets]{};
+    if (pfn_alloc_desc_(device_, &dsai, flat_sets) != VK_SUCCESS) {
         DestroyStreamAadtLocked();
         aadt_failed_ = true;
         return false;
     }
+    uint32_t flat_idx = 0;
+    for (uint32_t slot = 0; slot < 2u; ++slot)
+        for (uint32_t li = 0; li < kMaxStreamLayers; ++li)
+            for (size_t k = 0; k < kAadtDescPoolEntries; ++k) {
+                aadt_dsets_[slot][li][k][0] = flat_sets[flat_idx++];
+                aadt_dsets_[slot][li][k][1] = flat_sets[flat_idx++];
+            }
 
     VkAttachmentDescription att{};
     att.format = VK_FORMAT_R8G8B8A8_SRGB;
@@ -620,6 +640,7 @@ void LinuxDirectModeVulkan::DestroyStreamEyeViewLocked(VkImage img) {
     if (it != stream_eye_views_.end()) {
         // Vulkan may recycle numeric handles; never reuse stale descriptor contents.
         InvalidateFusedDescriptorsLocked();
+        InvalidateAadtDescriptorsLocked();
         if (device_ && it->second && pfn_destroy_img_view_) {
             pfn_destroy_img_view_(device_, it->second, nullptr);
         }
@@ -652,7 +673,12 @@ void LinuxDirectModeVulkan::DestroyStreamAadtLocked() {
     aadt_desc_pool_ = VK_NULL_HANDLE;
     aadt_dsl_ = VK_NULL_HANDLE;
     aadt_sampler_ = VK_NULL_HANDLE;
-    for (auto& ds : aadt_dsets_) ds = VK_NULL_HANDLE;
+    for (auto& slot : aadt_dsets_)
+        for (auto& layer : slot)
+            for (auto& entry : layer)
+                for (auto& ds : entry) ds = VK_NULL_HANDLE;
+    for (auto& slot : aadt_desc_cache_)
+        for (auto& layer_cache : slot) layer_cache.ResetAll();
     aadt_ready_ = false;
 }
 
