@@ -182,17 +182,15 @@ static void apply_bitrate(PicoVpl *s, int kbps) {
 
 static void drain_inflight(PicoVpl *s) {
     if (!s) return;
-    while (s->inflight_count > 0) {
-        int idx = s->inflight_head;
-        if (s->sp[idx] && s->fn_sync && s->session) {
-            s->fn_sync(s->session, s->sp[idx], 1000);
-            s->sp[idx] = NULL;
+    for (int i = 0; i < VPL_MAX_INFLIGHT; i++) {
+        if (s->sp[i] && s->fn_sync && s->session) {
+            s->fn_sync(s->session, s->sp[i], 1000);
+            s->sp[i] = NULL;
         }
-        release_surface(&s->inflight_surf[idx]);
-        s->inflight_head = (s->inflight_head + 1) % VPL_MAX_INFLIGHT;
-        s->inflight_count--;
+        release_surface(&s->inflight_surf[i]);
     }
     s->inflight_head = 0;
+    __atomic_store_n(&s->inflight_count, 0, __ATOMIC_RELEASE);
 }
 
 void pico_vpl_close(PicoVpl *s) {

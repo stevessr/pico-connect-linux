@@ -235,6 +235,9 @@ static mfxFrameSurface1 *try_direct_nv12(PicoVpl *s, int slot) {
 void *pico_vpl_vpp(PicoVpl *s, int slot, char *error) {
     mfxFrameSurface1 *surf = NULL;
     REQUIRE(s && slot >= 0 && slot < PICO_VPL_SLOTS);
+    if (s->slot_fence_dst[slot] != VA_INVALID_ID) {
+        if (pico_vpl_sync_slot(s, slot, error) < 0) goto fail;
+    }
     mfxFrameSurface1 *direct = try_direct_nv12(s, slot);
     if (direct) return direct;
     REQUIRE(s->pipelines[slot] != VA_INVALID_ID);

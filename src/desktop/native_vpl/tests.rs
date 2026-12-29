@@ -7,6 +7,61 @@ use crate::{
 use std::{os::fd::AsRawFd, time::Instant};
 
 #[test]
+fn slot_tokens_respect_async_depth_and_invariants() {
+    use super::pipeline::SlotTokens;
+
+    // async_depth == 0 clamps to 1.
+    let mut t0 = SlotTokens::new(0);
+    assert_eq!(t0.capacity(), 1);
+    assert_eq!(t0.in_flight(), 0);
+    assert!(t0.has_free());
+    assert_eq!(t0.acquire(), Some(0));
+    assert!(!t0.has_free());
+    assert_eq!(t0.in_flight(), 1);
+    assert_eq!(t0.acquire(), None);
+    t0.release(0);
+    assert_eq!(t0.in_flight(), 0);
+    assert!(t0.has_free());
+
+    // async_depth == 2 (and >2 clamps to 2) rotates [0, 1] without overlap.
+    let mut t2 = SlotTokens::new(4);
+    assert_eq!(t2.capacity(), 2);
+    let s0 = t2.acquire().unwrap();
+    let s1 = t2.acquire().unwrap();
+    assert_ne!(s0, s1);
+    assert_eq!((s0, s1), (0, 1));
+    assert_eq!(t2.in_flight(), 2);
+    assert_eq!(t2.acquire(), None);
+
+    // Returning slot 0 frees it while slot 1 stays in flight.
+    t2.release(s0);
+    assert_eq!(t2.in_flight(), 1);
+    assert!(t2.has_free());
+    let s0_again = t2.acquire().unwrap();
+    assert_eq!(s0_again, s0);
+    assert_eq!(t2.in_flight(), 2);
+
+    t2.release(s1);
+    t2.release(s0_again);
+    assert_eq!(t2.in_flight(), 0);
+}
+
+#[test]
+fn choose_vpl_slot_skips_protected_slot() {
+    use super::pipeline::choose_vpl_slot;
+    use super::VPL_SLOTS;
+
+    let mut next = 0usize;
+    assert_eq!(choose_vpl_slot(&mut next, Some(0)), 1);
+    assert_eq!(choose_vpl_slot(&mut next, Some(2)), 3);
+    assert_eq!(choose_vpl_slot(&mut next, None), 0);
+    assert_eq!(choose_vpl_slot(&mut next, Some(1)), 2);
+    // Wraps cleanly around VPL_SLOTS without selecting protected slot.
+    next = VPL_SLOTS - 1;
+    assert_eq!(choose_vpl_slot(&mut next, Some(VPL_SLOTS - 1)), 0);
+}
+
+#[test]
 #[ignore = "requires an Intel GPU with oneVPL runtime (libvpl.so.2)"]
 fn live_native_vpl_vr_dmabuf_stereo() {
     use super::super::gbm::{DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, GbmDevice};

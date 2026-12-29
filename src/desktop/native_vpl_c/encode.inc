@@ -37,13 +37,14 @@ void pico_vpl_surface_free(void *surface) {
 }
 
 int pico_vpl_inflight(const PicoVpl *s) {
-    return s ? s->inflight_count : 0;
+    return s ? __atomic_load_n(&s->inflight_count, __ATOMIC_ACQUIRE) : 0;
 }
 
-int pico_vpl_submit(PicoVpl *s, void *surface, int idr, char *error) {
+int pico_vpl_submit_slot(PicoVpl *s, int bs_slot, void *surface, int idr, char *error) {
     mfxFrameSurface1 *in_surf = NULL;
     REQUIRE(s && s->enc_open);
-    REQUIRE(s->inflight_count < VPL_MAX_INFLIGHT);
+    REQUIRE(bs_slot >= 0 && bs_slot < VPL_MAX_INFLIGHT);
+    REQUIRE(!s->sp[bs_slot] && !s->inflight_surf[bs_slot]);
     if (surface) {
         in_surf = (mfxFrameSurface1 *)surface;
         release_surface(&s->cached);
@@ -63,8 +64,7 @@ int pico_vpl_submit(PicoVpl *s, void *surface, int idr, char *error) {
             s->cached = NULL;
         }
     }
-    int tail = (s->inflight_head + s->inflight_count) % VPL_MAX_INFLIGHT;
-    mfxBitstream *bs = &s->bs[tail];
+    mfxBitstream *bs = &s->bs[bs_slot];
     in_surf->Data.TimeStamp = (mfxU64)s->pts++;
     mfxEncodeCtrl ctrl = {0};
     if (idr) {
@@ -108,32 +108,39 @@ int pico_vpl_submit(PicoVpl *s, void *surface, int idr, char *error) {
         snprintf(error, 256, "MFXVideoENCODE_EncodeFrameAsync failed: %d", st);
         return -1;
     }
-    s->sp[tail] = sp;
-    s->inflight_surf[tail] = in_surf;
-    s->inflight_count++;
+    s->sp[bs_slot] = sp;
+    s->inflight_surf[bs_slot] = in_surf;
+    __atomic_fetch_add(&s->inflight_count, 1, __ATOMIC_RELEASE);
     return 1;
 fail:
+    if (surface && !in_surf) {
+        mfxFrameSurface1 *tmp = (mfxFrameSurface1 *)surface;
+        release_surface(&tmp);
+    } else {
+        release_surface(&in_surf);
+    }
     return -1;
 }
 
-int pico_vpl_collect(PicoVpl *s, const uint8_t **data, int64_t *pts, char *error) {
+int pico_vpl_collect_slot(PicoVpl *s, int bs_slot, const uint8_t **data, int64_t *pts, char *error) {
     REQUIRE(s && s->enc_open);
-    if (s->inflight_count == 0) return 0;
-    int idx = s->inflight_head;
-    s->inflight_head = (idx + 1) % VPL_MAX_INFLIGHT;
-    s->inflight_count--;
-    mfxSyncPoint sp = s->sp[idx];
-    s->sp[idx] = NULL;
+    REQUIRE(bs_slot >= 0 && bs_slot < VPL_MAX_INFLIGHT);
+    mfxSyncPoint sp = s->sp[bs_slot];
+    if (!sp && !s->inflight_surf[bs_slot]) return 0;
+    s->sp[bs_slot] = NULL;
+    if (__atomic_load_n(&s->inflight_count, __ATOMIC_RELAXED) > 0) {
+        __atomic_fetch_sub(&s->inflight_count, 1, __ATOMIC_ACQ_REL);
+    }
     mfxStatus st = MFX_ERR_NONE;
     if (sp) {
         st = s->fn_sync(s->session, sp, 1000);
     }
-    release_surface(&s->inflight_surf[idx]);
+    release_surface(&s->inflight_surf[bs_slot]);
     if (st != MFX_ERR_NONE) {
         snprintf(error, 256, "MFXVideoCORE_SyncOperation failed: %d", st);
         goto fail;
     }
-    mfxBitstream *bs = &s->bs[idx];
+    mfxBitstream *bs = &s->bs[bs_slot];
     if (bs->DataLength == 0) return 0;
     int64_t out_pts = (int64_t)bs->TimeStamp;
     REQUIRE(out_pts > s->last_packet_pts);
@@ -141,6 +148,29 @@ int pico_vpl_collect(PicoVpl *s, const uint8_t **data, int64_t *pts, char *error
     *pts = out_pts;
     *data = bs->Data + bs->DataOffset;
     return (int)bs->DataLength;
+fail:
+    return -1;
+}
+
+int pico_vpl_submit(PicoVpl *s, void *surface, int idr, char *error) {
+    REQUIRE(s && s->enc_open);
+    REQUIRE(__atomic_load_n(&s->inflight_count, __ATOMIC_ACQUIRE) < VPL_MAX_INFLIGHT);
+    int tail = (s->inflight_head + __atomic_load_n(&s->inflight_count, __ATOMIC_RELAXED)) % VPL_MAX_INFLIGHT;
+    return pico_vpl_submit_slot(s, tail, surface, idr, error);
+fail:
+    if (surface) {
+        mfxFrameSurface1 *tmp = (mfxFrameSurface1 *)surface;
+        release_surface(&tmp);
+    }
+    return -1;
+}
+
+int pico_vpl_collect(PicoVpl *s, const uint8_t **data, int64_t *pts, char *error) {
+    REQUIRE(s && s->enc_open);
+    if (__atomic_load_n(&s->inflight_count, __ATOMIC_ACQUIRE) == 0) return 0;
+    int idx = s->inflight_head;
+    s->inflight_head = (idx + 1) % VPL_MAX_INFLIGHT;
+    return pico_vpl_collect_slot(s, idx, data, pts, error);
 fail:
     return -1;
 }

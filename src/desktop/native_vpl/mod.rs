@@ -105,12 +105,27 @@ unsafe extern "C" {
         idr: i32,
         error: *mut c_char,
     ) -> i32;
+    fn pico_vpl_submit_slot(
+        s: *mut c_void,
+        bs_slot: i32,
+        surface: *mut c_void,
+        idr: i32,
+        error: *mut c_char,
+    ) -> i32;
     fn pico_vpl_collect(
         s: *mut c_void,
         data: *mut *const u8,
         pts: *mut i64,
         error: *mut c_char,
     ) -> i32;
+    fn pico_vpl_collect_slot(
+        s: *mut c_void,
+        bs_slot: i32,
+        data: *mut *const u8,
+        pts: *mut i64,
+        error: *mut c_char,
+    ) -> i32;
+    #[allow(dead_code)]
     fn pico_vpl_encode(
         s: *mut c_void,
         surface: *mut c_void,
@@ -290,10 +305,37 @@ impl Encoder {
         Ok(VplSurface(surface))
     }
 
+    fn submit_slot(
+        &mut self,
+        bs_slot: usize,
+        surface: Option<VplSurface>,
+        idr: bool,
+    ) -> Result<bool> {
+        let mut error = [0; 256];
+        let raw_surface = surface.map_or(std::ptr::null_mut(), VplSurface::into_raw);
+        let rc = unsafe {
+            pico_vpl_submit_slot(
+                self.raw,
+                bs_slot as i32,
+                raw_surface,
+                i32::from(idr),
+                error.as_mut_ptr(),
+            )
+        };
+        ensure!(
+            rc >= 0,
+            "{}",
+            unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
+        );
+        Ok(rc > 0)
+    }
+
+    #[cfg(test)]
     fn inflight(&self) -> usize {
         unsafe { pico_vpl_inflight(self.raw).max(0) as usize }
     }
 
+    #[cfg(test)]
     fn submit(&mut self, frame: Option<&QsvFrame<'_>>, idr: bool) -> Result<bool> {
         let surface = match frame {
             Some(f) => Some(self.vpp(f)?),
@@ -337,6 +379,8 @@ impl Encoder {
         Ok(Some((pts, unsafe { std::slice::from_raw_parts(data, n as usize) })))
     }
 
+    #[cfg(test)]
+    #[allow(dead_code)]
     fn encode_packet(
         &mut self,
         frame: Option<&QsvFrame<'_>>,
