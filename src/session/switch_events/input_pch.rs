@@ -9,7 +9,9 @@ impl PeerSession {
         match etype {
         // ======================== DESKTOP INPUT EVENTS ========================
         event_types::MOTION_EVENT => {
-            if let Ok(ev) = MotionEvent::decode(em.contents.as_slice()) {
+            let mut ev = std::mem::take(&mut self.decode_scratch.motion_event);
+            ev.clear();
+            if ev.merge(em.contents.as_slice()).is_ok() {
                 if self.pch_requested_by_pc {
                     // Never inject into PC /dev/uinput while InputCapture is active (would echo back into EIS!).
                     // Instead, detect when the HMD cursor leaves a PC window and later moves back onto one,
@@ -40,19 +42,33 @@ impl PeerSession {
                     self.input.handle_motion(&ev);
                 }
             }
+            self.decode_scratch.motion_event = ev;
         }
         event_types::MULTI_MOTION_EVENT => {
-            if !self.pch_requested_by_pc
-                && let Ok(ev) = MultiMotionEvent::decode(em.contents.as_slice())
-            {
-                self.input.handle_multi_motion(&ev);
+            if !self.pch_requested_by_pc {
+                self.decode_scratch.multi_motion_event.clear();
+                if self
+                    .decode_scratch
+                    .multi_motion_event
+                    .merge(em.contents.as_slice())
+                    .is_ok()
+                {
+                    self.input
+                        .handle_multi_motion(&self.decode_scratch.multi_motion_event);
+                }
             }
         }
         event_types::MULTIPLE_TOUCH_EVENT => {
-            if !self.pch_requested_by_pc
-                && let Ok(ev) = MultipleTouchEvent::decode(em.contents.as_slice())
-            {
-                self.input.handle_touch(&ev);
+            if !self.pch_requested_by_pc {
+                self.decode_scratch.touch_event.clear();
+                if self
+                    .decode_scratch
+                    .touch_event
+                    .merge(em.contents.as_slice())
+                    .is_ok()
+                {
+                    self.input.handle_touch(&self.decode_scratch.touch_event);
+                }
             }
         }
         event_types::TOGGLE_VIRTUAL_KEYBOARD => {

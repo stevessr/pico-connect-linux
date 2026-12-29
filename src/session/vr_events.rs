@@ -3,28 +3,28 @@ use super::*;
 impl PeerSession {
     pub(super) async fn handle_vr_event_stream(&mut self, _channel: u8, payload: Bytes) -> anyhow::Result<()> {
         if !self.app_connected || (self.active_vr.is_none() && self.active_desktop.is_empty()) { return Ok(()); }
-        let mut em = std::mem::take(&mut self.vr_event_scratch);
+        let mut em = std::mem::take(&mut self.decode_scratch.vr_event);
         em.clear();
         let decode_res = match decode_rpc(payload) {
             Ok(RpcMessage::Notify { body, .. }) => em.merge(body.as_ref()).map(|()| true),
             Ok(RpcMessage::Request(req)) => em.merge(req.body.as_slice()).map(|()| true),
             Ok(_) => Ok(false),
             Err(e) => {
-                self.vr_event_scratch = em;
+                self.decode_scratch.vr_event = em;
                 return Err(e.into());
             }
         };
         let has_event = match decode_res {
             Ok(v) => v,
             Err(e) => {
-                self.vr_event_scratch = em;
+                self.decode_scratch.vr_event = em;
                 return Err(e.into());
             }
         };
         if has_event {
             self.dispatch_vr_event_message(&em);
         }
-        self.vr_event_scratch = em;
+        self.decode_scratch.vr_event = em;
         Ok(())
     }
 
@@ -54,7 +54,9 @@ impl PeerSession {
                 }
             }
             event_types::LOCATE_MOTION_TRACKER_DATA => {
-                if let Ok(ev) = crate::proto::ps_rpc::LocateMotionTrackerData::decode(em.contents.as_slice()) {
+                let mut ev = std::mem::take(&mut self.decode_scratch.vr_motion_tracker);
+                ev.clear();
+                if ev.merge(em.contents.as_slice()).is_ok() {
                     // Throttle GUI RuntimeState clones and state_revision bumps to <=10 Hz;
                     // the live SteamVR hub below still receives every sample.
                     self.record_telemetry_if(|st| {
@@ -77,6 +79,7 @@ impl PeerSession {
                     });
                     if self.app_connected && self.cfg.enable_body_tracking && self.active_vr.is_some() { self.vr_hub.on_motion_tracker_locations(&ev); }
                 }
+                self.decode_scratch.vr_motion_tracker = ev;
             }
             event_types::MOTION_TRACKER_CONNECTION_STATE => {
                 if let Ok(ev) = crate::proto::ps_rpc::MotionTrackerConnectionStateChangedEvent::decode(em.contents.as_slice()) {
@@ -95,9 +98,9 @@ impl PeerSession {
                 }
             }
             event_types::DEVICE_POSE => {
-                self.vr_pose_scratch.clear();
-                if self.vr_pose_scratch.merge(em.contents.as_slice()).is_ok() {
-                    self.vr_hub.on_device_pose(&self.vr_pose_scratch);
+                self.decode_scratch.vr_pose.clear();
+                if self.decode_scratch.vr_pose.merge(em.contents.as_slice()).is_ok() {
+                    self.vr_hub.on_device_pose(&self.decode_scratch.vr_pose);
                 }
             }
             event_types::VIEW_LOCATIONS => {
@@ -133,8 +136,11 @@ impl PeerSession {
                 }
             }
             event_types::FACIAL_SIMULATION_DATA => {
-                if let Ok(ev) = FacialSimulationDataEvent::decode(em.contents.as_slice()) {
-                    if self.hmd_supports_face_tracking() { self.vr_hub.on_face_tracking(&ev); }
+                if self.hmd_supports_face_tracking() {
+                    self.decode_scratch.vr_face.clear();
+                    if self.decode_scratch.vr_face.merge(em.contents.as_slice()).is_ok() {
+                        self.vr_hub.on_face_tracking(&self.decode_scratch.vr_face);
+                    }
                 }
             }
             event_types::EYE_TRACKING_DATA => {
@@ -145,13 +151,15 @@ impl PeerSession {
                 }
             }
             event_types::HAND_TRACKING_DATA => {
-                if let Ok(ev) = HandJointLocationsEvent::decode(em.contents.as_slice()) {
-                    self.vr_hub.on_hand_tracking(&ev);
+                self.decode_scratch.vr_hand.clear();
+                if self.decode_scratch.vr_hand.merge(em.contents.as_slice()).is_ok() {
+                    self.vr_hub.on_hand_tracking(&self.decode_scratch.vr_hand);
                 }
             }
             event_types::BODY_JOINT_LOCATIONS => {
-                if let Ok(ev) = BodyJointLocationsEvent::decode(em.contents.as_slice()) {
-                    self.vr_hub.on_body_tracking(&ev);
+                self.decode_scratch.vr_body.clear();
+                if self.decode_scratch.vr_body.merge(em.contents.as_slice()).is_ok() {
+                    self.vr_hub.on_body_tracking(&self.decode_scratch.vr_body);
                 }
             }
             event_types::UPDATE_BODY_TRACKER_STATE => {

@@ -240,10 +240,13 @@ impl PeerSession {
             }
         }
         event_types::LOCATE_MOTION_TRACKER_DATA => {
-            if let Ok(ev) = crate::proto::ps_rpc::LocateMotionTrackerData::decode(em.contents.as_slice()) {
+            let mut ev = std::mem::take(&mut self.decode_scratch.vr_motion_tracker);
+            ev.clear();
+            if ev.merge(em.contents.as_slice()).is_ok() {
                 self.record_telemetry(|st| st.record_tracker_locations(&ev));
                 if self.app_connected && self.cfg.enable_body_tracking && self.active_vr.is_some() { self.vr_hub.on_motion_tracker_locations(&ev); }
             }
+            self.decode_scratch.vr_motion_tracker = ev;
         }
         event_types::MOTION_TRACKER_CONNECTION_STATE => {
             if let Ok(ev) = crate::proto::ps_rpc::MotionTrackerConnectionStateChangedEvent::decode(em.contents.as_slice()) {
@@ -280,9 +283,11 @@ impl PeerSession {
         event_types::DEVICE_POSE => {
             if self.tracking_focus()
                 && (self.active_vr.is_some() || !self.active_desktop.is_empty())
-                && let Ok(ev) = DevicePoseEvent::decode(em.contents.as_slice())
             {
-                self.vr_hub.on_device_pose(&ev);
+                self.decode_scratch.vr_pose.clear();
+                if self.decode_scratch.vr_pose.merge(em.contents.as_slice()).is_ok() {
+                    self.vr_hub.on_device_pose(&self.decode_scratch.vr_pose);
+                }
             }
         }
         event_types::CONTROLLER_STATE => {

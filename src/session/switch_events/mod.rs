@@ -29,39 +29,56 @@ pub(super) use require_control;
 
 impl PeerSession {
     pub(super) async fn handle_switch_channel(&mut self, channel: u8, payload: Bytes) -> anyhow::Result<()> {
+        let mut em = std::mem::take(&mut self.decode_scratch.switch_event);
         // Official PICO Connect v20.6.7 `SwitchConnectionManager::NotifyReceiveData` carries
         // RAW serialized `ps_rpc::EventMessage` directly in the switch channel payload (protobuf
         // field tags 0x08 / 0x12 / 0x1A; no `ps_rpc::Rpc` 0x20C9 / 0x30 / 0x40 framing).
-        if matches!(payload.first(), Some(0x08 | 0x12 | 0x1A))
-            && let Ok(em) = EventMessage::decode(payload.as_ref())
-            && !em.event_type.is_empty()
-            && em
-                .event_type
-                .iter()
-                .all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'_')
-        {
-            debug!(
-                channel,
-                event_type = %String::from_utf8_lossy(&em.event_type),
-                len = em.contents.len(),
-                "{}", crate::i18n::tr("received raw EventMessage on PICOConnect switch channel", "在 PICOConnect Switch 通道收到原始 EventMessage")
-            );
-            return self.handle_pico_connect_event(em, None, channel).await;
+        if matches!(payload.first(), Some(0x08 | 0x12 | 0x1A)) {
+            em.clear();
+            if em.merge(payload.as_ref()).is_ok()
+                && !em.event_type.is_empty()
+                && em
+                    .event_type
+                    .iter()
+                    .all(|b| b.is_ascii_alphanumeric() || *b == b'.' || *b == b'_')
+            {
+                debug!(
+                    channel,
+                    event_type = %String::from_utf8_lossy(&em.event_type),
+                    len = em.contents.len(),
+                    "{}", crate::i18n::tr("received raw EventMessage on PICOConnect switch channel", "在 PICOConnect Switch 通道收到原始 EventMessage")
+                );
+                let res = self.handle_pico_connect_event_ref(&em, None, channel).await;
+                self.decode_scratch.switch_event = em;
+                return res;
+            }
+            em.clear();
         }
 
-        // Fallback for legacy/test EventServer-framed switch packets (`0x20C9` / `0x30` / `0x40`).
-        match decode_rpc(payload)? {
-            RpcMessage::Notify { cmd_id, body } => {
-                if cmd_id == event_cmd::NOTIFY_EVENT {
-                    let em = EventMessage::decode(body.as_ref())?;
-                    self.handle_pico_connect_event(em, None, channel).await?;
+        // Fallback for legacy/test EventServer-framed switch packets (`0x20C9` / 0x30 / 0x40).
+        let rpc = match decode_rpc(payload) {
+            Ok(rpc) => rpc,
+            Err(e) => {
+                self.decode_scratch.switch_event = em;
+                return Err(e.into());
+            }
+        };
+        let res = match rpc {
+            RpcMessage::Notify { cmd_id, body } if cmd_id == event_cmd::NOTIFY_EVENT => {
+                em.clear();
+                match em.merge(body.as_ref()) {
+                    Ok(()) => self.handle_pico_connect_event_ref(&em, None, channel).await,
+                    Err(e) => Err(e.into()),
                 }
             }
-            RpcMessage::Request(req) => {
-                if req.cmd_id == event_cmd::REQUEST_EVENT {
-                    let em = EventMessage::decode(req.body.as_slice())?;
-                    self.handle_pico_connect_event(em, Some(req.request_id), channel)
-                        .await?;
+            RpcMessage::Request(req) if req.cmd_id == event_cmd::REQUEST_EVENT => {
+                em.clear();
+                match em.merge(req.body.as_slice()) {
+                    Ok(()) => {
+                        self.handle_pico_connect_event_ref(&em, Some(req.request_id), channel)
+                            .await
+                    }
+                    Err(e) => Err(e.into()),
                 }
             }
             RpcMessage::Response(resp) => {
@@ -70,15 +87,16 @@ impl PeerSession {
                     err = resp.error_code,
                     "{}", crate::i18n::tr("switch RPC response", "Switch 通道 RPC 响应")
                 );
-                if let Ok(em) = EventMessage::decode(resp.body.as_slice())
-                    && !em.event_type.is_empty()
-                {
-                    let _ = self.handle_pico_connect_event(em, None, channel).await;
+                em.clear();
+                if em.merge(resp.body.as_slice()).is_ok() && !em.event_type.is_empty() {
+                    let _ = self.handle_pico_connect_event_ref(&em, None, channel).await;
                 }
+                Ok(())
             }
-            RpcMessage::Raw(_) => {}
-        }
-        Ok(())
+            _ => Ok(()),
+        };
+        self.decode_scratch.switch_event = em;
+        res
     }
 
     pub(super) async fn reply_event<M: Message>(
@@ -106,10 +124,20 @@ impl PeerSession {
         reply_req_id: Option<u32>,
         channel: u8,
     ) -> anyhow::Result<()> {
+        self.handle_pico_connect_event_ref(&em, reply_req_id, channel)
+            .await
+    }
+
+    pub(super) async fn handle_pico_connect_event_ref(
+        &mut self,
+        em: &EventMessage,
+        reply_req_id: Option<u32>,
+        channel: u8,
+    ) -> anyhow::Result<()> {
         let raw_etype = String::from_utf8_lossy(&em.event_type);
         let etype = raw_etype.rsplit('.').next().unwrap_or(raw_etype.as_ref());
         let result = self
-            .dispatch_switch_event(etype, &em, reply_req_id, channel)
+            .dispatch_switch_event(etype, em, reply_req_id, channel)
             .await;
         // Also release on failed startup or a resize that removed the last stream.
         self.release_idle_desktop();

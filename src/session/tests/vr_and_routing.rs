@@ -333,3 +333,144 @@ mod encoder_routing_tests {
         assert_eq!(session.resolve_vr_encoder(), (EncoderBackend::Nvenc, None));
     }
 }
+
+#[tokio::test]
+async fn decode_scratch_reuses_buffers_across_high_rate_events() {
+    use crate::proto::ps_rpc::{
+        HandJointLocation, HandJointLocations, MotionTrackerSpaceLocation,
+    };
+    let (mut session, _client, _rx) = loopback_stereo().await;
+    session.app_connected = true;
+    session.active_desktop.insert(
+        "1".into(),
+        ActiveStreamGroup {
+            stop_tx: watch::channel(false).0,
+            channels: Vec::new(),
+            desktop_encoder: None,
+        },
+    );
+    session.active_vr = Some(ActiveStreamGroup {
+        stop_tx: watch::channel(false).0,
+        channels: Vec::new(),
+        desktop_encoder: None,
+    });
+    session.cfg.enable_face_tracking = true;
+    session.cfg.enable_body_tracking = true;
+    session.hmd_device_info = Some(DeviceInfo {
+        device_name: "PICO 4 Pro".into(),
+        ..Default::default()
+    });
+
+    // Warm up and verify switch_event + motion_event scratch reuse.
+    let motion_wire = |x: f32, disp: &str| {
+        let ev = MotionEvent {
+            display_id: disp.into(),
+            normalized_x: x,
+            normalized_y: 0.5,
+            action_event: 7,
+            ..Default::default()
+        };
+        Bytes::from(make_event_message(event_types::MOTION_EVENT, &ev).encode_to_vec())
+    };
+    session.handle_switch_channel(1, motion_wire(0.1, "display-01")).await.unwrap();
+    let sw_etype_ptr = session.decode_scratch.switch_event.event_type.as_ptr();
+    let sw_contents_ptr = session.decode_scratch.switch_event.contents.as_ptr();
+    let motion_disp_ptr = session.decode_scratch.motion_event.display_id.as_ptr();
+    session.handle_switch_channel(1, motion_wire(0.2, "display-02")).await.unwrap();
+    assert_eq!(session.decode_scratch.switch_event.event_type.as_ptr(), sw_etype_ptr);
+    assert_eq!(session.decode_scratch.switch_event.contents.as_ptr(), sw_contents_ptr);
+    assert_eq!(session.decode_scratch.motion_event.display_id.as_ptr(), motion_disp_ptr);
+
+    // Warm up and verify VR face/hand/body/motion-tracker scratch reuse.
+    let face_msg = |jaw: f32| {
+        make_event_message(
+            event_types::FACIAL_SIMULATION_DATA,
+            &FacialSimulationDataEvent {
+                is_active: true,
+                face_expression_weight: vec![jaw; 52],
+                lip_expression_data: vec![jaw; 20],
+                ..Default::default()
+            },
+        )
+    };
+    session.dispatch_vr_event_message(&face_msg(0.25));
+    let face_w_ptr = session.decode_scratch.vr_face.face_expression_weight.as_ptr();
+    let face_l_ptr = session.decode_scratch.vr_face.lip_expression_data.as_ptr();
+    session.dispatch_vr_event_message(&face_msg(0.75));
+    assert_eq!(session.decode_scratch.vr_face.face_expression_weight.as_ptr(), face_w_ptr);
+    assert_eq!(session.decode_scratch.vr_face.lip_expression_data.as_ptr(), face_l_ptr);
+    assert!((session.vr_hub.snapshot().face.weight(7) - 0.75).abs() < 1e-6);
+
+    let hand_msg = |z: f32| {
+        make_event_message(
+            event_types::HAND_TRACKING_DATA,
+            &HandJointLocationsEvent {
+                hand_joints: vec![HandJointLocations {
+                    side_type: SideType::KSideLeft as i32,
+                    is_active: true,
+                    joint_locations: vec![HandJointLocation {
+                        location_flags: 3,
+                        pose: Some(crate::proto::ps_rpc::Pose {
+                            position: Some(crate::proto::ps_rpc::Vector { x: 0.1, y: 0.2, z }),
+                            orientation: Some(crate::proto::ps_rpc::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            },
+        )
+    };
+    session.dispatch_vr_event_message(&hand_msg(0.3));
+    let hand_ptr = session.decode_scratch.vr_hand.hand_joints.as_ptr();
+    session.dispatch_vr_event_message(&hand_msg(0.6));
+    assert_eq!(session.decode_scratch.vr_hand.hand_joints.as_ptr(), hand_ptr);
+    assert!((session.vr_hub.snapshot().left_hand.joints[0].pos[2] - 0.6).abs() < 1e-6);
+
+    let body_msg = |y: f32| {
+        make_event_message(
+            event_types::BODY_JOINT_LOCATIONS,
+            &BodyJointLocationsEvent {
+                is_active: true,
+                joint_locations: vec![crate::proto::ps_rpc::BodyJointLocation {
+                    location_flags: 3,
+                    pose: Some(crate::proto::ps_rpc::Pose {
+                        position: Some(crate::proto::ps_rpc::Vector { x: 0.0, y, z: 0.0 }),
+                        orientation: Some(crate::proto::ps_rpc::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }),
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+    };
+    session.dispatch_vr_event_message(&body_msg(1.0));
+    let body_ptr = session.decode_scratch.vr_body.joint_locations.as_ptr();
+    session.dispatch_vr_event_message(&body_msg(1.2));
+    assert_eq!(session.decode_scratch.vr_body.joint_locations.as_ptr(), body_ptr);
+    assert!((session.vr_hub.snapshot().body_tracking.joints[0].pos[1] - 1.2).abs() < 1e-6);
+
+    let mt_msg = |id: u32, x: f32| {
+        make_event_message(
+            event_types::LOCATE_MOTION_TRACKER_DATA,
+            &crate::proto::ps_rpc::LocateMotionTrackerData {
+                timestamp_ns: 1,
+                tracker_locations: vec![MotionTrackerSpaceLocation {
+                    tracker_id: id,
+                    location_flags: 3,
+                    pose: Some(crate::proto::ps_rpc::Pose {
+                        position: Some(crate::proto::ps_rpc::Vector { x, y: 0.5, z: -0.5 }),
+                        orientation: Some(crate::proto::ps_rpc::Quaternion { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }),
+                    }),
+                    ..Default::default()
+                }],
+            },
+        )
+    };
+    session.dispatch_vr_event_message(&mt_msg(7, 0.25));
+    let mt_ptr = session.decode_scratch.vr_motion_tracker.tracker_locations.as_ptr();
+    session.dispatch_vr_event_message(&mt_msg(7, 0.5));
+    assert_eq!(session.decode_scratch.vr_motion_tracker.tracker_locations.as_ptr(), mt_ptr);
+    let tracker_pose = session.vr_hub.snapshot().motion_trackers.poses[&7];
+    assert!((tracker_pose.pos[0] - 0.5).abs() < 1e-6);
+}

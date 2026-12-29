@@ -162,6 +162,20 @@ fn cap_refresh_rates(displays: &[DisplayInfo], fps: u32) -> Vec<DisplayInfo> {
         .collect()
 }
 
+#[derive(Default)]
+pub(super) struct EventDecodeScratch {
+    vr_event: EventMessage,
+    vr_pose: DevicePoseEvent,
+    vr_face: FacialSimulationDataEvent,
+    vr_hand: HandJointLocationsEvent,
+    vr_body: BodyJointLocationsEvent,
+    vr_motion_tracker: crate::proto::ps_rpc::LocateMotionTrackerData,
+    switch_event: EventMessage,
+    motion_event: MotionEvent,
+    multi_motion_event: MultiMotionEvent,
+    touch_event: MultipleTouchEvent,
+}
+
 /// Manages a single connected PICO XR headset over TCP or USB.
 pub struct PeerSession {
     session_id: u64,
@@ -252,8 +266,7 @@ pub struct PeerSession {
     active_audio_streams: Vec<AudioStream>,
     audio_paused: Arc<AtomicBool>,
     cursor_observer: Option<CursorStyleObserver>,
-    vr_event_scratch: EventMessage,
-    vr_pose_scratch: DevicePoseEvent,
+    decode_scratch: EventDecodeScratch,
     /// Remote TX channel handles keyed by `stream_id`, updated when `SetStreamingSessionParamResponse`
     /// returns the HMD's allocated remote RX channel numbers.
     video_tx_channels: HashMap<Vec<u8>, (Arc<AtomicU8>, mpsc::Sender<()>)>,
