@@ -99,15 +99,23 @@ async fn run_reader_half(
                                 len = pkt.payload.len(),
                                 "{}", crate::i18n::tr("TCP RX", "TCP 接收")
                             );
-                            let send_res = tokio::select! {
-                                biased;
-                                _ = cancel_rx.wait_for(|&c| c) => {
-                                    return (in_tx, false);
+                            match in_tx.try_send(pkt) {
+                                Ok(()) => {}
+                                Err(mpsc::error::TrySendError::Closed(_)) => {
+                                    return (in_tx, true);
                                 }
-                                res = in_tx.send(pkt) => res,
-                            };
-                            if send_res.is_err() {
-                                return (in_tx, true);
+                                Err(mpsc::error::TrySendError::Full(pkt)) => {
+                                    let send_res = tokio::select! {
+                                        biased;
+                                        _ = cancel_rx.wait_for(|&c| c) => {
+                                            return (in_tx, false);
+                                        }
+                                        res = in_tx.send(pkt) => res,
+                                    };
+                                    if send_res.is_err() {
+                                        return (in_tx, true);
+                                    }
+                                }
                             }
                         }
                         Ok(None) => break,
