@@ -16,6 +16,7 @@ async fn stereo_writer_keeps_two_wire_packets_and_control_priority() {
     assert!(queue.push_stereo_pair(stereo_pair(1, 2), true, 90));
     let (resync, _resync_rx) = watch::channel(0);
     let (cancel, cancel_rx) = watch::channel(false);
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ctrl_rx = PriorityReceiver {
         ctrl: ctrl_rx,
         speaker: Arc::new(SpeakerQueue::default()),
@@ -26,6 +27,7 @@ async fn stereo_writer_keeps_two_wire_packets_and_control_priority() {
         queue,
         resync,
         cancel_rx,
+        Arc::clone(&cancelled),
         "test".into(),
     ));
     let mut expected = BytesMut::new();
@@ -125,6 +127,7 @@ async fn prefixed_desktop_and_stereo_writes_frame_total_length_over_tcp() {
     assert!(queue.push_stereo_pair(pair, true, 90));
     let (resync, _resync_rx) = watch::channel(0);
     let (cancel, cancel_rx) = watch::channel(false);
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ctrl_rx = PriorityReceiver {
         ctrl: ctrl_rx,
         speaker: Arc::new(SpeakerQueue::default()),
@@ -135,6 +138,7 @@ async fn prefixed_desktop_and_stereo_writes_frame_total_length_over_tcp() {
         queue,
         resync,
         cancel_rx,
+        Arc::clone(&cancelled),
         "test".into(),
     ));
     let mut expected2 = BytesMut::new();
@@ -252,4 +256,64 @@ fn stereo_split_policy_only_preempts_when_audio_active_and_large_or_backed_up() 
     assert!(!should_split_stereo_for_audio(true, 16 * 1024, 16 * 1024, 0));
     assert!(should_split_stereo_for_audio(true, 40 * 1024, 40 * 1024, 0));
     assert!(should_split_stereo_for_audio(true, 1024, 1024, 1));
+}
+
+#[tokio::test]
+async fn coalesced_priority_batch_preserves_ctrl_before_speaker_order_and_wire_framing() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut client = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    let (server, _) = listener.accept().await.unwrap();
+    let (_, write_half) = server.into_split();
+    let (ctrl, ctrl_rx) = mpsc::channel(32);
+    let speaker = Arc::new(SpeakerQueue::default());
+    // Queue 4 control packets (including an empty payload) and 3 speaker PCM packets before spawning writer.
+    let ctrl_payloads: [&[u8]; 4] = [b"ctrl-1", b"", b"ctrl-3", b"ctrl-4"];
+    for (i, payload) in ctrl_payloads.iter().enumerate() {
+        ctrl.send(TransportPacket::new(i as u8, Bytes::copy_from_slice(payload)))
+            .await
+            .unwrap();
+    }
+    let pcm_payloads: [Vec<u8>; 3] = [vec![0x11; 1920], vec![0x22; 1920], vec![0x33; 1920]];
+    for pcm in &pcm_payloads {
+        assert!(speaker.push(
+            speaker.epoch(),
+            TransportPacket::new(9, Bytes::copy_from_slice(pcm)),
+        ));
+    }
+    let queue = Arc::new(QueuedVideoQueue::new());
+    let (resync, _resync_rx) = watch::channel(0);
+    let (cancel, cancel_rx) = watch::channel(false);
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = tokio::spawn(run_writer_half(
+        write_half,
+        PriorityReceiver {
+            ctrl: ctrl_rx,
+            speaker: Arc::clone(&speaker),
+        },
+        queue,
+        resync,
+        cancel_rx,
+        Arc::clone(&cancelled),
+        "test".into(),
+    ));
+
+    let mut expected = BytesMut::new();
+    for (i, payload) in ctrl_payloads.iter().enumerate() {
+        encode_packet(i as u8, payload, &mut expected).unwrap();
+    }
+    for pcm in &pcm_payloads {
+        encode_packet(9, pcm, &mut expected).unwrap();
+    }
+    let mut actual = vec![0u8; expected.len()];
+    tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut actual))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(actual, expected.as_ref());
+    assert!(!speaker.has_pending());
+    cancelled.store(true, std::sync::atomic::Ordering::Release);
+    cancel.send(true).unwrap();
+    assert!(!writer.await.unwrap().1);
 }

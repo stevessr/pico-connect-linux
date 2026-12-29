@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -166,6 +167,7 @@ pub(super) fn spawn_tcp_transport_internal(
             }
             let (reader, writer) = cur_stream.into_split();
             let (cancel_tx, cancel_rx) = watch::channel(false);
+            let cancelled = Arc::new(AtomicBool::new(false));
 
             let mut w_handle = tokio::spawn(run_writer_half(
                 writer,
@@ -173,6 +175,7 @@ pub(super) fn spawn_tcp_transport_internal(
                 Arc::clone(&vq_sup),
                 resync_tx.clone(),
                 cancel_rx.clone(),
+                Arc::clone(&cancelled),
                 addr_sup.clone(),
             ));
             let mut r_handle = tokio::spawn(run_reader_half(
@@ -188,18 +191,21 @@ pub(super) fn spawn_tcp_transport_internal(
                 ReconnectMode::Server { rebind_rx, .. } => {
                     tokio::select! {
                         w = &mut w_handle => {
+                            cancelled.store(true, Ordering::Release);
                             let _ = cancel_tx.send(true);
                             let r = r_handle.await;
                             exit_reason = SocketLoopExit::NetworkError;
                             (w, r)
                         }
                         r = &mut r_handle => {
+                            cancelled.store(true, Ordering::Release);
                             let _ = cancel_tx.send(true);
                             let w = w_handle.await;
                             exit_reason = SocketLoopExit::NetworkError;
                             (w, r)
                         }
                         Some(new_stream) = rebind_rx.recv() => {
+                            cancelled.store(true, Ordering::Release);
                             let _ = cancel_tx.send(true);
                             let w = w_handle.await;
                             let r = r_handle.await;
@@ -211,12 +217,14 @@ pub(super) fn spawn_tcp_transport_internal(
                 _ => {
                     tokio::select! {
                         w = &mut w_handle => {
+                            cancelled.store(true, Ordering::Release);
                             let _ = cancel_tx.send(true);
                             let r = r_handle.await;
                             exit_reason = SocketLoopExit::NetworkError;
                             (w, r)
                         }
                         r = &mut r_handle => {
+                            cancelled.store(true, Ordering::Release);
                             let _ = cancel_tx.send(true);
                             let w = w_handle.await;
                             exit_reason = SocketLoopExit::NetworkError;

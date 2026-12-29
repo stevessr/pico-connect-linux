@@ -273,12 +273,7 @@ impl PeerSender {
     // purge a replacement stream that has already acquired the channel.
     pub(crate) fn clear_desktop_channel(&self, channel: u8) {
         if channel != 0 && let VideoTx::Managed(queue) = &self.video_tx {
-            let mut q = queue.inner.lock().unwrap();
-            if !q.stereo_channels.is_some_and(|pair| pair.contains(&channel)) {
-                q.clear_channel(channel, true);
-                q.rr_order.retain(|&ch| ch != channel);
-                queue.has_pending.store(q.has_pending(), Ordering::Release);
-            }
+            queue.clear_desktop_channel(channel);
         }
     }
 
@@ -346,13 +341,13 @@ impl PeerSender {
     }
 
     // Per-frame checks do not consume audio pressure. Only sample the speaker
-    // queue on ABR ticks; still read the live IDR gate before submission.
+    // queue and full link state on ABR ticks; use lock-free atomics otherwise.
     pub(crate) fn desktop_feedback(&self, ch: u8, abr_tick: bool) -> Option<VideoNetworkFeedback> {
         if abr_tick {
             return self.video_network_feedback(&[ch]);
         }
         match &self.video_tx {
-            VideoTx::Managed(q) => Some(q.feedback(&[ch])),
+            VideoTx::Managed(q) => Some(q.desktop_feedback_fast(ch)),
             _ => None,
         }
     }
@@ -659,10 +654,7 @@ impl PeerSender {
     /// finishes a dequeued mate before taking another video item.
     pub(crate) fn retire_stereo(&self, channels: [u8; 2]) {
         if let VideoTx::Managed(q) = &self.video_tx {
-            let mut state = q.inner.lock().unwrap();
-            if state.stereo_channels == Some(channels) {
-                state.clear_stereo_binding();
-            }
+            q.retire_stereo(channels);
         }
     }
 

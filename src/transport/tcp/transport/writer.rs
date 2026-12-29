@@ -1,9 +1,9 @@
 use std::collections::HashMap;
+use std::io::IoSlice;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::Buf;
 use tokio::io::AsyncWriteExt;
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::sync::watch;
@@ -187,12 +187,117 @@ async fn next_writable_video(
     Ok(None)
 }
 
+const MAX_PRIORITY_BATCH_PKTS: usize = 16;
+const MAX_PRIORITY_BATCH_BYTES: usize = 64 * 1024;
+
+#[inline]
+fn is_cancelled(cancelled: &AtomicBool, cancel_rx: &watch::Receiver<bool>) -> bool {
+    cancelled.load(Ordering::Acquire)
+        || cancel_rx
+            .has_changed()
+            .map_or(true, |changed| changed && *cancel_rx.borrow())
+}
+
+#[inline]
+fn advance_iovs<'a>(iovs: &mut [IoSlice<'a>], idx: &mut usize, mut n: usize) {
+    while *idx < iovs.len() && n > 0 {
+        let len = iovs[*idx].len();
+        if n >= len {
+            n -= len;
+            *idx += 1;
+        } else {
+            iovs[*idx].advance(n);
+            n = 0;
+        }
+    }
+    while *idx < iovs.len() && iovs[*idx].is_empty() {
+        *idx += 1;
+    }
+}
+
+/// Write `iovs` (whose lengths sum to `total_bytes`) via a synchronous `try_write_vectored`
+/// fast path, falling back to `tokio::select!` (`cancel_rx` vs `writer.writable()`) only on
+/// `WouldBlock` or partial writes. Returns `Ok(true)` when all bytes were written, or
+/// `Ok(false)` when cancelled.
+async fn write_iovs_with_fast_path(
+    writer: &OwnedWriteHalf,
+    iovs: &mut [IoSlice<'_>],
+    total_bytes: usize,
+    cancelled: &AtomicBool,
+    cancel_rx: &mut watch::Receiver<bool>,
+) -> std::io::Result<bool> {
+    if total_bytes == 0 {
+        return Ok(true);
+    }
+    if is_cancelled(cancelled, cancel_rx) {
+        return Ok(false);
+    }
+    let mut remaining = total_bytes;
+    let mut idx = 0usize;
+    while idx < iovs.len() && iovs[idx].is_empty() {
+        idx += 1;
+    }
+
+    // Fast path: non-blocking vectored write without constructing async select/watch futures.
+    loop {
+        match writer.try_write_vectored(&iovs[idx..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => {
+                remaining = remaining.saturating_sub(n);
+                if remaining == 0 {
+                    return Ok(true);
+                }
+                advance_iovs(iovs, &mut idx, n);
+                break;
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(e) => return Err(e),
+        }
+    }
+
+    // Async fallback for WouldBlock or partial write: stay cancellable during socket drain.
+    while remaining > 0 {
+        let ready = tokio::select! {
+            biased;
+            _ = cancel_rx.wait_for(|c| *c) => return Ok(false),
+            res = writer.writable() => res,
+        };
+        ready?;
+        match writer.try_write_vectored(&iovs[idx..]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "failed to write whole buffer",
+                ));
+            }
+            Ok(n) => {
+                remaining = remaining.saturating_sub(n);
+                if remaining == 0 {
+                    return Ok(true);
+                }
+                advance_iovs(iovs, &mut idx, n);
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
+}
+
 pub(in crate::transport::tcp) async fn run_writer_half(
     mut writer: OwnedWriteHalf,
     mut ctrl_rx: PriorityReceiver,
     video_queue: Arc<QueuedVideoQueue>,
     resync_tx: watch::Sender<u64>,
     mut cancel_rx: watch::Receiver<bool>,
+    cancelled: Arc<AtomicBool>,
     peer_addr: String,
 ) -> (PriorityReceiver, bool) {
     let raw_fd = write_half_raw_fd(&writer);
@@ -227,7 +332,7 @@ pub(in crate::transport::tcp) async fn run_writer_half(
         let poll_tcp = tick_gate.active
             || pending_eye.is_some()
             || video_queue.has_pending_or_overflowed();
-        let (pkt, mut mate_pkt, video_since, audio_since, sampled_unsent) = tokio::select! {
+        let (pkt, mut mate_pkt, video_since, sampled_unsent) = tokio::select! {
             biased;
             res = cancel_rx.changed() => {
                 if res.is_err() || *cancel_rx.borrow() {
@@ -236,7 +341,99 @@ pub(in crate::transport::tcp) async fn run_writer_half(
                 continue;
             }
             c = ctrl_rx.recv_timed() => match c {
-                Some((p, at)) => (OutboundPacket::from(p), None, None, at, None),
+                Some(first) => {
+                    // Coalesce immediately-ready control/speaker packets (strict ctrl > speaker
+                    // priority via `try_recv_timed`) into one stack `[IoSlice; 32]` writev batch.
+                    let mut batch: [Option<(crate::transport::TransportPacket, [u8; 5], Option<Instant>)>; MAX_PRIORITY_BATCH_PKTS] =
+                        std::array::from_fn(|_| None);
+                    let mut batch_len = 0usize;
+                    let mut batch_bytes = 0usize;
+                    let mut any_audio = false;
+                    let mut next = Some(first);
+                    while let Some((p, at)) = next {
+                        match packet_header(p.channel, p.payload.len()) {
+                            Ok(hdr) => {
+                                any_audio |= at.is_some();
+                                batch_bytes += 5 + p.payload.len();
+                                batch[batch_len] = Some((p, hdr, at));
+                                batch_len += 1;
+                            }
+                            Err(e) => {
+                                warn!(peer = %peer_addr, err = %e, "{}", crate::i18n::tr("encode error", "编码错误"));
+                            }
+                        }
+                        if batch_len >= MAX_PRIORITY_BATCH_PKTS || batch_bytes >= MAX_PRIORITY_BATCH_BYTES {
+                            break;
+                        }
+                        next = ctrl_rx.try_recv_timed();
+                    }
+                    if batch_len == 0 {
+                        continue;
+                    }
+                    let write_started = any_audio.then(Instant::now);
+                    if let Some(now) = write_started {
+                        if tick_gate.on_media(now) {
+                            tcp_tick.reset();
+                        }
+                        #[cfg(target_os = "linux")]
+                        if let Some(us) = busy.update(now, true) {
+                            set_busy_poll(raw_fd, us);
+                        }
+                    }
+                    let mut iovs = [IoSlice::new(&[]); MAX_PRIORITY_BATCH_PKTS * 2];
+                    let mut iov_len = 0usize;
+                    for slot in &batch[..batch_len] {
+                        let (p, hdr, _) = slot.as_ref().unwrap();
+                        iovs[iov_len] = IoSlice::new(hdr.as_slice());
+                        iov_len += 1;
+                        if !p.payload.is_empty() {
+                            iovs[iov_len] = IoSlice::new(p.payload.as_ref());
+                            iov_len += 1;
+                        }
+                    }
+                    trace!(
+                        peer = %peer_addr,
+                        packets = batch_len,
+                        bytes = batch_bytes,
+                        "{}", crate::i18n::tr("TCP TX priority batch", "TCP 发送优先批次")
+                    );
+                    match write_iovs_with_fast_path(
+                        &writer,
+                        &mut iovs[..iov_len],
+                        batch_bytes,
+                        &cancelled,
+                        &mut cancel_rx,
+                    ).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            debug!(peer = %peer_addr, "{}", crate::i18n::tr("[reconnect-diag] cancelled in-flight TCP write", "[reconnect-diag] 已取消进行中的 TCP 写入"));
+                            break;
+                        }
+                        Err(e) => {
+                            debug!(peer = %peer_addr, "{}", crate::tr_fmt!("TCP write error: {e}", "TCP 写入错误：{e}"));
+                            break;
+                        }
+                    }
+                    if any_audio {
+                        let completed = Instant::now();
+                        for slot in &batch[..batch_len] {
+                            let (p, _, audio_at) = slot.as_ref().unwrap();
+                            if let Some(since) = *audio_at {
+                                speaker.record_write(completed.saturating_duration_since(since));
+                                if tracing::enabled!(target: "pico_connect_linux::wire_audio", tracing::Level::TRACE) {
+                                    trace!(target: "pico_connect_linux::wire_audio",
+                                        channel = p.channel, bytes = p.payload.len(),
+                                        gap_us = ?last_audio_write.map(|last| completed.saturating_duration_since(last).as_micros() as u64),
+                                        queue_us = write_started.unwrap_or(completed).saturating_duration_since(since).as_micros() as u64,
+                                        write_us = completed.saturating_duration_since(write_started.unwrap_or(completed)).as_micros() as u64,
+                                        unsent_bytes = tcp_unsent_bytes(raw_fd), "audio socket write completed");
+                                }
+                                last_audio_write = Some(completed);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 None => {
                     session_closed = true;
                     break;
@@ -250,7 +447,7 @@ pub(in crate::transport::tcp) async fn run_writer_half(
                 // Keep stereo ordering; let ready RPC/PCM run while waiting
                 // for the mate's socket, but never drop an already-started pair.
                 let (pkt, since) = pending_eye.take().unwrap();
-                (pkt, None, Some(since), None, None)
+                (pkt, None, since, None)
             }
             // Never replay missed samples in a burst after a blocked socket write.
             _ = tcp_tick.tick(), if poll_tcp => {
@@ -344,7 +541,7 @@ pub(in crate::transport::tcp) async fn run_writer_half(
                         }
                         continue;
                     }
-                    (q.pkt, q.mate, Some(q.enqueued_at), None, sampled_unsent)
+                    (q.pkt, q.mate, q.enqueued_at, sampled_unsent)
                 }
                 Ok(None) => {
                     session_closed = true;
@@ -361,17 +558,16 @@ pub(in crate::transport::tcp) async fn run_writer_half(
             Ok(header) => header,
             Err(e) => {
                 warn!(peer = %peer_addr, err = %e, "{}", crate::i18n::tr("encode error", "编码错误"));
-                if let (Some(mate), Some(since)) = (mate_pkt, video_since) {
-                    pending_eye = Some((mate, since));
+                if let Some(mate) = mate_pkt {
+                    pending_eye = Some((mate, video_since));
                 }
                 continue;
             }
         };
-        let write_started = video_since.or(audio_since).map(|_| Instant::now());
-        if let (Some(since), Some(now)) = (video_since, write_started)
-            && let Some(mate_len) = mate_pkt.as_ref().map(OutboundPacket::total_len)
+        let write_started = Instant::now();
+        if let Some(mate_len) = mate_pkt.as_ref().map(OutboundPacket::total_len)
             && {
-                let audio_active = speaker.recently_active(now);
+                let audio_active = speaker.recently_active(write_started);
                 let unsent = if audio_active {
                     sampled_unsent.unwrap_or_else(|| tcp_unsent_bytes(raw_fd))
                 } else {
@@ -381,7 +577,7 @@ pub(in crate::transport::tcp) async fn run_writer_half(
             }
             && let Some(mate) = mate_pkt.take()
         {
-            pending_eye = Some((mate, since));
+            pending_eye = Some((mate, video_since));
         }
         let mate_header = match mate_pkt.as_ref() {
             Some(mate) => match packet_header(mate.channel, mate.total_len()) {
@@ -393,111 +589,102 @@ pub(in crate::transport::tcp) async fn run_writer_half(
             },
             None => None,
         };
-        if let Some(now) = write_started {
-            if tick_gate.on_media(now) {
-                tcp_tick.reset();
-            }
-            #[cfg(target_os = "linux")]
-            if let Some(us) = busy.update(now, true) {
-                set_busy_poll(raw_fd, us);
-            }
+        if tick_gate.on_media(write_started) {
+            tcp_tick.reset();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(us) = busy.update(write_started, true) {
+            set_busy_poll(raw_fd, us);
         }
         // Coalesce single packet (or stereo pair: hdr1 + prefix1 + eye1 + hdr2 + prefix2 + eye2)
         // into one writev syscall without copying payloads into a staging buffer.
-        let write_res = if let (Some(mate), Some(mhdr)) = (mate_pkt.as_ref(), mate_header.as_ref()) {
-            let mut frame = Buf::chain(
-                Buf::chain(
-                    Buf::chain(header.as_slice(), pkt.prefix_slice()),
-                    pkt.payload.as_ref(),
-                ),
-                Buf::chain(
-                    Buf::chain(mhdr.as_slice(), mate.prefix_slice()),
-                    mate.payload.as_ref(),
-                ),
-            );
+        let mut iovs = [IoSlice::new(&[]); 6];
+        let mut iov_len = 0usize;
+        let mut total_bytes = 5 + pkt.total_len();
+        iovs[iov_len] = IoSlice::new(header.as_slice());
+        iov_len += 1;
+        let prefix = pkt.prefix_slice();
+        if !prefix.is_empty() {
+            iovs[iov_len] = IoSlice::new(prefix);
+            iov_len += 1;
+        }
+        if !pkt.payload.is_empty() {
+            iovs[iov_len] = IoSlice::new(pkt.payload.as_ref());
+            iov_len += 1;
+        }
+        if let (Some(mate), Some(mhdr)) = (mate_pkt.as_ref(), mate_header.as_ref()) {
+            total_bytes += 5 + mate.total_len();
+            iovs[iov_len] = IoSlice::new(mhdr.as_slice());
+            iov_len += 1;
+            let mprefix = mate.prefix_slice();
+            if !mprefix.is_empty() {
+                iovs[iov_len] = IoSlice::new(mprefix);
+                iov_len += 1;
+            }
+            if !mate.payload.is_empty() {
+                iovs[iov_len] = IoSlice::new(mate.payload.as_ref());
+                iov_len += 1;
+            }
             trace!(
                 peer = %peer_addr,
                 ch_l = pkt.channel, len_l = pkt.total_len(),
                 ch_r = mate.channel, len_r = mate.total_len(),
                 "TCP TX stereo pair writev"
             );
-            tokio::select! {
-                biased;
-                _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
-                    debug!(peer = %peer_addr, "{}", crate::i18n::tr("[reconnect-diag] cancelled in-flight TCP write", "[reconnect-diag] 已取消进行中的 TCP 写入"));
-                    break;
-                }
-                res = writer.write_all_buf(&mut frame) => res,
-            }
         } else {
-            let mut frame = Buf::chain(
-                Buf::chain(header.as_slice(), pkt.prefix_slice()),
-                pkt.payload.as_ref(),
-            );
             trace!(
                 peer = %peer_addr,
                 channel = pkt.channel,
                 len = pkt.total_len(),
                 "{}", crate::i18n::tr("TCP TX", "TCP 发送")
             );
-            tokio::select! {
-                biased;
-                _ = cancel_rx.wait_for(|cancelled| *cancelled) => {
-                    debug!(peer = %peer_addr, "{}", crate::i18n::tr("[reconnect-diag] cancelled in-flight TCP write", "[reconnect-diag] 已取消进行中的 TCP 写入"));
-                    break;
-                }
-                res = writer.write_all_buf(&mut frame) => res,
-            }
-        };
-        if let Err(e) = write_res {
-            debug!(peer = %peer_addr, "{}", crate::tr_fmt!("TCP write error: {e}", "TCP 写入错误：{e}"));
-            break;
         }
-        if let Some(since) = audio_since {
-            let completed = Instant::now();
-            speaker.record_write(completed.saturating_duration_since(since));
-            if tracing::enabled!(target: "pico_connect_linux::wire_audio", tracing::Level::TRACE) {
-                trace!(target: "pico_connect_linux::wire_audio",
-                    channel = pkt.channel, bytes = pkt.total_len(),
-                    gap_us = ?last_audio_write.map(|last| completed.saturating_duration_since(last).as_micros() as u64),
-                    queue_us = write_started.unwrap_or(completed).saturating_duration_since(since).as_micros() as u64,
-                    write_us = completed.saturating_duration_since(write_started.unwrap_or(completed)).as_micros() as u64,
-                    unsent_bytes = tcp_unsent_bytes(raw_fd), "audio socket write completed");
+        match write_iovs_with_fast_path(
+            &writer,
+            &mut iovs[..iov_len],
+            total_bytes,
+            &cancelled,
+            &mut cancel_rx,
+        ).await {
+            Ok(true) => {}
+            Ok(false) => {
+                debug!(peer = %peer_addr, "{}", crate::i18n::tr("[reconnect-diag] cancelled in-flight TCP write", "[reconnect-diag] 已取消进行中的 TCP 写入"));
+                break;
             }
-            last_audio_write = Some(completed);
+            Err(e) => {
+                debug!(peer = %peer_addr, "{}", crate::tr_fmt!("TCP write error: {e}", "TCP 写入错误：{e}"));
+                break;
+            }
         }
-        if let Some(since) = video_since {
-            let completed = Instant::now();
-            let channel = pkt.channel as usize;
-            if crate::media::timing::enabled() {
-                let [queue, write, total] = timings.entry(pkt.channel).or_default();
-                let start = write_started.unwrap_or(completed);
-                total.record("tcp_total", &peer_addr, pkt.channel, completed.saturating_duration_since(since).as_micros() as u64);
-                queue.record("tcp_queue", &peer_addr, pkt.channel, start.saturating_duration_since(since).as_micros() as u64);
-                write.record("tcp_write", &peer_addr, pkt.channel, completed.saturating_duration_since(start).as_micros() as u64);
-            }
-            let delayed = u32::from(completed.saturating_duration_since(since) >= Duration::from_millis(15));
-            let window = &mut writes[channel];
-            window.frames += 1;
-            window.delayed += delayed;
-            if tracing::enabled!(target: "pico_connect_linux::wire_video", tracing::Level::TRACE) {
-                let index = diagnostic_dynamic_index_packet(&pkt);
-                let gap_us = last_video_write[channel].map(|last| completed.saturating_duration_since(last).as_micros() as u64);
-                trace!(target: "pico_connect_linux::wire_video",
-                    channel = pkt.channel, frame_index = ?index, bytes = pkt.total_len(),
-                    gap_us = ?gap_us,
-                    queue_us = write_started.unwrap_or(completed).saturating_duration_since(since).as_micros() as u64,
-                    write_us = completed.saturating_duration_since(write_started.unwrap_or(completed)).as_micros() as u64,
-                    unsent_bytes = tcp_unsent_bytes(raw_fd), "video socket write completed");
-            }
-            last_video_write[channel] = Some(completed);
-            if let (Some(mate), Some(_)) = (mate_pkt.as_ref(), mate_header.as_ref()) {
-                let mch = mate.channel as usize;
-                let mwin = &mut writes[mch];
-                mwin.frames += 1;
-                mwin.delayed += delayed;
-                last_video_write[mch] = Some(completed);
-            }
+        let completed = Instant::now();
+        let channel = pkt.channel as usize;
+        if crate::media::timing::enabled() {
+            let [queue, write, total] = timings.entry(pkt.channel).or_default();
+            total.record("tcp_total", &peer_addr, pkt.channel, completed.saturating_duration_since(video_since).as_micros() as u64);
+            queue.record("tcp_queue", &peer_addr, pkt.channel, write_started.saturating_duration_since(video_since).as_micros() as u64);
+            write.record("tcp_write", &peer_addr, pkt.channel, completed.saturating_duration_since(write_started).as_micros() as u64);
+        }
+        let delayed = u32::from(completed.saturating_duration_since(video_since) >= Duration::from_millis(15));
+        let window = &mut writes[channel];
+        window.frames += 1;
+        window.delayed += delayed;
+        if tracing::enabled!(target: "pico_connect_linux::wire_video", tracing::Level::TRACE) {
+            let index = diagnostic_dynamic_index_packet(&pkt);
+            let gap_us = last_video_write[channel].map(|last| completed.saturating_duration_since(last).as_micros() as u64);
+            trace!(target: "pico_connect_linux::wire_video",
+                channel = pkt.channel, frame_index = ?index, bytes = pkt.total_len(),
+                gap_us = ?gap_us,
+                queue_us = write_started.saturating_duration_since(video_since).as_micros() as u64,
+                write_us = completed.saturating_duration_since(write_started).as_micros() as u64,
+                unsent_bytes = tcp_unsent_bytes(raw_fd), "video socket write completed");
+        }
+        last_video_write[channel] = Some(completed);
+        if let (Some(mate), Some(_)) = (mate_pkt.as_ref(), mate_header.as_ref()) {
+            let mch = mate.channel as usize;
+            let mwin = &mut writes[mch];
+            mwin.frames += 1;
+            mwin.delayed += delayed;
+            last_video_write[mch] = Some(completed);
         }
     }
 

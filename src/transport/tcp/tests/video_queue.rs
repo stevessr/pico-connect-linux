@@ -459,3 +459,35 @@ fn stereo_byte_limit_only_expands_for_large_keyframe_head() {
     assert!(q.push_stereo_pair(pair(1, 2, large, 1), true, 90));
     assert!(q.push_stereo_pair(pair(1, 2, followup, 2), false, 90));
 }
+
+#[test]
+fn lock_free_desktop_feedback_matches_locked_state_across_push_pop_purge_and_sample() {
+    let q = QueuedVideoQueue::new();
+    let pkt = |b: u8| TransportPacket::new(3, Bytes::from(vec![b; 64]));
+    let f0 = q.desktop_feedback_fast(3);
+    assert_eq!((f0.pending_frames, f0.dropped, f0.needs_idr, f0.queue_age_us, f0.link.rtt_us), (0, 0, false, 0, 0));
+
+    assert!(q.push_desktop_frame(pkt(1), true, Some(60), true));
+    let f1 = q.desktop_feedback_fast(3);
+    assert_eq!((f1.pending_frames, f1.dropped, f1.needs_idr), (1, 0, false));
+
+    let mut writes = [WriteWindow::default(); 256];
+    q.sample_link(Some(TcpInfoSnapshot { rtt_us: 4_200, ..Default::default() }), 0, &mut writes);
+    assert_eq!(q.desktop_feedback_fast(3).link.rtt_us, 4_200);
+
+    // Pop drains pending_frames to 0.
+    assert!(q.try_pop().is_some());
+    let f2 = q.desktop_feedback_fast(3);
+    assert_eq!((f2.pending_frames, f2.queue_age_us, f2.needs_idr), (0, 0, false));
+
+    // Purge sets needs_idr and increments dropped.
+    assert!(q.push_desktop_frame(pkt(2), false, Some(60), true));
+    assert_eq!(q.purge_all().0, 1);
+    let f3 = q.desktop_feedback_fast(3);
+    assert_eq!((f3.pending_frames, f3.dropped, f3.needs_idr), (0, 1, true));
+
+    // Reconnect resets rtt_us to 0 and keeps needs_idr gated.
+    q.reset_after_reconnect();
+    let f4 = q.desktop_feedback_fast(3);
+    assert_eq!((f4.pending_frames, f4.needs_idr, f4.link.rtt_us), (0, true, 0));
+}

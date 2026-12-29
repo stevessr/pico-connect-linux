@@ -3,7 +3,7 @@
 //! or anything already buffered by the kernel or headset.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -75,6 +75,7 @@ fn smooth_pcm_boundary(packet: &mut TransportPacket, state: &mut PendingAudio) {
 
 pub(super) struct SpeakerQueue {
     pending: Mutex<PendingAudio>,
+    has_pending: AtomicBool,
     ready: Notify,
     epoch: AtomicU64,
     dropped: AtomicU64,
@@ -91,6 +92,7 @@ impl Default for SpeakerQueue {
     fn default() -> Self {
         Self {
             pending: Mutex::new(PendingAudio::default()),
+            has_pending: AtomicBool::new(false),
             ready: Notify::new(),
             epoch: AtomicU64::new(0),
             dropped: AtomicU64::new(0),
@@ -145,6 +147,9 @@ impl SpeakerQueue {
     }
 
     pub(super) fn oldest_age_us(&self, now: Instant) -> u32 {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return 0;
+        }
         self.pending.lock().unwrap().items.front().map_or(0, |(at, _)| {
             now.saturating_duration_since(*at).as_micros().min(u128::from(u32::MAX)) as u32
         })
@@ -158,6 +163,7 @@ impl SpeakerQueue {
     pub(super) fn reset(&self) {
         let mut q = self.pending.lock().unwrap();
         *q = PendingAudio::default();
+        self.has_pending.store(false, Ordering::Release);
         self.last_enqueued_us.store(0, Ordering::Release);
         self.epoch.fetch_add(1, Ordering::Release);
     }
@@ -176,6 +182,7 @@ impl SpeakerQueue {
         let now = Instant::now();
         self.last_enqueued_us.store(self.elapsed_us(now), Ordering::Release);
         q.items.push_back((now, packet));
+        self.has_pending.store(true, Ordering::Release);
         drop(q);
         if wake {
             self.ready.notify_one();
@@ -183,10 +190,20 @@ impl SpeakerQueue {
         true
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn has_pending(&self) -> bool {
+        self.has_pending.load(Ordering::Acquire)
+    }
+
     fn pop_timed(&self, now: Instant) -> Option<(TransportPacket, Instant)> {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return None;
+        }
         let mut q = self.pending.lock().unwrap();
         while let Some((at, mut packet)) = q.items.pop_front() {
             if now.saturating_duration_since(at) < MAX_AGE {
+                self.has_pending.store(!q.items.is_empty(), Ordering::Release);
                 smooth_pcm_boundary(&mut packet, &mut q);
                 return Some((packet, at));
             }
@@ -194,7 +211,16 @@ impl SpeakerQueue {
             self.expired.fetch_add(1, Ordering::Relaxed);
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
+        self.has_pending.store(false, Ordering::Release);
         None
+    }
+
+    #[inline]
+    fn pop_timed_now(&self) -> Option<(TransportPacket, Instant)> {
+        if !self.has_pending.load(Ordering::Acquire) {
+            return None;
+        }
+        self.pop_timed(Instant::now())
     }
 
     #[cfg(test)]
@@ -204,7 +230,7 @@ impl SpeakerQueue {
 
     async fn recv(&self) -> (TransportPacket, Instant) {
         loop {
-            if let Some(packet) = self.pop_timed(Instant::now()) {
+            if let Some(packet) = self.pop_timed_now() {
                 return packet;
             }
             // Exactly one writer. notify_one retains a permit if a push races this await.
@@ -239,7 +265,7 @@ impl PriorityReceiver {
             return Some((packet, None));
         }
         self.speaker
-            .pop_timed(Instant::now())
+            .pop_timed_now()
             .map(|(packet, at)| (packet, Some(at)))
     }
 }
@@ -380,5 +406,38 @@ mod tests {
         assert!(q.pop(Instant::now()).is_none());
         assert!(q.push(q.epoch(), packet));
         assert!(q.pop(Instant::now()).is_some());
+    }
+
+    #[test]
+    fn speaker_queue_atomic_has_pending_tracks_push_pop_expiry_and_reset() {
+        let q = SpeakerQueue::default();
+        assert!(!q.has_pending());
+        assert!(q.pop_timed_now().is_none());
+
+        let pkt = TransportPacket::new(3, Bytes::from_static(b"pcm"));
+        assert!(q.push(q.epoch(), pkt.clone()));
+        assert!(q.has_pending());
+        assert!(q.push(q.epoch(), pkt.clone()));
+        assert!(q.has_pending());
+
+        // Popping first item leaves one pending.
+        assert!(q.pop(Instant::now()).is_some());
+        assert!(q.has_pending());
+        // Popping last item clears has_pending.
+        assert!(q.pop(Instant::now()).is_some());
+        assert!(!q.has_pending());
+
+        // Expiry clears has_pending.
+        assert!(q.push(q.epoch(), pkt.clone()));
+        assert!(q.has_pending());
+        assert!(q.pop(Instant::now() + MAX_AGE).is_none());
+        assert!(!q.has_pending());
+
+        // Reset clears has_pending.
+        assert!(q.push(q.epoch(), pkt));
+        assert!(q.has_pending());
+        q.reset();
+        assert!(!q.has_pending());
+        assert_eq!(q.oldest_age_us(Instant::now()), 0);
     }
 }

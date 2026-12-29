@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -149,6 +149,16 @@ fn stereo_fits_per_eye(state: &ChannelVideoState, incoming: [usize; 2]) -> bool 
     })
 }
 
+#[derive(Default)]
+struct ChannelAtomicSnapshot {
+    pending_frames: AtomicUsize,
+    needs_idr: AtomicBool,
+    dropped: AtomicU64,
+    /// Microseconds since `QueuedVideoQueue::created_at` of the head packet's `enqueued_at`,
+    /// shifted by `+1` when non-empty; `0` when empty.
+    head_enqueued_us: AtomicU64,
+}
+
 /// Per-channel round-robin bounded lossy video queue supporting `DropQueuedMediaData`-style
 /// purging and optional keyframe-gated recovery (drops orphaned P-frames until the next IDR arrives).
 pub struct QueuedVideoQueue {
@@ -157,16 +167,127 @@ pub struct QueuedVideoQueue {
     closed: AtomicBool,
     pub(super) overflowed: AtomicBool,
     pub(super) has_pending: AtomicBool,
+    created_at: Instant,
+    last_rtt_us: AtomicU32,
+    channel_snapshots: Box<[ChannelAtomicSnapshot; 256]>,
 }
 
 impl QueuedVideoQueue {
     pub fn new() -> Self {
+        let channel_snapshots = std::iter::repeat_with(ChannelAtomicSnapshot::default)
+            .take(256)
+            .collect::<Vec<_>>()
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .unwrap();
         Self {
             inner: Mutex::new(VideoQueueInner::default()),
             notify: Notify::new(),
             closed: AtomicBool::new(false),
             overflowed: AtomicBool::new(false),
             has_pending: AtomicBool::new(false),
+            created_at: Instant::now(),
+            last_rtt_us: AtomicU32::new(0),
+            channel_snapshots,
+        }
+    }
+
+    #[inline]
+    fn instant_to_us(&self, at: Instant) -> u64 {
+        1u64.saturating_add(
+            at.saturating_duration_since(self.created_at)
+                .as_micros()
+                .min(u128::from(u64::MAX - 1)) as u64,
+        )
+    }
+
+    #[inline]
+    fn sync_channel_snapshot(&self, g: &VideoQueueInner, ch: u8) {
+        let slot = &self.channel_snapshots[ch as usize];
+        let state = match g.stereo_channels {
+            Some([left, right]) if ch == right => g.channel(left),
+            _ => g.channel(ch),
+        };
+        if let Some(s) = state {
+            let head_us = s
+                .items
+                .front()
+                .map_or(0, |q| self.instant_to_us(q.enqueued_at));
+            slot.head_enqueued_us.store(head_us, Ordering::Release);
+            slot.dropped.store(s.dropped, Ordering::Release);
+            slot.needs_idr.store(s.awaiting_keyframe, Ordering::Release);
+            slot.pending_frames.store(s.items.len(), Ordering::Release);
+        } else {
+            slot.head_enqueued_us.store(0, Ordering::Release);
+            slot.dropped.store(0, Ordering::Release);
+            slot.needs_idr.store(false, Ordering::Release);
+            slot.pending_frames.store(0, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn sync_channel_and_stereo_mate(&self, g: &VideoQueueInner, ch: u8) {
+        self.sync_channel_snapshot(g, ch);
+        if let Some([left, right]) = g.stereo_channels
+            && ch == left
+        {
+            self.sync_channel_snapshot(g, right);
+        }
+    }
+
+    fn sync_all_snapshots(&self, g: &VideoQueueInner) {
+        for &(ch, _) in &g.channels {
+            self.sync_channel_snapshot(g, ch);
+        }
+    }
+
+    /// Lock-free per-channel snapshot for non-ABR desktop feedback checks.
+    pub(super) fn desktop_feedback_fast(&self, ch: u8) -> VideoNetworkFeedback {
+        let slot = &self.channel_snapshots[ch as usize];
+        let pending_frames = slot.pending_frames.load(Ordering::Acquire);
+        let needs_idr = slot.needs_idr.load(Ordering::Acquire);
+        let dropped = slot.dropped.load(Ordering::Acquire);
+        let head_us = slot.head_enqueued_us.load(Ordering::Acquire);
+        let rtt_us = self.last_rtt_us.load(Ordering::Acquire);
+        let queue_age_us = if head_us != 0 && pending_frames > 0 {
+            let now_us = self.instant_to_us(Instant::now());
+            now_us.saturating_sub(head_us).min(u64::from(u32::MAX)) as u32
+        } else {
+            0
+        };
+        VideoNetworkFeedback {
+            link: LinkSample {
+                rtt_us,
+                ..Default::default()
+            },
+            dropped,
+            queue_age_us,
+            pending_frames,
+            needs_idr,
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn clear_desktop_channel(&self, channel: u8) {
+        let mut q = self.inner.lock().unwrap();
+        if !q.stereo_channels.is_some_and(|pair| pair.contains(&channel)) {
+            q.clear_channel(channel, true);
+            q.rr_order.retain(|&ch| ch != channel);
+            self.sync_channel_snapshot(&q, channel);
+            self.has_pending.store(q.has_pending(), Ordering::Release);
+        }
+    }
+
+    pub(super) fn retire_stereo(&self, channels: [u8; 2]) {
+        let mut q = self.inner.lock().unwrap();
+        if q.stereo_channels == Some(channels) {
+            q.clear_stereo_binding();
+            q.rr_order
+                .retain(|&ch| ch != channels[0] && ch != channels[1]);
+            self.sync_channel_snapshot(&q, channels[0]);
+            self.sync_channel_snapshot(&q, channels[1]);
+            self.has_pending.store(q.has_pending(), Ordering::Release);
         }
     }
 
@@ -198,7 +319,9 @@ impl QueuedVideoQueue {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
+        let mut old_stereo = None;
         if q.stereo_channels != Some(channels) {
+            old_stereo = q.stereo_channels;
             q.clear_stereo_binding();
             // A channel can be recycled on renegotiation. Discard its old queue.
             q.clear_channel(channels[0], true);
@@ -224,6 +347,13 @@ impl QueuedVideoQueue {
             // decodable prefix (especially the recovery IDR) while it is fresh.
             st.dropped = st.dropped.saturating_add(2);
             st.awaiting_keyframe = true;
+            if let Some([ol, or]) = old_stereo {
+                self.sync_channel_snapshot(&q, ol);
+                self.sync_channel_snapshot(&q, or);
+            }
+            self.sync_channel_snapshot(&q, channels[0]);
+            self.sync_channel_snapshot(&q, channels[1]);
+            self.has_pending.store(q.has_pending(), Ordering::Release);
             self.overflowed.store(true, Ordering::Release);
             return false;
         }
@@ -244,9 +374,17 @@ impl QueuedVideoQueue {
             is_keyframe: keyframe,
         });
         q.ensure_rr(channels[0]);
-        self.has_pending.store(true, Ordering::Release);
+        if let Some([ol, or]) = old_stereo {
+            self.sync_channel_snapshot(&q, ol);
+            self.sync_channel_snapshot(&q, or);
+        }
+        self.sync_channel_snapshot(&q, channels[0]);
+        self.sync_channel_snapshot(&q, channels[1]);
+        let was_pending = self.has_pending.swap(true, Ordering::AcqRel);
         drop(q);
-        self.notify.notify_one();
+        if !was_pending {
+            self.notify.notify_one();
+        }
         true
     }
 
@@ -262,7 +400,9 @@ impl QueuedVideoQueue {
         let sz = pkt.total_len();
         let now = Instant::now();
         let mut g = self.inner.lock().unwrap();
+        let mut cleared_stereo = None;
         if g.stereo_channels.is_some_and(|pair| pair.contains(&ch)) {
+            cleared_stereo = g.stereo_channels;
             g.clear_stereo_binding();
         }
         let state = g.channel_or_insert(ch);
@@ -280,7 +420,14 @@ impl QueuedVideoQueue {
             if sz > MAX_KEYFRAME_BYTES {
                 state.dropped = state.dropped.saturating_add(1);
                 state.awaiting_keyframe = state.keyframe_gated;
-                if !state.native_desktop { self.overflowed.store(true, Ordering::Release); }
+                let native_desktop = state.native_desktop;
+                if let Some([ol, or]) = cleared_stereo {
+                    self.sync_channel_snapshot(&g, ol);
+                    self.sync_channel_snapshot(&g, or);
+                }
+                self.sync_channel_snapshot(&g, ch);
+                self.has_pending.store(g.has_pending(), Ordering::Release);
+                if !native_desktop { self.overflowed.store(true, Ordering::Release); }
                 return false;
             }
             // A healthy periodic IDR is the next picture in display order.
@@ -307,13 +454,25 @@ impl QueuedVideoQueue {
                 is_keyframe: true,
             });
             g.ensure_rr(ch);
-            self.has_pending.store(true, Ordering::Release);
+            if let Some([ol, or]) = cleared_stereo {
+                self.sync_channel_snapshot(&g, ol);
+                self.sync_channel_snapshot(&g, or);
+            }
+            self.sync_channel_snapshot(&g, ch);
+            let was_pending = self.has_pending.swap(true, Ordering::AcqRel);
             drop(g);
-            self.notify.notify_one();
+            if !was_pending {
+                self.notify.notify_one();
+            }
             return true;
         }
 
         if state.keyframe_gated && state.awaiting_keyframe {
+            if let Some([ol, or]) = cleared_stereo {
+                self.sync_channel_snapshot(&g, ol);
+                self.sync_channel_snapshot(&g, or);
+                self.has_pending.store(g.has_pending(), Ordering::Release);
+            }
             return false;
         }
         // A queued keyframe already occupies most of the byte budget; keep room for the
@@ -339,6 +498,7 @@ impl QueuedVideoQueue {
         if state.items.len() >= packet_limit
             || state.total_bytes.saturating_add(sz) > byte_limit
         {
+            let mut set_overflowed = false;
             if state.keyframe_gated {
                 state.dropped = state.dropped.saturating_add(1);
                 // Preserve a queued recovery IDR and its first dependent frame.
@@ -350,8 +510,15 @@ impl QueuedVideoQueue {
                     state.total_bytes = 0;
                 }
                 state.awaiting_keyframe = true;
-                if !state.native_desktop { self.overflowed.store(true, Ordering::Release); }
+                set_overflowed = !state.native_desktop;
             }
+            if let Some([ol, or]) = cleared_stereo {
+                self.sync_channel_snapshot(&g, ol);
+                self.sync_channel_snapshot(&g, or);
+            }
+            self.sync_channel_snapshot(&g, ch);
+            self.has_pending.store(g.has_pending(), Ordering::Release);
+            if set_overflowed { self.overflowed.store(true, Ordering::Release); }
             return false;
         }
         state.total_bytes += sz;
@@ -363,9 +530,16 @@ impl QueuedVideoQueue {
             is_keyframe: false,
         });
         g.ensure_rr(ch);
-        self.has_pending.store(true, Ordering::Release);
+        if let Some([ol, or]) = cleared_stereo {
+            self.sync_channel_snapshot(&g, ol);
+            self.sync_channel_snapshot(&g, or);
+        }
+        self.sync_channel_snapshot(&g, ch);
+        let was_pending = self.has_pending.swap(true, Ordering::AcqRel);
         drop(g);
-        self.notify.notify_one();
+        if !was_pending {
+            self.notify.notify_one();
+        }
         true
     }
 
@@ -400,6 +574,7 @@ impl QueuedVideoQueue {
                 Some((item, more))
             });
             if let Some((item, more)) = popped {
+                self.sync_channel_and_stereo_mate(&g, ch);
                 if more {
                     g.rr_order.push_back(ch);
                 } else {
@@ -415,6 +590,12 @@ impl QueuedVideoQueue {
     // Wait without removing a frame: the socket admission check must be
     // made AFTER the queue becomes ready, not before an unbounded idle wait.
     pub(super) async fn wait_pending(&self) -> bool {
+        if self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        if self.has_pending.load(Ordering::Acquire) {
+            return true;
+        }
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
@@ -452,6 +633,7 @@ impl QueuedVideoQueue {
         let mut max_oldest = 0u64;
         for &ch in &keys[..nkeys] {
             let (c, b, oldest) = g.clear_channel(ch, true);
+            self.sync_channel_and_stereo_mate(&g, ch);
             total_cnt += c;
             total_bytes += b;
             max_oldest = max_oldest.max(oldest);
@@ -495,6 +677,7 @@ impl QueuedVideoQueue {
             }
             st.total_bytes = st.total_bytes.saturating_sub(bytes);
             st.dropped = st.dropped.saturating_add((count + removed) as u64);
+            self.sync_channel_and_stereo_mate(&g, channel);
             return (removed, bytes, if removed == 0 { 0 } else { oldest }, false);
         }
         let dropped = g.clear_channel(channel, true);
@@ -505,6 +688,7 @@ impl QueuedVideoQueue {
             native = state.native_desktop;
         }
         g.rr_order.retain(|&ch| ch != channel);
+        self.sync_channel_and_stereo_mate(&g, channel);
         self.has_pending.store(g.has_pending(), Ordering::Release);
         if !native { self.overflowed.store(true, Ordering::Release); }
         (dropped.0, dropped.1, dropped.2, !native)
@@ -547,10 +731,12 @@ impl QueuedVideoQueue {
                     total_bytes += bytes;
                     max_oldest = max_oldest.max(now.saturating_duration_since(p.enqueued_at).as_millis() as u64);
                 }
+                self.sync_channel_and_stereo_mate(&g, ch);
                 continue;
             }
             needs_global_resync |= g.channel(ch).is_some_and(|s| !s.native_desktop);
             let (c, b, oldest) = g.clear_channel(ch, true);
+            self.sync_channel_and_stereo_mate(&g, ch);
             total_cnt += c;
             total_bytes += b;
             max_oldest = max_oldest.max(oldest);
@@ -573,6 +759,8 @@ impl QueuedVideoQueue {
             state.awaiting_keyframe = state.keyframe_gated;
             state.recent = WriteWindow::default();
         }
+        self.last_rtt_us.store(0, Ordering::Release);
+        self.sync_all_snapshots(&g);
         self.has_pending.store(false, Ordering::Release);
         self.overflowed.store(false, Ordering::Release);
     }
@@ -586,16 +774,18 @@ impl QueuedVideoQueue {
                 active_channels += 1;
             }
         }
+        let rtt_us = info.map_or(0, |i| i.rtt_us);
         g.link = LinkSample {
             generation: g.link.generation,
             sampled_at: info.map(|_| Instant::now()),
-            rtt_us: info.map_or(0, |i| i.rtt_us),
+            rtt_us,
             min_rtt_us: info.map_or(0, |i| i.min_rtt_us),
             retrans: info.map_or(0, |i| i.total_retrans),
             unsent_bytes: unsent,
             rwnd_limited_us: info.map_or(0, |i| i.rwnd_limited_us),
             active_channels,
         };
+        self.last_rtt_us.store(rtt_us, Ordering::Release);
     }
 
     // One coherent sample for a screen or stereo pair. Only count progress
