@@ -8,6 +8,7 @@ pub(super) fn page_icon(p: Page) -> &'static rune::Icon {
         Page::Desktop => &I_DESKTOP,
         Page::Tracking => &I_FACE,
         Page::SteamVr => &I_VR,
+        Page::Tuning => &I_TUNING,
         Page::Logs => &I_LOGS,
     }
 }
@@ -348,6 +349,7 @@ pub(super) fn page_content(s: &Gui, k: &Kit, page: Page, layer: &mut Vec<El>) ->
         Page::Desktop => pages::desktop::view(s, k, layer),
         Page::Tracking => pages::tracking::view(s, k, layer),
         Page::SteamVr => pages::steamvr::view(s, k),
+        Page::Tuning => pages::tuning::view(s, k),
         Page::Logs => ui::PageContent {
             body: pages::logs::view(s, k),
             sections: vec![],

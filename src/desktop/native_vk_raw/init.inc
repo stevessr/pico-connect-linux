@@ -1,6 +1,7 @@
 // Included by native_vk_raw.c.
 PicoVkRaw *pico_vkraw_open(const char *drm_node, unsigned w, unsigned h, unsigned pad,
-                           unsigned rotation, int codec_id, int fps, int kbps, int p010, char *error) {
+                           unsigned rotation, int codec_id, int fps, int kbps, int p010,
+                           int async_mode, char *error) {
     if ((codec_id != 1 && codec_id != 2) || (p010 && codec_id != 2)) {
         snprintf(error, 256, "unsupported raw Vulkan Video codec=%d p010=%d", codec_id, p010);
         return NULL;
@@ -22,8 +23,12 @@ PicoVkRaw *pico_vkraw_open(const char *drm_node, unsigned w, unsigned h, unsigne
     s->out_h = h;
     s->coded_w = (unsigned)align_up(s->out_w, 16);
     s->coded_h = (unsigned)align_up(s->out_h, 16);
-    const char *async_env = getenv("PICO_VKRAW_ASYNC");
-    s->async_mode = (async_env && strcmp(async_env, "1") == 0) ? 1 : 0;
+    if (async_mode == 0 || async_mode == 1) {
+        s->async_mode = async_mode;
+    } else {
+        const char *async_env = getenv("PICO_VKRAW_ASYNC");
+        s->async_mode = (async_env && strcmp(async_env, "1") == 0) ? 1 : 0;
+    }
 
     int64_t target_maj = -1, target_min = -1;
     if (drm_node && drm_node[0]) {

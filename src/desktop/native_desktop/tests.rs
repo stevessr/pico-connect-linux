@@ -241,6 +241,8 @@ mod live_bench_tests {
                 0,
                 0,
                 0,
+                -1,
+                -1,
                 error.as_mut_ptr(),
                 error.len(),
             )
@@ -453,6 +455,8 @@ mod live_bench_tests {
                 0,
                 0,
                 0,
+                -1,
+                -1,
                 error.as_mut_ptr(),
                 error.len(),
             )
@@ -512,6 +516,8 @@ mod live_bench_tests {
                 0,
                 0,
                 1,
+                -1,
+                -1,
                 error.as_mut_ptr(),
                 error.len(),
             )
@@ -565,6 +571,8 @@ mod live_bench_tests {
                 0,
                 0,
                 0,
+                -1,
+                -1,
                 error.as_mut_ptr(),
                 error.len(),
             )
@@ -636,6 +644,8 @@ mod live_bench_tests {
                 0,
                 0,
                 0,
+                -1,
+                -1,
                 error.as_mut_ptr(),
                 error.len(),
             )
@@ -665,8 +675,12 @@ mod live_bench_tests {
         let (fmt, swap) = drm_fourcc_to_vk(DRM_FORMAT_XRGB8888).context("fmt")?;
         let s0 = vk0.add_dmabuf_slot(bo.fd.as_fd(), width, height, bo.stride, bo.offset, bo.modifier, fmt)?;
         let s1 = vk1.add_dmabuf_slot(bo.fd.as_fd(), width, height, bo.stride, bo.offset, bo.modifier, fmt)?;
-        let pkg = crate::session::ServerConfig::default().media_package(None);
+        let pkg = crate::media::dynamic_packet::VideoPacketFormat {
+            kind: crate::proto::ps_rpc::package_config::PackageType::KRaw,
+            legacy_dynamic: false,
+        };
         let frames = 120u32;
+        let mut bitstream = Vec::new();
         let t0 = Instant::now();
         for i in 0..frames {
             let slot = (i & 1) as usize;
@@ -674,7 +688,7 @@ mod live_bench_tests {
             vk.submit_dmabuf(ds, 0, false, swap, None)?;
             let wait_val = vk.last_timeline_value();
             let signal_val = wait_val + 1;
-            let (_pkt, kf) = encode_nvenc_slot_timeline(
+            let (pkt, kf) = encode_nvenc_slot_timeline(
                 enc.0,
                 slot as u32,
                 i == 0,
@@ -688,11 +702,27 @@ mod live_bench_tests {
             if i == 0 {
                 anyhow::ensure!(kf, "frame 0 must be keyframe");
             }
+            bitstream.extend_from_slice(&pkt);
         }
         let fps_out = f64::from(frames) / t0.elapsed().as_secs_f64();
         let io_streams = unsafe { pico_nvenc_io_streams_bound(enc.0) != 0 };
-        eprintln!("1080p HEVC DMA-BUF timeline zero-wait: {fps_out:.1} FPS (io_streams_bound={io_streams})");
+        eprintln!("1080p HEVC DMA-BUF timeline zero-wait: {fps_out:.1} FPS (io_streams_bound={io_streams}, bytes={})", bitstream.len());
         anyhow::ensure!(fps_out >= 120.0, "timeline path too slow: {fps_out:.1}");
+        {
+            use std::io::Write;
+            let mut child = std::process::Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "hevc", "-i", "pipe:0", "-f", "null", "-"])
+                .stdin(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()?;
+            child.stdin.take().context("missing ffmpeg stdin")?.write_all(&bitstream)?;
+            let out = child.wait_with_output()?;
+            anyhow::ensure!(
+                out.status.success() && out.stderr.is_empty(),
+                "ffmpeg HEVC decode failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
         Ok(())
     }
 
@@ -728,6 +758,8 @@ mod live_bench_tests {
                     u32::from(ctx.color_shader),
                     u32::from(bit_depth_10),
                     tier,
+                    -1,
+                    -1,
                     error.as_mut_ptr(),
                     error.len(),
                 )

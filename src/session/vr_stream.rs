@@ -428,6 +428,7 @@ impl PeerSession {
             nvenc_vulkan_fallback: true,
             qsv_low_power: self.cfg.qsv_low_power,
             qsv_color: Default::default(),
+            tuning: self.cfg.tuning,
         };
         // The HMD normally binds both eyes within a few hundred ms. If it never answers, fall back
         // to our own channel ids (what the server sent before binding existed) instead of

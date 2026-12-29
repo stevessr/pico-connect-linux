@@ -347,6 +347,7 @@ async fn measure(
             nvenc_vulkan_fallback: cfg.nvenc_vulkan_fallback,
             qsv_low_power: cfg.qsv_low_power,
             qsv_color: cfg.qsv_color,
+            tuning: cfg.tuning,
         };
         let portal =
             capture::needs_physical_portal(source, backend) && !native_intel && !native_svt_hevc;

@@ -25,8 +25,7 @@ pub(super) struct ConvertConfig<'a> {
     pub(super) partial_damage: bool,
     pub(super) use_sync_file: bool,
     pub(super) scale_enabled: bool,
-    pub(super) dmabuf_ada_env: Option<&'a str>,
-    pub(super) same_gpu_capture: bool,
+    pub(super) prefer_ada_dmabuf: bool,
     pub(super) timeline_active: bool,
 }
 
@@ -302,11 +301,7 @@ impl FrameConverter {
             && self.ada_ptx && self.slot_cached[target_slot] && color_flags == 0
             && config.transform <= 7 && !swap && (exact || config.scale_enabled)
             && vk.dst_w % 4 == 0 && frame.stride % 4 == 0;
-        let prefer_ada_dmabuf = ada_dmabuf_eligible && match config.dmabuf_ada_env {
-            Some("0") => false,
-            Some("1") => true,
-            _ => !config.same_gpu_capture,
-        };
+        let prefer_ada_dmabuf = ada_dmabuf_eligible && config.prefer_ada_dmabuf;
         let vk_dst_w = vk.dst_w;
         let converted_dmabuf_ada = if prefer_ada_dmabuf {
             poll_dmabuf_cpu(frame.fd)?;

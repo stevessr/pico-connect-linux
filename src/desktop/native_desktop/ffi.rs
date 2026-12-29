@@ -131,7 +131,7 @@ unsafe extern "C" {
     pub(super) fn pico_nvenc_upload_rgb(p: *mut c_void, pixels: *const u8, len: usize) -> i32;
     pub(super) fn pico_nvenc_open(uuid: *const u8, fd: i32, alloc: u64, size: u64,
         width: u32, height: u32, pitch: u32, fps: u32, codec: u32, kbps: u32, limited: u32,
-        bit_depth_10: u32, quality_tier: u32,
+        bit_depth_10: u32, quality_tier: u32, cuda_sched: i32, io_streams: i32,
         error: *mut std::ffi::c_char, error_len: usize) -> *mut c_void;
     pub(super) fn pico_nvenc_ada_convert(p: *mut c_void, pixels: *const u8, len: usize,
         active_w: u32, src_w: u32, src_h: u32, src_pitch: u32, transform: u32,

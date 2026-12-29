@@ -247,6 +247,7 @@ impl PeerSession {
             nvenc_vulkan_fallback: self.cfg.nvenc_vulkan_fallback,
             qsv_low_power: self.cfg.qsv_low_power,
             qsv_color: self.cfg.qsv_color,
+            tuning: self.cfg.tuning,
         }
     }
 

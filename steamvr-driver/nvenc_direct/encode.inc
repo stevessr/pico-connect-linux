@@ -50,8 +50,16 @@ inline bool DirectStereoNvenc::WithDesktopBitstreamTimeline(
     if (wait_val > 0 && sem && timeline_wait_ && timeline_sync_) {
         TimelineWaitParams params{};
         params.params.value = wait_val;
+        // When nvEncSetIOCudaStreams bound NVENC input/output to `timeline_stream_`,
+        // queuing the external semaphore wait on that same stream orders NVENC on the
+        // GPU without stalling the host thread in cuStreamSynchronize.
+        static const bool force_host_sync = [] {
+            const char* env = std::getenv("PICO_NVENC_TIMELINE_HOST_SYNC");
+            return env && std::strcmp(env, "1") == 0;
+        }();
+        const bool gpu_ordered = io_streams_bound_ && stream == timeline_stream_ && !force_host_sync;
         ok = timeline_wait_(&sem, &params, 1, stream) == CUDA_SUCCESS &&
-             timeline_sync_(stream) == CUDA_SUCCESS;
+             (gpu_ordered || timeline_sync_(stream) == CUDA_SUCCESS);
     }
     PendingEye pending{};
     LockedEye locked{};

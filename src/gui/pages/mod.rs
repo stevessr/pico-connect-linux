@@ -8,4 +8,5 @@ pub mod overview;
 pub mod steamvr;
 pub mod stream;
 pub mod tracking;
+pub mod tuning;
 pub mod protocol;

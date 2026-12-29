@@ -87,6 +87,7 @@ fn build_server_config(args: Args) -> ServerConfig {
             full_range: args.qsv_full_range,
             p010: args.qsv_p010,
         },
+        tuning: Default::default(),
         desktop_budget: Default::default(),
         desktop_bitrate_kbps: args
             .desktop_bitrate

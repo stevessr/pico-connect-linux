@@ -12,6 +12,9 @@
 #[cfg(test)]
 use std::time::Duration;
 
+mod tuning;
+pub use tuning::{CrossGpuDmabufMode, CudaSchedMode, PerformanceTuning, TuningPreset};
+
 use bytes::{Bytes, BytesMut};
 use tokio::process::Command;
 #[cfg(test)]
@@ -76,6 +79,7 @@ pub struct VideoEncoderConfig {
     pub nvenc_vulkan_fallback: bool,
     pub qsv_low_power: bool,
     pub qsv_color: QsvColor,
+    pub tuning: PerformanceTuning,
 }
 
 /// Whether an Annex-B access unit holds a random-access picture (H.264 IDR, H.265 IRAP).
@@ -110,6 +114,7 @@ impl Default for VideoEncoderConfig {
             nvenc_vulkan_fallback: true,
             qsv_low_power: true,
             qsv_color: QsvColor::default(),
+            tuning: PerformanceTuning::default(),
         }
     }
 }

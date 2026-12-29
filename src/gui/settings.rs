@@ -58,6 +58,7 @@ pub struct Settings {
     pub nvenc_vulkan_fallback: bool,
     pub qsv_low_power: bool,
     pub qsv_color: pico_connect_linux::media::encoder::QsvColor,
+    pub tuning: pico_connect_linux::media::encoder::PerformanceTuning,
     #[serde(alias = "desktop_bitrate_max_kbps")]
     pub desktop_bitrate_kbps: u32,
     pub desktop_bitrate_unlock: bool,
@@ -164,6 +165,7 @@ impl Settings {
             nvenc_vulkan_fallback: c.nvenc_vulkan_fallback,
             qsv_low_power: c.qsv_low_power,
             qsv_color: c.qsv_color,
+            tuning: c.tuning,
             desktop_bitrate_kbps: c.desktop_bitrate_kbps,
             desktop_bitrate_unlock: c.desktop_bitrate_unlock,
             desktop_budget: c.desktop_budget.clone(),
@@ -265,6 +267,7 @@ impl Settings {
         c.nvenc_vulkan_fallback = self.nvenc_vulkan_fallback;
         c.qsv_low_power = self.qsv_low_power;
         c.qsv_color = self.qsv_color;
+        c.tuning = self.tuning;
         c.desktop_budget = self.desktop_budget.clone();
         c.desktop_budget.normalize();
         c.desktop_bitrate_kbps = self.desktop_bitrate_kbps.clamp(5_000, pico_connect_linux::session::MAX_DESKTOP_BITRATE_KBPS);
@@ -380,6 +383,7 @@ mod tests {
             edge: PchEdge::Left,
             encoder_backend: EncoderBackend::Qsv,
             qsv_color: pico_connect_linux::media::encoder::QsvColor { bt601: true, full_range: true, p010: true },
+            tuning: pico_connect_linux::media::encoder::PerformanceTuning::performance(),
             encoder_gpu: Some("0000:00:02.0".into()),
             encoder_routing: EncoderRouting::Nearest,
             display_encoders: BTreeMap::from([
@@ -414,6 +418,7 @@ mod tests {
         assert!(s.nvenc_vulkan_fallback);
         assert!(s.qsv_low_power);
         assert_eq!(s.qsv_color, Default::default());
+        assert_eq!(s.tuning, Default::default());
         assert!(s.auto_bitrate);
         assert!(!serde_json::from_str::<Settings>(r#"{"auto_bitrate":false}"#).unwrap().auto_bitrate);
         assert!(!s.desktop_clipboard);

@@ -54,19 +54,19 @@ impl Drop for VulkanLoader {
 }
 
 type DeviceId = [u8; 16];
-type Contexts<T> = std::collections::HashMap<Option<DeviceId>, Weak<T>>;
+type Contexts<T, K = Option<DeviceId>> = std::collections::HashMap<K, Weak<T>>;
 
-fn cached<T>(
-    contexts: &mut Contexts<T>,
-    requested: Option<DeviceId>,
+fn cached<T, K: Eq + std::hash::Hash>(
+    contexts: &mut Contexts<T, K>,
+    key: K,
     create: impl FnOnce() -> Result<T>,
 ) -> Result<Arc<T>> {
     contexts.retain(|_, ctx| ctx.strong_count() != 0);
-    if let Some(ctx) = contexts.get(&requested).and_then(Weak::upgrade) {
+    if let Some(ctx) = contexts.get(&key).and_then(Weak::upgrade) {
         return Ok(ctx);
     }
     let ctx = Arc::new(create()?);
-    contexts.insert(requested, Arc::downgrade(&ctx));
+    contexts.insert(key, Arc::downgrade(&ctx));
     Ok(ctx)
 }
 
@@ -76,12 +76,29 @@ fn matches_gpu(vendor: u32, uuid: DeviceId, requested: Option<DeviceId>) -> bool
 
 impl VulkanNv12Context {
     /// Keep automatic routing separate: a pinned stream must never redirect another display.
+    #[cfg(test)]
     pub fn shared_nvidia(device: Option<&str>) -> Result<Arc<Self>> {
-        static CACHE: OnceLock<Mutex<Contexts<VulkanNv12Context>>> = OnceLock::new();
+        let tuning = crate::media::encoder::PerformanceTuning::default();
+        Self::shared_nvidia_tuned(
+            device,
+            tuning.effective_fp16_shader(),
+            tuning.effective_nvenc_timeline_sync(),
+        )
+    }
+
+    pub fn shared_nvidia_tuned(
+        device: Option<&str>,
+        allow_fp16: bool,
+        allow_timeline: bool,
+    ) -> Result<Arc<Self>> {
+        static CACHE: OnceLock<Mutex<Contexts<VulkanNv12Context, (Option<DeviceId>, bool, bool)>>> =
+            OnceLock::new();
         let requested = device.map(|id| super::nvidia_budget::parse_nvml_uuid(id)
             .ok_or_else(|| anyhow::anyhow!("invalid NVIDIA device UUID"))).transpose()?;
         let mut contexts = CACHE.get_or_init(Default::default).lock().unwrap();
-        cached(&mut contexts, requested, || Self::new_nvidia(requested))
+        cached(&mut contexts, (requested, allow_fp16, allow_timeline), || {
+            Self::new_nvidia_tuned(requested, allow_fp16, allow_timeline)
+        })
     }
 
     // A scan must not retain a context, wait on the stream cache, or use a
@@ -91,13 +108,29 @@ impl VulkanNv12Context {
     }
 
     pub(super) fn new_nvidia(requested: Option<DeviceId>) -> Result<Self> {
-        Self::new_nvidia_with_fp16(
+        let tuning = crate::media::encoder::PerformanceTuning::default();
+        Self::new_nvidia_tuned(
             requested,
-            std::env::var_os("PICO_DESKTOP_FP16_SHADER").is_none_or(|v| v != "0"),
+            tuning.effective_fp16_shader(),
+            tuning.effective_nvenc_timeline_sync(),
         )
     }
 
+    #[cfg(test)]
     pub(super) fn new_nvidia_with_fp16(requested: Option<DeviceId>, allow_fp16: bool) -> Result<Self> {
+        let tuning = crate::media::encoder::PerformanceTuning::default();
+        Self::new_nvidia_tuned(
+            requested,
+            allow_fp16,
+            tuning.effective_nvenc_timeline_sync(),
+        )
+    }
+
+    pub(super) fn new_nvidia_tuned(
+        requested: Option<DeviceId>,
+        allow_fp16: bool,
+        allow_timeline: bool,
+    ) -> Result<Self> {
         unsafe {
             let lib = [c"libvulkan.so.1", c"libvulkan.so"]
                 .into_iter()
@@ -340,7 +373,7 @@ impl VulkanNv12Context {
                 && has_fp16_feature;
             let enable_timeline = has_sem_exts
                 && has_timeline_feature
-                && std::env::var_os("PICO_DESKTOP_NVENC_TIMELINE").is_none_or(|v| v != "0");
+                && allow_timeline;
             if enable_timeline {
                 dev_exts.extend(sem_exts.iter().map(|e| e.as_ptr()));
             }

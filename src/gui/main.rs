@@ -17,7 +17,8 @@ use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl};
 
 use state::{Gui, Lang, Page};
 use ui::{
-    I_DESKTOP, I_DP, I_FACE, I_LOGS, I_MARK, I_OVERVIEW, I_STREAM, I_VR, dot, icon_el, tone_color,
+    I_DESKTOP, I_DP, I_FACE, I_LOGS, I_MARK, I_OVERVIEW, I_STREAM, I_TUNING, I_VR, dot, icon_el,
+    tone_color,
 };
 
 
@@ -73,7 +74,7 @@ fn on_key(s: &mut Gui, ev: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn page_shortcut(s: &mut Gui, ev: &KeyEvent, tx: &mut Tx) -> bool {
-    let rune::Key::Command(n @ '1'..='7') = ev.key else {
+    let rune::Key::Command(n @ '1'..='8') = ev.key else {
         return false;
     };
     if ev.mods.shift || ev.mods.alt {

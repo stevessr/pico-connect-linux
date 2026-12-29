@@ -75,6 +75,10 @@ fn aliases(section: &str) -> &'static str {
         "dp-mode" => "连接模式 connection mode",
         "dp-clarity" => "清晰度 clarity",
         "dp-panel" => "面板 旋转 panel rotation",
+        "tuning-preset" => "调优 预设 省电 均衡 性能 续航 power saving balanced performance preset tuning",
+        "tuning-nvenc" => "nvidia nvenc cuda blocking spin yield auto io stream ada ptx vulkan dma-buf timeline fp16 阻塞 自旋 调度 省电 性能",
+        "tuning-adaptive" => "自适应 限帧 省电 动态刷新率 nvml adaptive gpu refresh power",
+        "tuning-other" => "intel qsv 流水线 双线程 vulkan video vkraw async 异步 pipeline",
         _ => "",
     }
 }
@@ -261,9 +265,9 @@ pub fn dialog(s: &Gui, k: &Kit, layer: &mut Vec<El>) {
     let title = s.t("搜索设置", "Find settings");
     let results = s.search_results();
     let page_keys = if s.page_visible(Page::DpVr) {
-        "1–7"
+        "1–8"
     } else {
-        "1–2, 4–7"
+        "1–2, 4–8"
     };
     let input = TextInput::new(&f.query)
         .autofocus()

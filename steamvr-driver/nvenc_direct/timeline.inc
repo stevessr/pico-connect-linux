@@ -62,8 +62,18 @@ inline bool DirectStereoNvenc::EnsureTimelineStream() {
 
 inline bool DirectStereoNvenc::BindIoCudaStreams() {
     if (io_streams_bound_) return true;
-    const char* env = std::getenv("PICO_NVENC_IO_STREAMS");
-    if (!env || std::strcmp(env, "1") != 0) return false;
+    // Default on for desktop timeline sessions (measured +7%..+13% throughput);
+    // keep stereo VR opt-in via PICO_NVENC_IO_STREAMS=1 until live-verified.
+    if (desktop_pitch_) {
+        if (desktop_io_streams_ == 0) return false;
+        if (desktop_io_streams_ != 1) {
+            const char* env = std::getenv("PICO_NVENC_IO_STREAMS");
+            if (env && std::strcmp(env, "0") == 0) return false;
+        }
+    } else {
+        const char* env = std::getenv("PICO_NVENC_IO_STREAMS");
+        if (!env || std::strcmp(env, "1") != 0) return false;
+    }
     if (!timeline_stream_ || !nv_fns_.nvEncSetIOCudaStreams) return false;
     const int n_eyes = desktop_pitch_ ? 1 : 2;
     for (int i = 0; i < n_eyes; ++i) {

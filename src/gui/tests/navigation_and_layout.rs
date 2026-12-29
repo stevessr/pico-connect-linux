@@ -100,7 +100,7 @@ fn finder_filters_by_capability_and_supports_escape_and_arrow_keys() {
     assert!(r[1] >= 0.0 && r[1] + r[3] < 600.0, "{r:?}");
     rt.click("find-settings");
     settle(&mut rt);
-    press(&mut rt, Key::Command('7'));
+    press(&mut rt, Key::Command('8'));
     assert_eq!(rt.state.page, Page::Logs);
     assert!(!rt.state.finder.open);
 }
@@ -275,5 +275,54 @@ fn gui_switches_newly_localized_labels_between_zh_and_en() {
     rt.click("find-settings");
     settle(&mut rt);
     press(&mut rt, Key::Text("restart steam".into()));
+    assert!(rt.find("find-result-0").is_some());
+}
+
+#[test]
+fn tuning_page_switches_presets_toggles_and_is_searchable() {
+    use pico_connect_linux::media::encoder::{
+        CrossGpuDmabufMode, CudaSchedMode, PerformanceTuning,
+    };
+    use rune::Key;
+
+    let mut rt = scene("tuning");
+    settle(&mut rt);
+    assert_eq!(rt.state.page, Page::Tuning);
+    assert_eq!(rt.state.cfg.tuning, PerformanceTuning::balanced());
+
+    rt.click("tuning-preset-perf");
+    settle(&mut rt);
+    assert_eq!(rt.state.cfg.tuning, PerformanceTuning::performance());
+    assert_eq!(rt.state.cfg.tuning.cross_gpu_dmabuf, CrossGpuDmabufMode::Vulkan);
+    assert!(rt.state.cfg.tuning.vkraw_async);
+
+    rt.click("tuning-preset-power");
+    settle(&mut rt);
+    assert_eq!(rt.state.cfg.tuning, PerformanceTuning::power_saving());
+    assert_eq!(rt.state.cfg.tuning.cross_gpu_dmabuf, CrossGpuDmabufMode::AdaPtx);
+    assert!(!rt.state.cfg.tuning.vkraw_async);
+
+    rt.click("tuning-io-streams");
+    settle(&mut rt);
+    assert!(!rt.state.cfg.tuning.nvenc_io_streams);
+    assert_eq!(rt.state.cfg.tuning.matched_preset(), None);
+
+    rt.click("tuning-reset");
+    settle(&mut rt);
+    assert_eq!(rt.state.cfg.tuning, PerformanceTuning::balanced());
+    assert_eq!(rt.state.cfg.tuning.cuda_sched, CudaSchedMode::Blocking);
+
+    // Accessible via Command+7 inside the finder shortcut path and searchable via Command+K
+    rt.state.page = Page::Overview;
+    settle(&mut rt);
+    rt.click("find-settings");
+    settle(&mut rt);
+    press(&mut rt, Key::Command('7'));
+    assert_eq!(rt.state.page, Page::Tuning);
+    assert!(!rt.state.finder.open);
+
+    rt.click("find-settings");
+    settle(&mut rt);
+    press(&mut rt, Key::Text("Ada PTX".into()));
     assert!(rt.find("find-result-0").is_some());
 }

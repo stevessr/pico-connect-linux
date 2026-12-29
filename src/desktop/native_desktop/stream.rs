@@ -59,7 +59,11 @@ impl Worker {
             (enc, uuid, true, false)
         } else {
             anyhow::ensure!(self.cfg.nvenc_vulkan_fallback, "Vulkan conversion disabled");
-            let ctx = VulkanNv12Context::shared_nvidia(self.cfg.device.as_deref())?;
+            let ctx = VulkanNv12Context::shared_nvidia_tuned(
+                self.cfg.device.as_deref(),
+                self.cfg.tuning.effective_fp16_shader(),
+                self.cfg.tuning.effective_nvenc_timeline_sync(),
+            )?;
             let (mut vk, fd) = VulkanNv12Stream::new_with_format(
                 ctx.clone(),
                 self.cfg.width,
@@ -77,6 +81,8 @@ impl Worker {
                 vk.mem_alloc_size, vk.buf_size, vk.padded_w, vk.dst_h, vk.y_stride,
                 self.cfg.fps, codec, abr.current, u32::from(limited),
                 u32::from(self.cfg.bit_depth_10), quality_tier,
+                self.cfg.tuning.effective_cuda_sched().as_ctx_flag(),
+                i32::from(self.cfg.tuning.effective_nvenc_io_streams()),
                 error.as_mut_ptr(), error.len()) });
             if enc.0.is_null() {
                 std::mem::forget(enc);
@@ -190,15 +196,15 @@ impl Worker {
         let mut encode_us = 0u128;
         let damage_enabled = !measuring && std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0");
         let use_sync_file = std::env::var_os("PICO_DESKTOP_SYNC_FILE").is_none_or(|v| v != "0");
-        let dmabuf_ada_env = std::env::var("PICO_NVENC_ADA_DMABUF").ok();
+        let prefer_ada_dmabuf = self.cfg.tuning.effective_ada_dmabuf(same_gpu_capture);
         let abr_enabled = std::env::var_os("PICO_DESKTOP_ABR").is_none_or(|v| v != "0");
-        let adaptive_gpu = !measuring && std::env::var_os("PICO_DESKTOP_GPU_ADAPTIVE").is_none_or(|v| v != "0");
+        let adaptive_gpu = !measuring && self.cfg.tuning.effective_gpu_adaptive();
         let monitor = crate::desktop::nvidia_budget::Monitor::for_gpu(uuid);
         let mut shared_cap = self.cfg.fps;
         let mut effective_fps = self.cfg.fps;
         let mut budget_percent = 100;
         let mut budget_checked = started.checked_sub(Duration::from_secs(1)).unwrap_or(started);
-        let dynamic_refresh = !measuring && std::env::var_os("PICO_DESKTOP_DYNAMIC_REFRESH").is_none_or(|v| v != "0");
+        let dynamic_refresh = !measuring && self.cfg.tuning.effective_dynamic_refresh();
         let (rates, vrr_supported, vrr_enabled, output_refresh_mhz) = match &self.source {
             Source::Wayland(name) => crate::desktop::niri::Layout::query()
                 .ok()
@@ -227,8 +233,7 @@ impl Worker {
             partial_damage,
             use_sync_file,
             scale_enabled,
-            dmabuf_ada_env: dmabuf_ada_env.as_deref(),
-            same_gpu_capture,
+            prefer_ada_dmabuf,
             timeline_active,
         };
         let mut pkt_slab =

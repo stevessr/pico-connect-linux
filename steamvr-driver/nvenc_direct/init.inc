@@ -8,7 +8,8 @@ inline bool DirectStereoNvenc::Init(
     uint32_t codec, uint32_t per_eye_bitrate_kbps,
     std::string* err_out, uint32_t desktop_pitch, bool desktop_limited, uint32_t stereo_nv12_pitch,
     NV_ENC_BUFFER_FORMAT packed,
-    bool desktop_10bit, uint32_t desktop_quality_tier) {
+    bool desktop_10bit, uint32_t desktop_quality_tier,
+    int desktop_cuda_sched, int desktop_io_streams) {
     Shutdown();
     desktop_rgb_ = packed;
     if (packed && ((packed != NV_ENC_BUFFER_FORMAT_ARGB && packed != NV_ENC_BUFFER_FORMAT_ABGR) ||
@@ -21,6 +22,7 @@ inline bool DirectStereoNvenc::Init(
     desktop_10bit_ = desktop_pitch_ != 0 && !desktop_rgb_ && desktop_10bit &&
                      (codec == kCodecH265 || codec == kCodecAv1);
     desktop_quality_tier_ = desktop_pitch_ ? desktop_quality_tier : 0u;
+    desktop_io_streams_ = desktop_pitch_ ? desktop_io_streams : -1;
     stereo_nv12_pitch_ = desktop_pitch ? 0u : stereo_nv12_pitch;
     if (stereo_nv12_pitch_ && ((eye_w | eye_h | stereo_nv12_pitch_) & 1u || stereo_nv12_pitch_ < eye_w)) return false;
 
@@ -64,14 +66,22 @@ inline bool DirectStereoNvenc::Init(
     if (!has_uuid || !matched_uuid) return fail("Vulkan/CUDA GPU UUID mismatch");
 
     // Explicit CUDA driver scheduling policy for mobile NVIDIA desktops.
-    // Default AUTO remains unchanged; blocking reduces CPU polling at a
-    // possible latency cost, spin does the opposite. VR is not affected.
+    // Default BLOCKING_SYNC avoids busy-polling CPU burn (~80% -> ~29% CPU
+    // in multi-display streaming); set PICO_DESKTOP_CUDA_SCHED=auto|spin|yield
+    // to override. VR is not affected.
     unsigned int ctx_flags = 0;
     if (desktop_pitch_) {
-        const char* sched = std::getenv("PICO_DESKTOP_CUDA_SCHED");
-        if (sched && std::strcmp(sched, "blocking") == 0) ctx_flags = 4; // CU_CTX_SCHED_BLOCKING_SYNC
-        else if (sched && std::strcmp(sched, "spin") == 0) ctx_flags = 1; // CU_CTX_SCHED_SPIN
-        else if (sched && std::strcmp(sched, "yield") == 0) ctx_flags = 2; // CU_CTX_SCHED_YIELD
+        if (desktop_cuda_sched == 0 || desktop_cuda_sched == 1 ||
+            desktop_cuda_sched == 2 || desktop_cuda_sched == 4) {
+            ctx_flags = static_cast<unsigned int>(desktop_cuda_sched);
+        } else {
+            ctx_flags = 4; // CU_CTX_SCHED_BLOCKING_SYNC
+            const char* sched = std::getenv("PICO_DESKTOP_CUDA_SCHED");
+            if (sched && std::strcmp(sched, "auto") == 0) ctx_flags = 0; // CU_CTX_SCHED_AUTO
+            else if (sched && std::strcmp(sched, "spin") == 0) ctx_flags = 1; // CU_CTX_SCHED_SPIN
+            else if (sched && std::strcmp(sched, "yield") == 0) ctx_flags = 2; // CU_CTX_SCHED_YIELD
+            else if (sched && std::strcmp(sched, "blocking") == 0) ctx_flags = 4; // CU_CTX_SCHED_BLOCKING_SYNC
+        }
     }
     if (pfn_cu_ctx_create_(&cu_ctx_, ctx_flags, chosen_dev) != CUDA_SUCCESS || !cu_ctx_) {
         return fail("cuCtxCreate_v2 failed");

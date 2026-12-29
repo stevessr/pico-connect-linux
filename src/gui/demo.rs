@@ -103,6 +103,7 @@ pub const SCENES: &[Scene] = &[
     ("desktop", |s| s.page = Page::Desktop),
     ("tracking", |s| s.page = Page::Tracking),
     ("steamvr", |s| s.page = Page::SteamVr),
+    ("tuning", |s| s.page = Page::Tuning),
     ("logs", |s| s.page = Page::Logs),
     ("toast", |s| s.toast(s.t("显示器列表已刷新", "Display list refreshed").to_owned(), true)),
     ("select", |s| {

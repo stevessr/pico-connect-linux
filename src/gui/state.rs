@@ -76,17 +76,19 @@ pub enum Page {
     Desktop,
     Tracking,
     SteamVr,
+    Tuning,
     Logs,
 }
 
 impl Page {
-    pub const ALL: [Page; 7] = [
+    pub const ALL: [Page; 8] = [
         Page::Overview,
         Page::Stream,
         Page::DpVr,
         Page::Desktop,
         Page::Tracking,
         Page::SteamVr,
+        Page::Tuning,
         Page::Logs,
     ];
 
@@ -98,6 +100,7 @@ impl Page {
             Page::Desktop => ("桌面与键鼠", "Desktop & Input"),
             Page::Tracking => ("追踪", "Tracking"),
             Page::SteamVr => ("SteamVR", "SteamVR"),
+            Page::Tuning => ("调优", "Tuning"),
             Page::Logs => ("日志", "Logs"),
         };
         if lang == Lang::Zh { zh } else { en }

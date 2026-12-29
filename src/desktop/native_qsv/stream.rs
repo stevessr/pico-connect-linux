@@ -63,7 +63,7 @@ pub(super) fn stream(
         current_mode.low_power,
         current_mode.tile_cols,
     )?;
-    let use_pipeline = std::env::var_os("PICO_QSV_PIPELINE").is_none_or(|v| v != "0");
+    let use_pipeline = cfg.tuning.effective_qsv_pipeline();
     let mut pipeline = if use_pipeline {
         Some(Pipeline::start(
             &encoder,

@@ -77,7 +77,11 @@ impl Worker {
         let prefer_packed_rgb = !allow_vk
             || std::env::var_os("PICO_DESKTOP_RGB").is_some_and(|v| v == "1");
         let dma_ctx = if allow_vk && self.dma {
-            Some(VulkanNv12Context::shared_nvidia(self.cfg.device.as_deref())?)
+            Some(VulkanNv12Context::shared_nvidia_tuned(
+                self.cfg.device.as_deref(),
+                self.cfg.tuning.effective_fp16_shader(),
+                self.cfg.tuning.effective_nvenc_timeline_sync(),
+            )?)
         } else { None };
         let modifiers = dma_ctx.as_ref().map_or((&[][..], &[][..]), |ctx| ctx.dma_modifiers());
         let measuring = self.sender.benchmark_origin.is_some();

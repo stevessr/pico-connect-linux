@@ -98,6 +98,11 @@ glyph!(
     r#"<path d="M2.5 5.5H13.5A1 1 0 0 1 14.5 6.5V10A1.5 1.5 0 0 1 13 11.5H10.6L8.9 9.6A1.2 1.2 0 0 0 7.1 9.6L5.4 11.5H3A1.5 1.5 0 0 1 1.5 10V6.5A1 1 0 0 1 2.5 5.5Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/>"#
 );
 glyph!(
+    I_TUNING,
+    "pc-tuning",
+    r#"<path d="M2.5 4.5H13.5M2.5 8H13.5M2.5 11.5H13.5" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/><circle cx="5.5" cy="4.5" r="1.4" fill="currentColor"/><circle cx="10.5" cy="8" r="1.4" fill="currentColor"/><circle cx="6.5" cy="11.5" r="1.4" fill="currentColor"/>"#
+);
+glyph!(
     I_LOGS,
     "pc-logs",
     r#"<path d="M3 4.5H13M3 8H10.5M3 11.5H12" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#

@@ -84,6 +84,7 @@ unsafe extern "C" {
         fps: i32,
         kbps: i32,
         p010: i32,
+        async_mode: i32,
         error: *mut c_char,
     ) -> *mut c_void;
     #[cfg(native_vk_raw)]
@@ -215,6 +216,7 @@ impl VkVideoEncoder {
                     cfg.fps as i32,
                     kbps as i32,
                     i32::from(cfg.bit_depth_10),
+                    i32::from(cfg.tuning.effective_vkraw_async()),
                     raw_err.as_mut_ptr(),
                 )
             };
@@ -664,7 +666,7 @@ mod tests {
         let bo = gbm.alloc_linear(1920, 1080, DRM_FORMAT_XRGB8888)?;
         let mut error = [0 as c_char; 256];
         let ptr = unsafe {
-            pico_vkraw_open(cdev.as_ptr(), 1920, 1080, 0, 0, 1, 60, 20_000, 0, error.as_mut_ptr())
+            pico_vkraw_open(cdev.as_ptr(), 1920, 1080, 0, 0, 1, 60, 20_000, 0, -1, error.as_mut_ptr())
         };
         ensure!(
             !ptr.is_null(),
@@ -755,7 +757,7 @@ mod tests {
         for (label, p010) in [("HEVC 8-bit", 0i32), ("HEVC 10-bit P010", 1i32)] {
             let mut error = [0 as c_char; 256];
             let ptr = unsafe {
-                pico_vkraw_open(cdev.as_ptr(), 1920, 1080, 0, 0, 2, 60, 20_000, p010, error.as_mut_ptr())
+                pico_vkraw_open(cdev.as_ptr(), 1920, 1080, 0, 0, 2, 60, 20_000, p010, -1, error.as_mut_ptr())
             };
             ensure!(
                 !ptr.is_null(),
