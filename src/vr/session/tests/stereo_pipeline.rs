@@ -428,3 +428,42 @@ async fn read_exact_into_bytes_mut_handles_chunks_boundaries_and_eof() {
         .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
 }
+
+#[tokio::test]
+async fn ensure_bytes_mut_coalesces_back_to_back_frames_and_handles_eof() {
+    use bytes::Buf;
+    use tokio::io::AsyncWriteExt;
+
+    let (mut client, mut server) = tokio::io::duplex(64);
+    let writer = tokio::spawn(async move {
+        server
+            .write_all(b"HDR1left!HDR2right!!")
+            .await
+            .unwrap();
+    });
+
+    let mut slab = BytesMut::with_capacity(64);
+    ensure_bytes_mut(&mut client, &mut slab, 4).await.unwrap();
+    assert_eq!(&slab[..4], b"HDR1");
+    slab.advance(4);
+
+    ensure_bytes_mut(&mut client, &mut slab, 5).await.unwrap();
+    let left = slab.split_to(5).freeze();
+    assert_eq!(&left[..], b"left!");
+
+    ensure_bytes_mut(&mut client, &mut slab, 4).await.unwrap();
+    assert_eq!(&slab[..4], b"HDR2");
+    slab.advance(4);
+
+    ensure_bytes_mut(&mut client, &mut slab, 7).await.unwrap();
+    let right = slab.split_to(7).freeze();
+    assert_eq!(&right[..], b"right!!");
+    assert!(slab.is_empty());
+
+    writer.await.unwrap();
+
+    let mut short = std::io::Cursor::new(b"ab".as_slice());
+    let mut out = BytesMut::with_capacity(8);
+    let err = ensure_bytes_mut(&mut short, &mut out, 5).await.unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+}

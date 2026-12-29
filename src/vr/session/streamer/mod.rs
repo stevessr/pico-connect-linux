@@ -16,7 +16,7 @@ use crate::transport::tcp::PeerSender;
 
 pub(super) use wire::{EncodedStereoGate, EyePacket, FramePoseMeta, StereoWire, package_shm_eye_parts};
 #[cfg(test)]
-pub(super) use direct::read_exact_into_bytes_mut;
+pub(super) use direct::{ensure_bytes_mut, read_exact_into_bytes_mut};
 #[cfg(test)]
 pub(super) use fallback::{fallback_rate_due, render_vr_horizon_frame};
 #[cfg(test)]

@@ -6,9 +6,9 @@ use bytes::{Bytes, BytesMut};
 use tokio::sync::{mpsc, watch};
 use super::hub::{PoseArrival, eye_pair_ipd, normalize_ipd, rescale_eye_pair};
 use super::streamer::{
-    DriverOrder, EncodedStereoGate, EyePacket, FramePoseMeta, StereoWire, fallback_rate_due,
-    package_shm_eye, package_shm_eye_parts, package_shm_eye_slice, read_exact_into_bytes_mut,
-    render_vr_horizon_frame, spawn_vr_stereo_streamer_at,
+    DriverOrder, EncodedStereoGate, EyePacket, FramePoseMeta, StereoWire, ensure_bytes_mut,
+    fallback_rate_due, package_shm_eye, package_shm_eye_parts, package_shm_eye_slice,
+    read_exact_into_bytes_mut, render_vr_horizon_frame, spawn_vr_stereo_streamer_at,
 };
 use super::types::now_ms;
 use super::*;

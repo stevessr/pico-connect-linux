@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::BytesMut;
+use bytes::{Buf, BytesMut};
 use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 use tracing::{debug, info, warn};
@@ -53,15 +53,19 @@ pub(super) fn spawn_direct_receiver(
             };
             let mut order = DriverOrder::default();
             let mut pending_left = None::<(EncodedEyePacketHeader, [u8; 2], EyePacket)>;
-            let mut hdr_buf = [0u8; std::mem::size_of::<EncodedEyePacketHeader>()];
             let mut rx_slab = BytesMut::with_capacity(256 * 1024);
+            const HDR_LEN: usize = std::mem::size_of::<EncodedEyePacketHeader>();
 
             loop {
-                if stream.read_exact(&mut hdr_buf).await.is_err() {
+                if ensure_bytes_mut(&mut stream, &mut rx_slab, HDR_LEN)
+                    .await
+                    .is_err()
+                {
                     break;
                 }
                 let hdr: EncodedEyePacketHeader =
-                    unsafe { std::ptr::read_unaligned(hdr_buf.as_ptr() as *const _) };
+                    unsafe { std::ptr::read_unaligned(rx_slab.as_ptr() as *const _) };
+                rx_slab.advance(HDR_LEN);
                 if hdr.magic != ENCODED_MAGIC
                     || hdr.eye != u32::from(pending_left.is_some())
                     || hdr.payload_len == 0
@@ -95,17 +99,13 @@ pub(super) fn spawn_direct_receiver(
                     pose_ts,
                     cap_ts,
                 );
-                rx_slab.clear();
-                if rx_slab.capacity() < payload_len {
-                    rx_slab.reserve(payload_len.max(256 * 1024));
-                }
-                if read_exact_into_bytes_mut(&mut stream, &mut rx_slab, payload_len)
+                if ensure_bytes_mut(&mut stream, &mut rx_slab, payload_len)
                     .await
                     .is_err()
                 {
                     break;
                 }
-                let pkt = EyePacket::with_prefix(prefix, rx_slab.split().freeze());
+                let pkt = EyePacket::with_prefix(prefix, rx_slab.split_to(payload_len).freeze());
 
                 if hdr.eye == 0 {
                     pending_left = Some((hdr, channels, pkt));
@@ -180,6 +180,32 @@ pub(super) fn spawn_direct_receiver(
     });
 }
 
+/// Ensure at least `needed` unread bytes are buffered in `buf`, reading larger
+/// chunks directly from `reader` so a stereo pair sent via `sendmsg` (`iovec[4]`)
+/// arrives in one syscall without separate header/payload reads.
+pub(in crate::vr::session) async fn ensure_bytes_mut<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    buf: &mut BytesMut,
+    needed: usize,
+) -> std::io::Result<()> {
+    while buf.len() < needed {
+        let deficit = needed - buf.len();
+        let min_spare = deficit.max(64 * 1024);
+        if buf.capacity() - buf.len() < min_spare {
+            buf.reserve(min_spare.max(256 * 1024));
+        }
+        let n = reader.read_buf(buf).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "early EOF reading encoded eye payload",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(in crate::vr::session) async fn read_exact_into_bytes_mut<R: tokio::io::AsyncRead + Unpin>(
     reader: &mut R,
     buf: &mut BytesMut,
