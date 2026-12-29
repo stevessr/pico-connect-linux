@@ -273,20 +273,21 @@ impl VulkanNv12Stream {
                 bail!("{}", crate::tr_fmt!("vkBeginCommandBuffer failed: {rc}", "vkBeginCommandBuffer 调用失败：{rc}"));
             }
 
-            if self.output_external.get() {
-                // NVENC completed synchronously before this submission. Acquire
-                // the exported CUDA/Vulkan buffer before overwriting its contents.
-                let acquire = VkBufferMemoryBarrier {
-                    s_type: 44, dst_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
-                    src_queue_family_index: VK_QUEUE_FAMILY_EXTERNAL,
-                    dst_queue_family_index: self.ctx.queue_family,
-                    buffer: self.dst_buffer, size: VK_WHOLE_SIZE, ..Default::default()
-                };
-                (self.ctx.fns.cmd_pipeline_barrier)(self.cmd_buf,
-                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
-                    0, std::ptr::null(), 1, (&acquire as *const VkBufferMemoryBarrier).cast(),
-                    0, std::ptr::null());
-            }
+            let output_external = self.output_external.get();
+            let acquire_dst = VkBufferMemoryBarrier {
+                s_type: 44,
+                dst_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+                src_queue_family_index: VK_QUEUE_FAMILY_EXTERNAL,
+                dst_queue_family_index: self.ctx.queue_family,
+                buffer: self.dst_buffer,
+                size: VK_WHOLE_SIZE,
+                ..Default::default()
+            };
+            let (buf_acquire_cnt, buf_acquire_ptr) = if output_external {
+                (1u32, (&acquire_dst as *const VkBufferMemoryBarrier).cast())
+            } else {
+                (0u32, std::ptr::null())
+            };
             if let Some((buf, w, h, stride)) = shm_upload {
                 let to_dst = VkImageMemoryBarrier {
                     s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
@@ -306,15 +307,22 @@ impl VulkanNv12Stream {
                     },
                     ..Default::default()
                 };
+                // Merge optional CUDA->Vulkan output buffer acquire with the
+                // initial image transition into a single pipeline barrier.
+                let dst_stages = if output_external {
+                    VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT
+                } else {
+                    VK_PIPELINE_STAGE_TRANSFER_BIT
+                };
                 (self.ctx.fns.cmd_pipeline_barrier)(
                     self.cmd_buf,
                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    dst_stages,
                     0,
                     0,
                     std::ptr::null(),
-                    0,
-                    std::ptr::null(),
+                    buf_acquire_cnt,
+                    buf_acquire_ptr,
                     1,
                     &to_dst,
                 );
@@ -368,6 +376,8 @@ impl VulkanNv12Stream {
                     &to_read,
                 );
             } else {
+                // Single merged acquire barrier for both the DMA-BUF source
+                // image (FOREIGN -> queue) and optional exported output buffer.
                 let barrier = VkImageMemoryBarrier {
                     s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
                     src_access_mask: 0,
@@ -393,8 +403,8 @@ impl VulkanNv12Stream {
                     0,
                     0,
                     std::ptr::null(),
-                    0,
-                    std::ptr::null(),
+                    buf_acquire_cnt,
+                    buf_acquire_ptr,
                     1,
                     &barrier,
                 );
@@ -419,8 +429,9 @@ impl VulkanNv12Stream {
                 std::mem::size_of::<PushParams>() as u32,
                 (&params as *const PushParams).cast(),
             );
-            let full_x = self.padded_w.div_ceil(32);
-            let full_y = self.dst_h.div_ceil(16);
+            // Workgroup is local_size(16, 4): each thread writes 4x2 pixels -> 64x8 tile.
+            let full_x = self.padded_w.div_ceil(64);
+            let full_y = self.dst_h.div_ceil(8);
             // Partial writes are safe only once the complete NV12 image exists.
             if let Some([x, y, nx, ny]) = groups.filter(|[x, y, nx, ny]|
                 self.output_external.get() && *nx > 0 && *ny > 0 &&
@@ -431,34 +442,51 @@ impl VulkanNv12Stream {
             }
 
             // Return the captured image to the foreign producer and the NV12
-            // output to CUDA; the caller waits for this fence before returning
-            // the PipeWire buffer or invoking NVENC.
-            if shm_upload.is_none() {
-                let release = VkImageMemoryBarrier {
-                    s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-                    src_access_mask: VK_ACCESS_SHADER_READ_BIT,
-                    old_layout: VK_IMAGE_LAYOUT_GENERAL,
-                    new_layout: VK_IMAGE_LAYOUT_GENERAL,
-                    src_queue_family_index: self.ctx.queue_family,
-                    dst_queue_family_index: VK_QUEUE_FAMILY_FOREIGN,
-                    image, subresource_range: VkImageSubresourceRange {
-                        aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT, base_mip_level: 0,
-                        level_count: 1, base_array_layer: 0, layer_count: 1,
-                    }, ..Default::default()
-                };
-                (self.ctx.fns.cmd_pipeline_barrier)(self.cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                    VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, std::ptr::null(),
-                    0, std::ptr::null(), 1, &release);
-            }
-            let release = VkBufferMemoryBarrier {
-                s_type: 44, src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
+            // output to CUDA in a single merged release barrier; the caller
+            // waits for this fence (or timeline semaphore) before reuse/NVENC.
+            let release_img = VkImageMemoryBarrier {
+                s_type: VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                src_access_mask: VK_ACCESS_SHADER_READ_BIT,
+                old_layout: VK_IMAGE_LAYOUT_GENERAL,
+                new_layout: VK_IMAGE_LAYOUT_GENERAL,
+                src_queue_family_index: self.ctx.queue_family,
+                dst_queue_family_index: VK_QUEUE_FAMILY_FOREIGN,
+                image,
+                subresource_range: VkImageSubresourceRange {
+                    aspect_mask: VK_IMAGE_ASPECT_COLOR_BIT,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                ..Default::default()
+            };
+            let release_buf = VkBufferMemoryBarrier {
+                s_type: 44,
+                src_access_mask: VK_ACCESS_SHADER_WRITE_BIT,
                 src_queue_family_index: self.ctx.queue_family,
                 dst_queue_family_index: VK_QUEUE_FAMILY_EXTERNAL,
-                buffer: self.dst_buffer, size: VK_WHOLE_SIZE, ..Default::default()
+                buffer: self.dst_buffer,
+                size: VK_WHOLE_SIZE,
+                ..Default::default()
             };
-            (self.ctx.fns.cmd_pipeline_barrier)(self.cmd_buf, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, std::ptr::null(),
-                1, (&release as *const VkBufferMemoryBarrier).cast(), 0, std::ptr::null());
+            let (img_rel_cnt, img_rel_ptr) = if shm_upload.is_none() {
+                (1u32, &release_img as *const VkImageMemoryBarrier)
+            } else {
+                (0u32, std::ptr::null())
+            };
+            (self.ctx.fns.cmd_pipeline_barrier)(
+                self.cmd_buf,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                0,
+                0,
+                std::ptr::null(),
+                1,
+                (&release_buf as *const VkBufferMemoryBarrier).cast(),
+                img_rel_cnt,
+                img_rel_ptr,
+            );
 
             let rc = (self.ctx.fns.end_command_buffer)(self.cmd_buf);
             if rc != VK_SUCCESS {

@@ -85,6 +85,33 @@ mod abi_tests {
     }
 
     #[test]
+    fn desktop_spirv_shaders_declare_16x4_workgroup() {
+        fn parse_local_size(bytes: &[u8]) -> Option<(u32, u32, u32)> {
+            assert_eq!(bytes.len() % 4, 0);
+            let words: Vec<u32> = bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            assert_eq!(words.first().copied(), Some(0x0723_0203));
+            let mut i = 5usize; // SPIR-V header is 5 words
+            while i < words.len() {
+                let word_count = (words[i] >> 16) as usize;
+                let opcode = words[i] & 0xffff;
+                assert!(word_count > 0 && i + word_count <= words.len());
+                // OpExecutionMode (16), ExecutionMode::LocalSize (17)
+                if opcode == 16 && word_count >= 6 && words[i + 2] == 17 {
+                    return Some((words[i + 3], words[i + 4], words[i + 5]));
+                }
+                i += word_count;
+            }
+            None
+        }
+        assert_eq!(parse_local_size(BGRA_TO_NV12_SPV), Some((16, 4, 1)));
+        assert_eq!(parse_local_size(BGRA_TO_NV12_OPT_SPV), Some((16, 4, 1)));
+        assert_eq!(parse_local_size(BGRA_TO_NV12_FP16_SPV), Some((16, 4, 1)));
+    }
+
+    #[test]
     #[ignore = "requires NVIDIA GPU with Vulkan shaderFloat16"]
     fn live_fp16_desktop_shader_matches_fp32() -> Result<()> {
         let ctx_f32 = Arc::new(VulkanNv12Context::new_nvidia_with_fp16(None, false)?);

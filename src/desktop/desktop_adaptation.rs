@@ -234,17 +234,18 @@ impl DamageRect {
         Self { x0: self.x0.min(other.x0), y0: self.y0.min(other.y0),
             x1: self.x1.max(other.x1), y1: self.y1.max(other.y1) }
     }
-    /// One existing shader workgroup covers 32x16 output pixels. Align outwards
-    /// to preserve 2x2 chroma blocks and packed 4-byte stores.
+    /// One shader workgroup (local_size 16x4, 4x2 pixels/thread) covers 64x8
+    /// output pixels. Align outwards to preserve 2x2 chroma blocks and packed
+    /// 4-byte stores.
     pub(super) fn workgroups(self, width: u32, height: u32) -> Option<[u32; 4]> {
         if self.x0 >= self.x1 || self.y0 >= self.y1 || self.x1 > width || self.y1 > height {
             return None;
         }
         // Include one adjacent pixel for bilinear filtering at pixel centres.
-        let x = self.x0.saturating_sub(1) / 32;
-        let y = self.y0.saturating_sub(1) / 16;
-        let end_x = self.x1.saturating_add(1).min(width).div_ceil(32);
-        let end_y = self.y1.saturating_add(1).min(height).div_ceil(16);
+        let x = self.x0.saturating_sub(1) / 64;
+        let y = self.y0.saturating_sub(1) / 8;
+        let end_x = self.x1.saturating_add(1).min(width).div_ceil(64);
+        let end_y = self.y1.saturating_add(1).min(height).div_ceil(8);
         Some([x, y, end_x - x, end_y - y])
     }
 }
@@ -275,7 +276,7 @@ impl SurfaceDamage {
             .and(changed)
             .and_then(|r| r.workgroups(width, height))
             .filter(|g| u64::from(g[2]) * u64::from(g[3]) * 4
-                < u64::from(padded_w.div_ceil(32)) * u64::from(height.div_ceil(16)) * 3);
+                < u64::from(padded_w.div_ceil(64)) * u64::from(height.div_ceil(8)) * 3);
         if groups.is_none() {
             self.last_full[slot] = Some(now);
         }
@@ -332,12 +333,12 @@ mod tests {
 
     #[test]
     fn damage_workgroups_include_chroma_and_filter_margin() {
-        let a = DamageRect::from_xywh(32, 16, 1, 1).unwrap();
+        let a = DamageRect::from_xywh(64, 8, 1, 1).unwrap();
         assert_eq!(a.workgroups(1920, 1080), Some([0, 0, 2, 2]));
-        let b = DamageRect::from_xywh(100, 100, 4, 4).unwrap();
-        assert_eq!(a.union(b).workgroups(1920, 1080), Some([0, 0, 4, 7]));
+        let b = DamageRect::from_xywh(130, 100, 4, 4).unwrap();
+        assert_eq!(a.union(b).workgroups(1920, 1080), Some([0, 0, 3, 14]));
         assert!(DamageRect::from_xywh(u32::MAX, 0, 2, 2).is_none());
-        assert!(b.workgroups(100, 100).is_none());
+        assert!(b.workgroups(130, 100).is_none());
     }
     #[test]
     fn ping_pong_damage_covers_missed_frames_and_refreshes_each_surface() {
@@ -348,9 +349,9 @@ mod tests {
         assert_eq!(d.plan(0, None, 1920, 1080, 1920, t), None);
         assert_eq!(d.plan(1, a, 1920, 1080, 1920, t), None);
         // Slot 0 missed a, so a conversion of just b would leave a stale tile.
-        assert_eq!(d.plan(0, b, 1920, 1080, 1920, t), Some([0, 0, 3, 3]));
-        assert_eq!(d.plan(0, a, 1920, 1080, 1920, t), Some([0, 0, 1, 1]));
-        assert_eq!(d.plan(1, a, 1920, 1080, 1920, t), Some([0, 0, 3, 3]));
+        assert_eq!(d.plan(0, b, 1920, 1080, 1920, t), Some([0, 1, 2, 4]));
+        assert_eq!(d.plan(0, a, 1920, 1080, 1920, t), Some([0, 1, 1, 1]));
+        assert_eq!(d.plan(1, a, 1920, 1080, 1920, t), Some([0, 1, 2, 4]));
         let later = t + Duration::from_secs(2);
         assert_eq!(d.plan(1, b, 1920, 1080, 1920, later), None);
         assert_eq!(d.plan(0, b, 1920, 1080, 1920, later), None);
