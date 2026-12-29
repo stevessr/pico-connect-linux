@@ -354,23 +354,51 @@ impl VrTrackingHub {
         }
     }
 
+    #[cfg(test)]
     pub(in crate::vr::session) fn record_pose_arrival(&self, pose_ts_ns: i64) {
+        self.record_pose_arrival_at(pose_ts_ns, Instant::now());
+    }
+
+    pub(in crate::vr::session) fn record_pose_arrival_at(&self, pose_ts_ns: i64, now: Instant) {
         if pose_ts_ns <= 0 {
             return;
         }
         let arrival = PoseArrival {
             pose_ts_ns,
             wall_ms: now_ms(),
-            monotonic: Instant::now(),
+            monotonic: now,
         };
         if let Ok(mut q) = self.pose_arrivals.lock() {
-            if q.back().is_some_and(|last| last.pose_ts_ns == pose_ts_ns) {
+            if let Some(last) = q.back() {
+                if last.pose_ts_ns == pose_ts_ns {
+                    return;
+                }
+                if last.pose_ts_ns < pose_ts_ns {
+                    if q.len() >= 256 {
+                        q.pop_front();
+                    }
+                    q.push_back(arrival);
+                    return;
+                }
+            } else {
+                q.push_back(arrival);
+                return;
+            }
+            let mut idx = q.len();
+            while idx > 0 && q[idx - 1].pose_ts_ns > pose_ts_ns {
+                idx -= 1;
+            }
+            if idx > 0 && q[idx - 1].pose_ts_ns == pose_ts_ns {
                 return;
             }
             if q.len() >= 256 {
+                if idx == 0 {
+                    return;
+                }
                 q.pop_front();
+                idx -= 1;
             }
-            q.push_back(arrival);
+            q.insert(idx, arrival);
         }
     }
 
@@ -386,13 +414,19 @@ impl VrTrackingHub {
             return 1;
         }
         let Some(arrival) = self.pose_arrivals.lock().ok().and_then(|q| {
-            q.iter()
-                .filter(|a| {
-                    a.pose_ts_ns <= pose_ts_ns
-                        && pose_ts_ns.saturating_sub(a.pose_ts_ns) <= 25_000_000
-                })
-                .max_by_key(|a| a.pose_ts_ns)
-                .copied()
+            let mut best: Option<PoseArrival> = None;
+            for a in q.iter().rev() {
+                if a.pose_ts_ns == pose_ts_ns {
+                    return Some(*a);
+                }
+                if a.pose_ts_ns < pose_ts_ns
+                    && pose_ts_ns.saturating_sub(a.pose_ts_ns) <= 25_000_000
+                    && best.is_none_or(|b| a.pose_ts_ns > b.pose_ts_ns)
+                {
+                    best = Some(*a);
+                }
+            }
+            best
         }) else {
             return 1;
         };

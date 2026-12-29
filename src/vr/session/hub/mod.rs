@@ -46,7 +46,10 @@ pub(super) struct PoseArrival {
 pub struct VrTrackingHub {
     pub(super) state: RwLock<VrTrackingState>,
     revision: AtomicU64,
-    ipc_tx: broadcast::Sender<String>,
+    #[cfg(test)]
+    pub(super) ipc_tx: broadcast::Sender<bytes::Bytes>,
+    #[cfg(not(test))]
+    ipc_tx: broadcast::Sender<bytes::Bytes>,
     pub(super) encoded_receiver: std::sync::Mutex<Option<EncodedReceiver>>,
     osc_tx: mpsc::Sender<()>,
     osc_stop_tx: watch::Sender<bool>,
@@ -385,11 +388,13 @@ impl VrTrackingHub {
         }
     }
 
-    fn broadcast_ipc(&self) {
-        if self.ipc_tx.receiver_count() > 0
-            && let Ok(line) = serde_json::to_string(&self.snapshot())
-        {
-            let _ = self.ipc_tx.send(line);
+    pub(super) fn broadcast_ipc(&self) {
+        if self.ipc_tx.receiver_count() > 0 {
+            let mut buf = Vec::with_capacity(4096);
+            if serde_json::to_writer(&mut buf, &self.snapshot()).is_ok() {
+                buf.push(b'\n');
+                let _ = self.ipc_tx.send(bytes::Bytes::from(buf));
+            }
         }
     }
 
@@ -496,9 +501,7 @@ impl VrTrackingHub {
                                             msg = rx.recv() => {
                                                 match msg {
                                                     Ok(line) => {
-                                                        if stream.write_all(line.as_bytes()).await.is_err()
-                                                            || stream.write_all(b"\n").await.is_err()
-                                                        {
+                                                        if stream.write_all(&line).await.is_err() {
                                                             break;
                                                         }
                                                     }

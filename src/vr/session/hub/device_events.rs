@@ -47,6 +47,7 @@ impl VrTrackingHub {
         let mut left_ctrl_pose: Option<PoseSnapshot> = None;
         let mut right_ctrl_pose: Option<PoseSnapshot> = None;
         let mut clock_offset_us = 0i64;
+        let now = Instant::now();
         {
             let mut st = self.state.write().unwrap();
             self.mark_state_changed();
@@ -66,7 +67,7 @@ impl VrTrackingHub {
                     .unwrap_or(SideType::KSideUndef);
                 match (dev, side) {
                     (DeviceType::KDeviceTypeHead, _) => {
-                        let snap = PoseSnapshot::from(p);
+                        let snap = PoseSnapshot::from_proto_at(p, now);
                         let q = snap.orientation;
                         let norm2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
                         if p.active && norm2.is_finite() && norm2 >= 0.5 {
@@ -77,7 +78,7 @@ impl VrTrackingHub {
                             } else {
                                 0
                             };
-                            primary_head = Some(snap.clone());
+                            primary_head = Some(snap);
                             primary_head_ts_ns = snap.timestamp_ns;
                             st.hmd = snap;
                             saw_primary_head = true;
@@ -85,7 +86,7 @@ impl VrTrackingHub {
                         }
                     }
                     (DeviceType::KDeviceTypeHeadBackup, _) => {
-                        let snap = PoseSnapshot::from(p);
+                        let snap = PoseSnapshot::from_proto_at(p, now);
                         let q = snap.orientation;
                         let norm2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
                         if p.active && norm2.is_finite() && norm2 >= 0.5 {
@@ -93,8 +94,8 @@ impl VrTrackingHub {
                         }
                     }
                     (DeviceType::KDeviceTypeHandController, SideType::KSideLeft) => {
-                        let snap = PoseSnapshot::from(p);
-                        left_ctrl_pose = Some(snap.clone());
+                        let snap = PoseSnapshot::from_proto_at(p, now);
+                        left_ctrl_pose = Some(snap);
                         clock_offset_us = st.clock_offset_us;
                         st.left_controller_pose = snap;
                         if !p.active {
@@ -102,8 +103,8 @@ impl VrTrackingHub {
                         }
                     }
                     (DeviceType::KDeviceTypeHandController, SideType::KSideRight) => {
-                        let snap = PoseSnapshot::from(p);
-                        right_ctrl_pose = Some(snap.clone());
+                        let snap = PoseSnapshot::from_proto_at(p, now);
+                        right_ctrl_pose = Some(snap);
                         clock_offset_us = st.clock_offset_us;
                         st.right_controller_pose = snap;
                         if !p.active {
@@ -136,7 +137,7 @@ impl VrTrackingHub {
             }
         }
         if primary_head_ts_ns > 0 {
-            self.record_pose_arrival(primary_head_ts_ns);
+            self.record_pose_arrival_at(primary_head_ts_ns, now);
         }
         if (left_ctrl_pose.is_some() || right_ctrl_pose.is_some())
             && let Ok(mut stats) = self.pose_stats.lock()
@@ -171,10 +172,11 @@ impl VrTrackingHub {
             );
             return;
         }
+        let now = Instant::now();
         let mut left_pose: Option<PoseSnapshot> = None;
         let mut right_pose: Option<PoseSnapshot> = None;
         for (idx, p) in ev.pose_arr.iter().enumerate() {
-            let snap = PoseSnapshot::from(p);
+            let snap = PoseSnapshot::from_proto_at(p, now);
             let q = snap.orientation;
             let n2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
             if !n2.is_finite() || n2 < 0.5 {
@@ -329,7 +331,7 @@ impl VrTrackingHub {
                 Some(SideType::KSideLeft) => st.left_fov = snap,
                 Some(SideType::KSideRight) => st.right_fov = snap,
                 Some(SideType::KSideBoth) => {
-                    st.left_fov = snap.clone();
+                    st.left_fov = snap;
                     st.right_fov = snap;
                 }
                 _ => {}

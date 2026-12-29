@@ -144,7 +144,7 @@ impl SpaceCalibration {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Default)]
 pub struct PoseSnapshot {
     pub active: bool,
     pub timestamp_ns: i64,
@@ -162,6 +162,27 @@ pub struct PoseSnapshot {
 const CONTROLLER_STALE_TIMEOUT: Duration = Duration::from_millis(500);
 
 impl PoseSnapshot {
+    pub(in crate::vr::session) fn from_proto_at(p: &DevicePose, now: Instant) -> Self {
+        let pos = p.position.as_ref();
+        let rot = p.rotation.as_ref();
+        let lin = p.linear.as_ref().and_then(|m| m.velocity.as_ref());
+        let ang = p.angular.as_ref().and_then(|m| m.velocity.as_ref());
+        let lin_acc = p.linear.as_ref().and_then(|m| m.acceleration.as_ref());
+        Self {
+            active: p.active,
+            timestamp_ns: p.timestamp_ns,
+            last_updated: p.active.then_some(now),
+            position: pos.map(|v| [v.x, v.y, v.z]).unwrap_or([0.0; 3]),
+            orientation: rot
+                .map(|q| [q.x, q.y, q.z, q.w])
+                .unwrap_or([0.0, 0.0, 0.0, 1.0]),
+            linear_velocity: lin.map(|v| [v.x, v.y, v.z]).unwrap_or([0.0; 3]),
+            linear_acceleration: lin_acc.map(|v| [v.x, v.y, v.z]).unwrap_or([0.0; 3]),
+            angular_velocity: ang.map(|v| [v.x, v.y, v.z]).unwrap_or([0.0; 3]),
+            location_flags: p.location_flags,
+        }
+    }
+
     pub fn is_active_at(&self, now: Instant) -> bool {
         self.active
             && self
@@ -187,28 +208,11 @@ impl PoseSnapshot {
 
 impl From<&DevicePose> for PoseSnapshot {
     fn from(p: &DevicePose) -> Self {
-        let pos = p.position.as_ref();
-        let rot = p.rotation.as_ref();
-        let lin = p.linear.as_ref().and_then(|m| m.velocity.as_ref());
-        let ang = p.angular.as_ref().and_then(|m| m.velocity.as_ref());
-        let lin_acc = p.linear.as_ref().and_then(|m| m.acceleration.as_ref());
-        Self {
-            active: p.active,
-            timestamp_ns: p.timestamp_ns,
-            last_updated: p.active.then(Instant::now),
-            position: pos.map(|v| [v.x, v.y, v.z]).unwrap_or([0.0; 3]),
-            orientation: rot
-                .map(|q| [q.x, q.y, q.z, q.w])
-                .unwrap_or([0.0, 0.0, 0.0, 1.0]),
-            linear_velocity: lin.map(|v| [v.x, v.y, v.z]).unwrap_or([0.0; 3]),
-            linear_acceleration: lin_acc.map(|v| [v.x, v.y, v.z]).unwrap_or([0.0; 3]),
-            angular_velocity: ang.map(|v| [v.x, v.y, v.z]).unwrap_or([0.0; 3]),
-            location_flags: p.location_flags,
-        }
+        Self::from_proto_at(p, Instant::now())
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Copy, Serialize)]
 pub struct ControllerSnapshot {
     pub active: bool,
     pub state_bitmask: u32,
@@ -262,7 +266,7 @@ impl ControllerSnapshot {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Default)]
 pub struct FovSnapshot {
     pub left: f32,
     pub right: f32,

@@ -179,3 +179,46 @@ fn vr_render_time_rejects_wall_clock_step() {
         assert_eq!(hub.measure_render_time_ms(100_000_000_000, now + 10), 1);
     }
 }
+
+#[test]
+fn record_pose_arrival_keeps_sorted_and_deduplicates_out_of_order() {
+    let hub = VrTrackingHub::new();
+    let now = Instant::now();
+    hub.record_pose_arrival_at(100_020_000_000, now);
+    hub.record_pose_arrival_at(100_010_000_000, now);
+    hub.record_pose_arrival_at(100_030_000_000, now);
+    hub.record_pose_arrival_at(100_020_000_000, now);
+    hub.record_pose_arrival_at(100_015_000_000, now);
+
+    let (ts, w10, w15, w20) = {
+        let q = hub.pose_arrivals.lock().unwrap();
+        let ts: Vec<i64> = q.iter().map(|a| a.pose_ts_ns).collect();
+        (ts, q[0].wall_ms, q[1].wall_ms, q[2].wall_ms)
+    };
+    assert_eq!(
+        ts,
+        vec![
+            100_010_000_000,
+            100_015_000_000,
+            100_020_000_000,
+            100_030_000_000
+        ]
+    );
+    assert_eq!(hub.measure_render_time_ms(100_020_000_000, w20 + 17), 17);
+    assert_eq!(hub.measure_render_time_ms(100_018_000_000, w15 + 23), 23);
+    assert_eq!(hub.measure_render_time_ms(100_012_000_000, w10 + 11), 11);
+}
+
+#[test]
+fn broadcast_ipc_emits_shared_newline_terminated_bytes() {
+    let hub = VrTrackingHub::new();
+    let mut rx1 = hub.ipc_tx.subscribe();
+    let mut rx2 = hub.ipc_tx.subscribe();
+    hub.broadcast_ipc();
+    let b1 = rx1.try_recv().unwrap();
+    let b2 = rx2.try_recv().unwrap();
+    assert_eq!(b1.as_ptr(), b2.as_ptr());
+    assert_eq!(b1.last(), Some(&b'\n'));
+    let parsed: serde_json::Value = serde_json::from_slice(&b1[..b1.len() - 1]).unwrap();
+    assert!(parsed.get("hmd").is_some());
+}
