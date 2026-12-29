@@ -54,6 +54,10 @@ pub(super) const STALE_VIDEO_AGE: Duration = Duration::from_millis(100);
 /// kernel send buffer already holds unsent bytes) so audio/RPC can preempt between
 /// the left and right wire packets instead of waiting behind both eyes.
 pub(super) const STEREO_AUDIO_PREEMPT_BYTES: usize = 64 * 1024;
+/// On measured low-RTT wired links (`<= 2 ms`), relax the split threshold so normal
+/// stereo pairs stay in a single vectored `writev`.
+pub(super) const STEREO_AUDIO_PREEMPT_LOW_RTT_BYTES: usize = 256 * 1024;
+pub(super) const STEREO_LOW_RTT_US: u32 = 2_000;
 
 #[inline]
 pub(super) fn should_split_stereo_for_audio(
@@ -61,10 +65,14 @@ pub(super) fn should_split_stereo_for_audio(
     left_bytes: usize,
     right_bytes: usize,
     unsent_bytes: u32,
+    rtt_us: u32,
 ) -> bool {
-    audio_active
-        && (left_bytes.saturating_add(right_bytes) > STEREO_AUDIO_PREEMPT_BYTES
-            || unsent_bytes > 0)
+    let limit = if rtt_us > 0 && rtt_us <= STEREO_LOW_RTT_US {
+        STEREO_AUDIO_PREEMPT_LOW_RTT_BYTES
+    } else {
+        STEREO_AUDIO_PREEMPT_BYTES
+    };
+    audio_active && (left_bytes.saturating_add(right_bytes) > limit || unsent_bytes > 0)
 }
 
 // Keep compatibility mode available for congested wireless links. Cache env

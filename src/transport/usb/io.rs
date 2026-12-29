@@ -7,8 +7,8 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use super::tuning::{
-    USB_OUT_CHUNK_TIMEOUT, classify_usb_speed, fill_usb_chunk, input_packet_limit,
-    usb_in_concurrent, usb_out_timeout_remaining, usb_out_tuning,
+    USB_OUT_CHUNK_TIMEOUT, append_usb_chunk, classify_usb_speed, input_packet_limit,
+    usb_in_concurrent, usb_out_coalesce_enabled, usb_out_timeout_remaining, usb_out_tuning,
 };
 use crate::transport::TransportPacket;
 use crate::transport::framing::{PacketDecoder, packet_header};
@@ -104,6 +104,8 @@ pub(super) fn open_pico_usb_bulk(
 
     // USB Bulk OUT task: continuous cross-packet URB pipelining (priority control/audio
     // ahead of bounded video) so SuperSpeed gadget endpoints never drain between frames.
+    let (out_fail_tx, mut out_fail_rx) = watch::channel(false);
+    let coalesce_out = usb_out_coalesce_enabled();
     let iface_out = interface.clone();
     let label_out = label.clone();
     let mut stop_out = stop_rx.clone();
@@ -114,8 +116,8 @@ pub(super) fn open_pico_usb_bulk(
             audio_since: Option<Instant>,
         }
         struct UsbChunkMeta {
+            seq: u64,
             submitted_at: Instant,
-            pkt_done: Option<UsbPacketDone>,
         }
         struct ActiveUsbPacket {
             header: [u8; 5],
@@ -160,6 +162,8 @@ pub(super) fn open_pico_usb_bulk(
             .map(|_| Vec::with_capacity(usb_chunk))
             .collect();
         let mut inflight_meta: VecDeque<UsbChunkMeta> = VecDeque::with_capacity(usb_inflight);
+        let mut done_pkts: VecDeque<(u64, UsbPacketDone)> = VecDeque::with_capacity(usb_inflight * 2);
+        let mut next_urb_seq: u64 = 0;
         let mut out_queue = iface_out.bulk_out_queue(ep_out);
         let mut cur_pkt: Option<ActiveUsbPacket> = None;
         let mut tx_pkts: u64 = 0;
@@ -168,6 +172,7 @@ pub(super) fn open_pico_usb_bulk(
         let mut inflight_pkt_max_ms: u64 = 0;
         let mut last_stat = Instant::now();
         let mut stopped = false;
+        let mut out_failed = false;
         let mut ctrl_closed = false;
         let deadline = tokio::time::sleep(USB_OUT_CHUNK_TIMEOUT);
         tokio::pin!(deadline);
@@ -188,38 +193,62 @@ pub(super) fn open_pico_usb_bulk(
                     }
                     continue;
                 }
-                let active = cur_pkt.as_mut().unwrap();
                 let mut buf = pool
                     .pop()
                     .unwrap_or_else(|| Vec::with_capacity(usb_chunk));
-                active.offset = fill_usb_chunk(
-                    &active.header,
-                    active
-                        .prefix
-                        .as_ref()
-                        .map_or(&[], crate::transport::PacketPrefix::as_slice),
-                    &active.payload,
-                    active.offset,
-                    usb_chunk,
-                    &mut buf,
-                );
-                let finished = active.offset >= active.wire_len;
-                let pkt_done = if finished {
-                    let done = cur_pkt.take().unwrap();
-                    tx_pkts += 1;
-                    tx_bytes += done.wire_len as u64;
-                    Some(UsbPacketDone {
-                        started: done.started,
-                        is_video: done.is_video,
-                        audio_since: done.audio_since,
-                    })
-                } else {
-                    None
-                };
+                buf.clear();
+                let urb_seq = next_urb_seq;
+                next_urb_seq = next_urb_seq.wrapping_add(1);
+                loop {
+                    let active = cur_pkt.as_mut().unwrap();
+                    active.offset = append_usb_chunk(
+                        &active.header,
+                        active
+                            .prefix
+                            .as_ref()
+                            .map_or(&[], crate::transport::PacketPrefix::as_slice),
+                        &active.payload,
+                        active.offset,
+                        usb_chunk,
+                        &mut buf,
+                    );
+                    if active.offset >= active.wire_len {
+                        let done = cur_pkt.take().unwrap();
+                        tx_pkts += 1;
+                        tx_bytes += done.wire_len as u64;
+                        done_pkts.push_back((
+                            urb_seq,
+                            UsbPacketDone {
+                                started: done.started,
+                                is_video: done.is_video,
+                                audio_since: done.audio_since,
+                            },
+                        ));
+                    }
+                    if !coalesce_out || buf.len() >= usb_chunk || cur_pkt.is_some() {
+                        break;
+                    }
+                    // Opt-in small-packet coalescing: only append already-ready packets
+                    // without waiting so latency never increases.
+                    if let Some((p, at)) = ctrl_rx.try_recv_timed() {
+                        cur_pkt = make_active(p.into(), at, false, &label_out);
+                    } else if let Ok(video) = video_rx.try_recv() {
+                        if let Some(p) = video.into_current() {
+                            cur_pkt = make_active(p, None, true, &label_out);
+                        }
+                    }
+                    if cur_pkt.is_none() {
+                        break;
+                    }
+                }
+                if buf.is_empty() {
+                    pool.push(buf);
+                    continue;
+                }
                 out_queue.submit(buf);
                 inflight_meta.push_back(UsbChunkMeta {
+                    seq: urb_seq,
                     submitted_at: Instant::now(),
-                    pkt_done,
                 });
             }
 
@@ -274,15 +303,25 @@ pub(super) fn open_pico_usb_bulk(
                             debug!(device = %label_out, "{}", crate::tr_fmt!("USB bulk OUT stopped: {e}", "USB 批量输出已停止：{e}"));
                         }
                         failed = true;
-                    } else if let Some(done) = meta.and_then(|m| m.pkt_done) {
+                    } else if let Some(meta) = meta {
                         // Bulk OUT completions are FIFO per endpoint, so all prior
                         // chunks of this packet have already updated inflight_pkt_max_ms.
-                        let pkt_max = inflight_pkt_max_ms;
-                        inflight_pkt_max_ms = 0;
-                        if let Some(since) = done.audio_since {
-                            speaker.record_write(Instant::now().saturating_duration_since(since));
-                        } else if done.is_video {
-                            usb_feedback.record_video_write(done.started.elapsed(), pkt_max);
+                        let mut any_done = false;
+                        while let Some((_, done)) = done_pkts
+                            .front()
+                            .is_some_and(|(seq, _)| *seq == meta.seq)
+                            .then(|| done_pkts.pop_front())
+                            .flatten()
+                        {
+                            any_done = true;
+                            if let Some(since) = done.audio_since {
+                                speaker.record_write(Instant::now().saturating_duration_since(since));
+                            } else if done.is_video {
+                                usb_feedback.record_video_write(done.started.elapsed(), inflight_pkt_max_ms);
+                            }
+                        }
+                        if any_done {
+                            inflight_pkt_max_ms = 0;
                         }
                     }
                 }
@@ -333,6 +372,7 @@ pub(super) fn open_pico_usb_bulk(
             }
 
             if failed {
+                out_failed = !stopped;
                 out_queue.cancel_all();
                 let drain = tokio::time::sleep(Duration::from_millis(300));
                 tokio::pin!(drain);
@@ -345,6 +385,7 @@ pub(super) fn open_pico_usb_bulk(
                     }
                 }
                 inflight_meta.clear();
+                done_pkts.clear();
                 break;
             }
             if stopped {
@@ -374,6 +415,12 @@ pub(super) fn open_pico_usb_bulk(
                 max_chunk_ms = 0;
                 last_stat = Instant::now();
             }
+        }
+        drop(out_queue);
+        if out_failed {
+            // Wake Bulk IN so a stalled/dead OUT endpoint tears down the half-open
+            // transport and releases the claimed interface promptly.
+            let _ = out_fail_tx.send(true);
         }
     });
 
@@ -424,6 +471,7 @@ pub(super) fn open_pico_usb_bulk(
         let mut total_rx_bytes: u64 = 0;
         let mut dropped_ch3: u64 = 0;
         let mut last_rx = Instant::now();
+        let mut watch_out_fail = true;
 
         loop {
             let poll_fast = !dp_desktop_mode
@@ -433,6 +481,13 @@ pub(super) fn open_pico_usb_bulk(
             tokio::select! {
                 res = stop_in.changed() => {
                     if res.is_err() || *stop_in.borrow() { break; }
+                }
+                res = out_fail_rx.changed(), if watch_out_fail => {
+                    if res.is_ok() && *out_fail_rx.borrow() {
+                        warn!(device = %label_in, "{}", crate::i18n::tr("USB bulk OUT failed; closing IN task to release interface", "USB bulk OUT 已失败；正在关闭 IN 任务以释放接口"));
+                        break;
+                    }
+                    watch_out_fail = false;
                 }
                 _ = in_tx.closed() => {
                     debug!(device = %label_in, "{}", crate::i18n::tr("USB session closed receiver, releasing interface", "USB 会话已关闭接收端，正在释放接口"));

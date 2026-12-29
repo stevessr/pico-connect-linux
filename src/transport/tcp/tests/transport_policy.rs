@@ -252,10 +252,13 @@ fn audio_guard_backoff_requires_sustained_stall() {
 
 #[test]
 fn stereo_split_policy_only_preempts_when_audio_active_and_large_or_backed_up() {
-    assert!(!should_split_stereo_for_audio(false, 512 * 1024, 512 * 1024, 1024));
-    assert!(!should_split_stereo_for_audio(true, 16 * 1024, 16 * 1024, 0));
-    assert!(should_split_stereo_for_audio(true, 40 * 1024, 40 * 1024, 0));
-    assert!(should_split_stereo_for_audio(true, 1024, 1024, 1));
+    assert!(!should_split_stereo_for_audio(false, 512 * 1024, 512 * 1024, 1024, 0));
+    assert!(!should_split_stereo_for_audio(true, 16 * 1024, 16 * 1024, 0, 0));
+    assert!(should_split_stereo_for_audio(true, 40 * 1024, 40 * 1024, 0, 0));
+    assert!(should_split_stereo_for_audio(true, 40 * 1024, 40 * 1024, 0, 5_000));
+    assert!(!should_split_stereo_for_audio(true, 96 * 1024, 96 * 1024, 0, 1_500));
+    assert!(should_split_stereo_for_audio(true, 160 * 1024, 160 * 1024, 0, 1_500));
+    assert!(should_split_stereo_for_audio(true, 1024, 1024, 1, 500));
 }
 
 #[tokio::test]

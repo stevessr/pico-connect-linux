@@ -4,7 +4,7 @@ use bytes::BytesMut;
 
 use super::tuning::{
     USB_BULK_CHUNK, USB_BULK_CHUNK_SS, USB_IN_MAX_PACKET_LEN, USB_OUT_INFLIGHT,
-    USB_OUT_INFLIGHT_SS, classify_usb_speed, fill_usb_chunk, input_packet_limit,
+    USB_OUT_INFLIGHT_SS, append_usb_chunk, classify_usb_speed, fill_usb_chunk, input_packet_limit,
     usb_in_concurrent, usb_out_timeout_remaining, usb_out_tuning,
 };
 use crate::transport::framing::{PacketDecoder, packet_header};
@@ -84,6 +84,36 @@ fn fill_usb_chunk_matches_encode_packet() {
             assert_eq!(got, expected.as_ref(), "mismatch for chunk={chunk_size} len={len}");
         }
     }
+}
+
+#[test]
+fn append_usb_chunk_coalesces_small_packets_across_boundaries() {
+    let chunk_size = 32usize;
+    let packets: [&[u8]; 3] = [b"hello", b"0123456789abcdef", b"tail!"];
+    let mut expected = BytesMut::new();
+    for (i, payload) in packets.iter().enumerate() {
+        super::super::framing::encode_packet(i as u8 + 1, payload, &mut expected).unwrap();
+    }
+
+    let mut got = Vec::new();
+    let mut buf = Vec::with_capacity(chunk_size);
+    for (i, payload) in packets.iter().enumerate() {
+        let header = packet_header(i as u8 + 1, payload.len()).unwrap();
+        let total = header.len() + payload.len();
+        let mut off = 0;
+        while off < total {
+            off = append_usb_chunk(&header, &[], payload, off, chunk_size, &mut buf);
+            assert!(buf.len() <= chunk_size);
+            if buf.len() == chunk_size {
+                got.extend_from_slice(&buf);
+                buf.clear();
+            }
+        }
+    }
+    if !buf.is_empty() {
+        got.extend_from_slice(&buf);
+    }
+    assert_eq!(got, expected.as_ref());
 }
 
 #[test]

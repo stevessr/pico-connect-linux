@@ -51,11 +51,23 @@ pub(super) fn usb_out_tuning(speed: UsbLinkSpeed) -> (usize, usize) {
 
 pub(super) const USB_OUT_CHUNK_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Opt-in small-packet coalescing for Bulk OUT (`PICO_USB_OUT_COALESCE=1`).
+/// Kept off by default until verified on a real headset that `/dev/usb_csp` parses
+/// back-to-back packets inside a single URB as a pure byte stream.
+pub(super) fn usb_out_coalesce_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("PICO_USB_OUT_COALESCE")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
 pub(super) fn usb_out_timeout_remaining(oldest_elapsed: Duration, limit: Duration) -> Option<Duration> {
     limit.checked_sub(oldest_elapsed).filter(|d| !d.is_zero())
 }
 
-pub(super) fn fill_usb_chunk(
+pub(super) fn append_usb_chunk(
     header: &[u8; 5],
     prefix: &[u8],
     payload: &[u8],
@@ -63,13 +75,12 @@ pub(super) fn fill_usb_chunk(
     chunk_size: usize,
     out: &mut Vec<u8>,
 ) -> usize {
-    out.clear();
     let prefix_end = header.len() + prefix.len();
     let total = prefix_end + payload.len();
-    if offset >= total {
-        return total;
+    if offset >= total || out.len() >= chunk_size {
+        return offset.min(total);
     }
-    let mut rem = chunk_size.min(total - offset);
+    let mut rem = (chunk_size - out.len()).min(total - offset);
     let mut pos = offset;
     if pos < header.len() {
         let take = rem.min(header.len() - pos);
@@ -90,6 +101,19 @@ pub(super) fn fill_usb_chunk(
         pos += rem;
     }
     pos
+}
+
+#[cfg(test)]
+pub(super) fn fill_usb_chunk(
+    header: &[u8; 5],
+    prefix: &[u8],
+    payload: &[u8],
+    offset: usize,
+    chunk_size: usize,
+    out: &mut Vec<u8>,
+) -> usize {
+    out.clear();
+    append_usb_chunk(header, prefix, payload, offset, chunk_size, out)
 }
 
 /// HMD -> PC carries RPC/Switch/Audio/Tracking only (never > 64 KiB in practice);

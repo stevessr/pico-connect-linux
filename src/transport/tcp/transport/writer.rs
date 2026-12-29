@@ -573,7 +573,14 @@ pub(in crate::transport::tcp) async fn run_writer_half(
                 } else {
                     0
                 };
-                should_split_stereo_for_audio(audio_active, pkt.total_len(), mate_len, unsent)
+                let rtt_us = prev_info.map_or(0, |i| i.rtt_us);
+                should_split_stereo_for_audio(
+                    audio_active,
+                    pkt.total_len(),
+                    mate_len,
+                    unsent,
+                    rtt_us,
+                )
             }
             && let Some(mate) = mate_pkt.take()
         {
