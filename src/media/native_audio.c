@@ -16,6 +16,7 @@
  */
 
 #include <errno.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -332,18 +333,20 @@ static void reset_sink_props(struct pico_pw_audio *s) {
 }
 
 static float sanitize_gain_c(float g) {
-    if (!(g == g) || g < 0.0f) {
+    if (!isfinite(g)) {
+        return 1.0f;
+    }
+    if (g < 0.0f) {
         return 0.0f;
     }
     if (g > 4.0f) {
         return 4.0f;
     }
-    float diff = g - 1.0f;
-    if (diff < 0.0f) {
-        diff = -diff;
-    }
-    if (diff < 1e-4f) {
+    if (fabsf(g - 1.0f) < 1e-4f) {
         return 1.0f;
+    }
+    if (g < 1e-5f) {
+        return 0.0f;
     }
     return g;
 }

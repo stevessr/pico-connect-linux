@@ -91,32 +91,54 @@ impl SpeakerGain {
         if frames == 0 {
             return;
         }
-        let ramp = frames.min(Self::RAMP_FRAMES);
-        let inv_ramp = 1.0 / (ramp as f32);
-        let mut last_l = start_l;
-        let mut last_r = start_r;
-        for (i, frame) in pcm.chunks_exact_mut(MIC_SAMPLE_BYTES).enumerate() {
-            let gl = if start_l != tl && i < ramp {
-                start_l + (tl - start_l) * ((i + 1) as f32 * inv_ramp)
-            } else {
-                tl
-            };
-            let gr = if start_r != tr && i < ramp {
-                start_r + (tr - start_r) * ((i + 1) as f32 * inv_ramp)
-            } else {
-                tr
-            };
-            last_l = gl;
-            last_r = gr;
-            let l = i16::from_le_bytes([frame[0], frame[1]]) as f32;
-            let r = i16::from_le_bytes([frame[2], frame[3]]) as f32;
-            let ol = (l * gl).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-            let or = (r * gr).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
-            frame[0..2].copy_from_slice(&ol.to_le_bytes());
-            frame[2..4].copy_from_slice(&or.to_le_bytes());
+        let ramp = if start_l != tl || start_r != tr {
+            frames.min(Self::RAMP_FRAMES)
+        } else {
+            0
+        };
+        if ramp > 0 {
+            let inv_ramp = 1.0 / (ramp as f32);
+            let mut last_l = start_l;
+            let mut last_r = start_r;
+            let ramp_bytes = ramp * MIC_SAMPLE_BYTES;
+            for (i, frame) in pcm[..ramp_bytes].chunks_exact_mut(MIC_SAMPLE_BYTES).enumerate() {
+                let frac = (i + 1) as f32 * inv_ramp;
+                let gl = if start_l != tl { start_l + (tl - start_l) * frac } else { tl };
+                let gr = if start_r != tr { start_r + (tr - start_r) * frac } else { tr };
+                last_l = gl;
+                last_r = gr;
+                let l = i16::from_le_bytes([frame[0], frame[1]]) as f32;
+                let r = i16::from_le_bytes([frame[2], frame[3]]) as f32;
+                let ol = (l * gl).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                let or = (r * gr).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+                frame[0..2].copy_from_slice(&ol.to_le_bytes());
+                frame[2..4].copy_from_slice(&or.to_le_bytes());
+            }
+            self.cur_l = if frames >= Self::RAMP_FRAMES { tl } else { last_l };
+            self.cur_r = if frames >= Self::RAMP_FRAMES { tr } else { last_r };
         }
-        self.cur_l = if frames >= Self::RAMP_FRAMES { tl } else { last_l };
-        self.cur_r = if frames >= Self::RAMP_FRAMES { tr } else { last_r };
+        let tail = &mut pcm[ramp * MIC_SAMPLE_BYTES..frames * MIC_SAMPLE_BYTES];
+        if !tail.is_empty() {
+            // Q14 fixed-point stays overflow-free in i32 for gain in [0.0, 4.0]:
+            // max |i16::MIN * 65536 + 8192| <= i32::MAX, exact at 0.0 and 1.0.
+            const Q14_SHIFT: u32 = 14;
+            const Q14_SCALE: f32 = (1 << Q14_SHIFT) as f32;
+            const Q14_HALF: i32 = 1 << (Q14_SHIFT - 1);
+            let gl_q = (tl * Q14_SCALE).round() as i32;
+            let gr_q = (tr * Q14_SCALE).round() as i32;
+            if gl_q == 0 && gr_q == 0 {
+                tail.fill(0);
+            } else {
+                for frame in tail.chunks_exact_mut(MIC_SAMPLE_BYTES) {
+                    let l = i32::from(i16::from_le_bytes([frame[0], frame[1]]));
+                    let r = i32::from(i16::from_le_bytes([frame[2], frame[3]]));
+                    let ol = ((l * gl_q + Q14_HALF) >> Q14_SHIFT).clamp(-32768, 32767) as i16;
+                    let or = ((r * gr_q + Q14_HALF) >> Q14_SHIFT).clamp(-32768, 32767) as i16;
+                    frame[0..2].copy_from_slice(&ol.to_le_bytes());
+                    frame[2..4].copy_from_slice(&or.to_le_bytes());
+                }
+            }
+        }
     }
 }
 
@@ -213,7 +235,12 @@ pub fn spawn_audio_sender(
                                     Ok(g) => g,
                                     Err(_) => break "native PipeWire capture wakeup failed",
                                 };
-                                if let Ok(Err(err)) = guard.try_io(|inner| inner.get_ref().0.drain_wake_fd()) {
+                                let drain_res = guard.try_io(|inner| inner.get_ref().0.drain_wake_fd());
+                                // `drain_wake_fd()` returns `Ok(())` on both drain and `WouldBlock`,
+                                // so clear Tokio's cached edge-triggered readiness explicitly while
+                                // `shared.signaled` is still true (preventing a 100% CPU busy-spin).
+                                guard.clear_ready();
+                                if let Ok(Err(err)) = drain_res {
                                     warn!(%err, "PipeWire capture eventfd read failed");
                                     break "native PipeWire capture wakeup failed";
                                 }

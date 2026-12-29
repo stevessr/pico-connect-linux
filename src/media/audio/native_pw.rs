@@ -130,8 +130,7 @@ pub(super) struct CaptureShared {
     pub(super) reset_to_idx: std::sync::atomic::AtomicU64,
     pub(super) channel: Arc<AtomicU8>,
     pub(super) paused: Arc<AtomicBool>,
-    pub(super) gain_l_bits: std::sync::atomic::AtomicU32,
-    pub(super) gain_r_bits: std::sync::atomic::AtomicU32,
+    pub(super) gain_lr_bits: std::sync::atomic::AtomicU64,
     pub(super) overruns: std::sync::atomic::AtomicU64,
     pub(super) wake_fd: OwnedFd,
     pub(super) signaled: AtomicBool,
@@ -157,14 +156,13 @@ impl CaptureShared {
         }
         // SAFETY: `fd` is a freshly created owned descriptor.
         let wake_fd = unsafe { OwnedFd::from_raw_fd(fd) };
-        let unity = 1.0_f32.to_bits();
+        let unity = Self::pack_gains(1.0, 1.0);
         Ok(Self {
             ring: SpscRing::new(),
             reset_to_idx: std::sync::atomic::AtomicU64::new(0),
             channel,
             paused,
-            gain_l_bits: std::sync::atomic::AtomicU32::new(unity),
-            gain_r_bits: std::sync::atomic::AtomicU32::new(unity),
+            gain_lr_bits: std::sync::atomic::AtomicU64::new(unity),
             overruns: std::sync::atomic::AtomicU64::new(0),
             wake_fd,
             signaled: AtomicBool::new(false),
@@ -219,10 +217,16 @@ impl CaptureShared {
         }
     }
 
+    #[inline]
+    pub(super) fn pack_gains(gain_l: f32, gain_r: f32) -> u64 {
+        (u64::from(gain_l.to_bits()) << 32) | u64::from(gain_r.to_bits())
+    }
+
     pub(super) fn gains(&self) -> (f32, f32) {
+        let packed = self.gain_lr_bits.load(Ordering::Relaxed);
         (
-            f32::from_bits(self.gain_l_bits.load(Ordering::Relaxed)),
-            f32::from_bits(self.gain_r_bits.load(Ordering::Relaxed)),
+            f32::from_bits((packed >> 32) as u32),
+            f32::from_bits(packed as u32),
         )
     }
 }
@@ -233,8 +237,9 @@ extern "C" fn capture_volume_cb(userdata: *mut c_void, gain_l: f32, gain_r: f32)
     }
     // SAFETY: `userdata` lives until `pico_pw_capture_close` finishes stopping the stream.
     let shared = unsafe { &*(userdata as *const CaptureShared) };
-    shared.gain_l_bits.store(gain_l.to_bits(), Ordering::Relaxed);
-    shared.gain_r_bits.store(gain_r.to_bits(), Ordering::Relaxed);
+    shared
+        .gain_lr_bits
+        .store(CaptureShared::pack_gains(gain_l, gain_r), Ordering::Relaxed);
 }
 
 pub(super) fn push_capture_bytes(shared: &CaptureShared, data: &[u8]) {

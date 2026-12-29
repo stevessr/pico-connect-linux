@@ -539,15 +539,30 @@ pub(super) async fn run_wayland_niri_pch(
             }
             ready = async_fd.readable() => {
                 let mut guard = ready?;
-                if let Some(rg) = read_guard {
+                let mut next_rg = read_guard;
+                loop {
+                    let Some(rg) = next_rg else {
+                        // Buffered events are already queued for dispatch_pending() at loop top.
+                        break;
+                    };
                     match rg.read() {
-                        Ok(_) => {}
+                        Ok(0) => {
+                            guard.clear_ready();
+                            break;
+                        }
+                        Ok(_) => {
+                            // Keep draining until WouldBlock so edge-triggered epoll cannot stall.
+                            next_rg = conn.prepare_read();
+                        }
                         Err(wayland_client::backend::WaylandError::Io(ref e))
-                            if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                            if e.kind() == std::io::ErrorKind::WouldBlock =>
+                        {
+                            guard.clear_ready();
+                            break;
+                        }
                         Err(e) => return Err(e).context("reading Wayland socket"),
                     }
                 }
-                guard.clear_ready();
             }
         }
     }

@@ -534,6 +534,13 @@ mod tests {
             .unwrap()
             .unwrap();
         let _ = guard.try_io(|inner| inner.get_ref().0.drain_wake_fd());
+        guard.clear_ready();
+        // After draining and clearing readiness, `wake.readable()` must block instead of spinning.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(15), wake.readable())
+                .await
+                .is_err()
+        );
         let mut out = [0u8; AUDIO_FRAME_BYTES];
         assert!(shared.ring.pop_exact(&mut out));
         assert_eq!(&out[..AUDIO_FRAME_BYTES / 2], &half[..]);
@@ -556,8 +563,41 @@ mod tests {
             .unwrap()
             .unwrap();
         let _ = guard2.try_io(|inner| inner.get_ref().0.drain_wake_fd());
+        guard2.clear_ready();
         assert!(shared.ring.pop_exact(&mut out));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(15), wake.readable())
+                .await
+                .is_err()
+        );
         drop(wake);
         drop(shared);
+    }
+
+    #[test]
+    fn speaker_gain_steady_q14_matches_unity_half_and_clamps_without_overflow() {
+        let mut gain = SpeakerGain::new();
+        gain.snap(1.0, 0.5);
+        let samples: [i16; 8] = [-32768, -1000, -1, 0, 1, 1000, 16384, 32767];
+        let mut buf = Vec::with_capacity(samples.len() * 2);
+        for s in samples {
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        gain.apply_s16le(&mut buf, 1.0, 0.5);
+        for i in 0..4 {
+            let l = i16::from_le_bytes([buf[i * 4], buf[i * 4 + 1]]);
+            let r = i16::from_le_bytes([buf[i * 4 + 2], buf[i * 4 + 3]]);
+            assert_eq!(l, samples[i * 2]);
+            let exp_r = ((i32::from(samples[i * 2 + 1]) * 8192 + 8192) >> 14) as i16;
+            assert_eq!(r, exp_r);
+        }
+        // Max boost (4.0) on i16 extremes must clamp cleanly with zero overflow.
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&i16::MIN.to_le_bytes());
+        ext.extend_from_slice(&i16::MAX.to_le_bytes());
+        gain.snap(4.0, 4.0);
+        gain.apply_s16le(&mut ext, 4.0, 4.0);
+        assert_eq!(i16::from_le_bytes([ext[0], ext[1]]), i16::MIN);
+        assert_eq!(i16::from_le_bytes([ext[2], ext[3]]), i16::MAX);
     }
 }

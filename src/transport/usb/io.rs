@@ -118,6 +118,7 @@ pub(super) fn open_pico_usb_bulk(
         struct UsbChunkMeta {
             seq: u64,
             submitted_at: Instant,
+            started_next: bool,
         }
         struct ActiveUsbPacket {
             header: [u8; 5],
@@ -249,6 +250,7 @@ pub(super) fn open_pico_usb_bulk(
                 inflight_meta.push_back(UsbChunkMeta {
                     seq: urb_seq,
                     submitted_at: Instant::now(),
+                    started_next: cur_pkt.is_some(),
                 });
             }
 
@@ -321,7 +323,9 @@ pub(super) fn open_pico_usb_bulk(
                             }
                         }
                         if any_done {
-                            inflight_pkt_max_ms = 0;
+                            // If a coalesced next packet spans out of this URB, carry this URB's
+                            // duration forward instead of zeroing it.
+                            inflight_pkt_max_ms = if meta.started_next { dt_ms } else { 0 };
                         }
                     }
                 }
