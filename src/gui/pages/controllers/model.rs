@@ -287,9 +287,16 @@ fn live_pixels(s: &Gui, hand: Hand, orientation: Option<[f32; 4]>) -> Pixels {
                     || (i == 4 && c.grip > 0.05))
         }),
     };
-    let vr_streaming = !s.demo
-        && (s.st.connected_peer.as_ref().is_some_and(|p| p.vr_streaming)
-            || s.st.connected_peers.values().any(|p| p.vr_streaming));
+    let streaming = !s.demo
+        && (s
+            .st
+            .connected_peer
+            .as_ref()
+            .is_some_and(|p| p.vr_streaming || p.desktop_streaming)
+            || s.st
+                .connected_peers
+                .values()
+                .any(|p| p.vr_streaming || p.desktop_streaming));
     LIVE.with_borrow_mut(|cache| {
         let entry = &mut cache[index];
         let needs_render = match entry.as_ref() {
@@ -298,7 +305,7 @@ fn live_pixels(s: &Gui, hand: Hand, orientation: Option<[f32; 4]>) -> Pixels {
                 if frame.pose.approx_eq(&pose) {
                     false
                 } else {
-                    !(vr_streaming
+                    !(streaming
                         && s.now > frame.rendered_at
                         && s.now - frame.rendered_at < LIVE_PREVIEW_VR_STREAM_MIN_INTERVAL)
                 }

@@ -629,8 +629,8 @@ impl PeerSession {
         payload: &M,
     ) -> anyhow::Result<()> {
         let ch = self.tx_tracking_channel().await?;
-        let em = make_event_message(event_type, payload);
-        self.sender.send(ch, Bytes::from(em.encode_to_vec())).await
+        let wire = encode_event_message_into(&mut self.tx_slab, event_type, payload);
+        self.sender.send(ch, wire).await
     }
 
     /// Official `SwitchPicoConnectExternal::AllocateRemoteChannel -> SendPeerResetConnectPermission`:
@@ -650,10 +650,12 @@ impl PeerSession {
             }),
             state_type: PicoConnectStateType::KPicoConnectStateIdle as i32,
         };
-        let em = make_event_message(event_types::RESET_CONNECT_PERMISSION, &ev);
-        self.sender
-            .send(remote_ch, Bytes::from(em.encode_to_vec()))
-            .await?;
+        let wire = encode_event_message_into(
+            &mut self.tx_slab,
+            event_types::RESET_CONNECT_PERMISSION,
+            &ev,
+        );
+        self.sender.send(remote_ch, wire).await?;
         debug!(
             channel = remote_ch,
             "{}",

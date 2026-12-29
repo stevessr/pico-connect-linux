@@ -205,7 +205,7 @@ pub fn spawn_udp_broadcast_discovery(
             let mut stop = stop_rx.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 4096];
-                let mut recent: HashMap<(String, SocketAddr), Instant> = HashMap::new();
+                let mut recent: HashMap<SocketAddr, HashMap<String, Instant>> = HashMap::new();
                 loop {
                     tokio::select! {
                         res = stop.changed() => {
@@ -229,22 +229,30 @@ pub fn spawn_udp_broadcast_discovery(
                                     {
                                         let peer_addr = SocketAddr::new(src_addr.ip(), msg.port as u16);
                                         let now = Instant::now();
-                                        let dedup_key = (msg.id.clone(), peer_addr);
                                         if recent
-                                            .get(&dedup_key)
+                                            .get(&peer_addr)
+                                            .and_then(|m| m.get(msg.id.as_str()))
                                             .is_some_and(|last| now.duration_since(*last) < RX_DEDUP_WINDOW)
                                         {
                                             continue;
                                         }
-                                        if recent.len() >= RX_DEDUP_CAP {
-                                            recent.retain(|_, last| {
-                                                now.duration_since(*last) < RX_DEDUP_WINDOW
+                                        let total_entries: usize = recent.values().map(HashMap::len).sum();
+                                        if total_entries >= RX_DEDUP_CAP {
+                                            recent.retain(|_, m| {
+                                                m.retain(|_, last| {
+                                                    now.duration_since(*last) < RX_DEDUP_WINDOW
+                                                });
+                                                !m.is_empty()
                                             });
-                                            if recent.len() >= RX_DEDUP_CAP {
+                                            let remaining: usize = recent.values().map(HashMap::len).sum();
+                                            if remaining >= RX_DEDUP_CAP {
                                                 recent.clear();
                                             }
                                         }
-                                        recent.insert(dedup_key, now);
+                                        recent
+                                            .entry(peer_addr)
+                                            .or_default()
+                                            .insert(msg.id.clone(), now);
                                         debug!(
                                             udp_port = bcast_port,
                                             peer_id = %msg.id,

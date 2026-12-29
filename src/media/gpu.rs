@@ -97,6 +97,24 @@ pub struct DesktopEncoderDevice {
     pub label: Option<String>,
 }
 
+fn cached_pci_is_nvidia(pci_id: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some(&hit) = guard.get(pci_id)
+    {
+        return hit;
+    }
+    let is_nv = fs::read_to_string(format!("/sys/bus/pci/devices/{pci_id}/vendor"))
+        .is_ok_and(|vendor| vendor.trim().eq_ignore_ascii_case("0x10de"));
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(pci_id.to_owned(), is_nv);
+    }
+    is_nv
+}
+
 impl DesktopEncoderDevice {
     /// True when the active encoder runs on an NVIDIA GPU (either `Nvenc` or `Vulkan` Video
     /// targeting an NVIDIA adapter, both of which drive NVENC hardware measured by NVML).
@@ -105,8 +123,7 @@ impl DesktopEncoderDevice {
             EncoderBackend::Nvenc => true,
             EncoderBackend::Vulkan => {
                 if let Some(pci_id) = self.pci_id.as_deref()
-                    && let Ok(vendor) = fs::read_to_string(format!("/sys/bus/pci/devices/{pci_id}/vendor"))
-                    && vendor.trim().eq_ignore_ascii_case("0x10de")
+                    && cached_pci_is_nvidia(pci_id)
                 {
                     return true;
                 }

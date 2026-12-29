@@ -15,14 +15,30 @@ impl PeerSession {
         let Some(plan) = self.pending_desktop.take() else { return; };
         warn!(reason, queued = plan.queued.len(), "Desktop negotiation cancelled");
         for start in plan.queued {
-            let em = make_event_message(event_types::START_DISPLAY_STREAMING_RESP, &StartDisplayStreamingResponse {
-                request_id: start.req.request_id,
-                result: err_result(-1, reason.to_owned()),
-                streaming_params: Vec::new(),
-            });
             let (ch, bytes) = match start.reply_req_id {
-                Some(id) => (start.channel, encode_response_proto(id, 0, &em)),
-                None => (self.remote_switch_channel.unwrap_or(start.channel), Bytes::from(em.encode_to_vec())),
+                Some(id) => {
+                    let em = make_event_message(
+                        event_types::START_DISPLAY_STREAMING_RESP,
+                        &StartDisplayStreamingResponse {
+                            request_id: start.req.request_id,
+                            result: err_result(-1, reason.to_owned()),
+                            streaming_params: Vec::new(),
+                        },
+                    );
+                    (start.channel, encode_response_proto(id, 0, &em))
+                }
+                None => (
+                    self.remote_switch_channel.unwrap_or(start.channel),
+                    encode_event_message_into(
+                        &mut self.tx_slab,
+                        event_types::START_DISPLAY_STREAMING_RESP,
+                        &StartDisplayStreamingResponse {
+                            request_id: start.req.request_id,
+                            result: err_result(-1, reason.to_owned()),
+                            streaming_params: Vec::new(),
+                        },
+                    ),
+                ),
             };
             let _ = self.sender.try_send_ctrl(ch, bytes);
         }

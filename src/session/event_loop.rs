@@ -76,7 +76,7 @@ impl PeerSession {
                         self.clipboard_rx = None;
                     }
                 }
-                _ = clipboard_tick.tick(), if self.cfg.desktop_clipboard && self.active_vr.is_none() && self.clipboard_connected() => {
+                _ = clipboard_tick.tick(), if self.cfg.desktop_clipboard && self.active_vr.is_none() && !self.active_desktop.is_empty() && self.clipboard_connected() => {
                     if let Err(err) = self.tick_clipboard() {
                         debug!(%err, "clipboard control channel closed");
                         break;
@@ -197,7 +197,18 @@ impl PeerSession {
                                             }
                                         }
                                     }
-                                    let _ = self.send_switch_notify_droppable(event_types::INPUT_DEVICE_EVENT, &ev).await;
+                                    if ev
+                                        .relative
+                                        .as_ref()
+                                        .is_some_and(|r| r.x != 0.0 || r.y != 0.0)
+                                    {
+                                        let _ = self
+                                            .send_switch_notify_droppable(
+                                                event_types::INPUT_DEVICE_EVENT,
+                                                &ev,
+                                            )
+                                            .await;
+                                    }
                                     if let Some(mut other) = queued_other {
                                         if self.uses_legacy_protocol()
                                             && other.r#type == InputDeviceType::KInputDeviceMouse as i32

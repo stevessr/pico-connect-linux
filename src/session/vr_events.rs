@@ -116,8 +116,10 @@ impl PeerSession {
                 }
             }
             event_types::CONTROLLER_STATE => {
-                if let Ok(ev) = ControllerStateEvent::decode(contents) {
-                    self.vr_hub.on_controller_state(&ev);
+                self.decode_scratch.vr_controller_state.clear();
+                if self.decode_scratch.vr_controller_state.merge(contents).is_ok() {
+                    self.vr_hub
+                        .on_controller_state(&self.decode_scratch.vr_controller_state);
                 }
             }
             event_types::FOV_CHANGED => {
@@ -202,11 +204,8 @@ impl PeerSession {
                     }
                 }
                 if ok {
-                    let mut excess = pool.split_off(used);
+                    self.vr_hub.on_hand_tracking_slice(&pool[..used]);
                     self.decode_scratch.vr_hand.hand_joints = pool;
-                    self.vr_hub.on_hand_tracking(&self.decode_scratch.vr_hand);
-                    // Put unused slots back so a brief 1-hand frame does not free the other hand's Vecs.
-                    self.decode_scratch.vr_hand.hand_joints.append(&mut excess);
                 } else {
                     self.decode_scratch.vr_hand.hand_joints = pool;
                     self.decode_scratch.vr_hand.clear();

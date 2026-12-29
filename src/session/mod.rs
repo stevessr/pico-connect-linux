@@ -248,6 +248,7 @@ pub(super) struct EventDecodeScratch {
     vr_face: FacialSimulationDataEvent,
     vr_hand: HandJointLocationsEvent,
     vr_body: BodyJointLocationsEvent,
+    vr_controller_state: ControllerStateEvent,
     vr_motion_tracker: crate::proto::ps_rpc::LocateMotionTrackerData,
     motion_event: MotionEvent,
     multi_motion_event: MultiMotionEvent,

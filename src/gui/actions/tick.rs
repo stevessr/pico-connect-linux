@@ -139,22 +139,31 @@ impl Gui {
             }
             let live_vr_page = matches!(
                 self.page,
-                crate::state::Page::Overview | crate::state::Page::Tracking
+                crate::state::Page::Overview
+                    | crate::state::Page::Desktop
+                    | crate::state::Page::Tracking
             );
             if live_vr_page {
                 let vr_rev = self.core.hub.revision();
-                let vr_streaming = self
+                let streaming = self
                     .st
                     .connected_peer
                     .as_ref()
-                    .is_some_and(|p| p.vr_streaming)
-                    || self.st.connected_peers.values().any(|p| p.vr_streaming);
-                let vr_min_interval =
-                    if self.page == crate::state::Page::Overview && vr_streaming {
-                        0.1
-                    } else {
-                        0.0
-                    };
+                    .is_some_and(|p| p.vr_streaming || p.desktop_streaming)
+                    || self
+                        .st
+                        .connected_peers
+                        .values()
+                        .any(|p| p.vr_streaming || p.desktop_streaming);
+                let vr_min_interval = if matches!(
+                    self.page,
+                    crate::state::Page::Overview | crate::state::Page::Desktop
+                ) && streaming
+                {
+                    0.1
+                } else {
+                    0.0
+                };
                 let vr_due = (vr_rev != self.vr_rev
                     && self.now - self.vr_checked_at >= vr_min_interval)
                     || self.now - self.vr_checked_at >= 1.0;

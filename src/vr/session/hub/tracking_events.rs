@@ -64,11 +64,15 @@ impl VrTrackingHub {
     }
 
     pub fn on_hand_tracking(&self, ev: &HandJointLocationsEvent) {
+        self.on_hand_tracking_slice(&ev.hand_joints);
+    }
+
+    pub fn on_hand_tracking_slice(&self, hand_joints: &[crate::proto::ps_rpc::HandJointLocations]) {
         {
             let mut st = self.state.write().unwrap();
             self.mark_state_changed();
             let was_active = st.hand_tracking_active;
-            for hand in &ev.hand_joints {
+            for hand in hand_joints {
                 match SideType::try_from(hand.side_type).ok() {
                     Some(SideType::KSideLeft) => st.left_hand.update_from_proto(hand),
                     Some(SideType::KSideRight) => st.right_hand.update_from_proto(hand),

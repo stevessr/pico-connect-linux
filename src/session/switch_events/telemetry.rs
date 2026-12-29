@@ -291,8 +291,10 @@ impl PeerSession {
             }
         }
         event_types::CONTROLLER_STATE => {
-            if let Ok(ev) = ControllerStateEvent::decode(contents) {
-                self.vr_hub.on_controller_state(&ev);
+            self.decode_scratch.vr_controller_state.clear();
+            if self.decode_scratch.vr_controller_state.merge(contents).is_ok() {
+                self.vr_hub
+                    .on_controller_state(&self.decode_scratch.vr_controller_state);
             }
         }
         event_types::CONTROLLER_BUTTON => {

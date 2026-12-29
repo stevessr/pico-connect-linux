@@ -159,11 +159,16 @@ impl PeerSession {
                     .or(guard.connected_peer.as_ref())
                     .map(|p| p.session_id)
                     == Some(self.session_id)
+                    && guard.host_desktop_encoders != desktop_encoders
                 {
                     guard.host_desktop_encoders.clone_from(&desktop_encoders);
                     changed = true;
                 }
-                if guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id) {
+                if guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id)
+                    && (guard.host_stream_telemetry.is_some()
+                        || guard.host_gpu_telemetry.is_some()
+                        || guard.host_tcp_link.is_some())
+                {
                     guard.host_stream_telemetry = None;
                     guard.host_gpu_telemetry = None;
                     guard.host_tcp_link = None;
@@ -200,13 +205,21 @@ impl PeerSession {
                 })
         };
         let mut current = std::mem::take(&mut self.video_sample_scratch);
-        current.clear();
         for (id, (ch, _)) in &self.video_tx_channels {
             let ch = ch.load(Ordering::Relaxed);
             if ch == 0 { continue; }
             let (frames, bytes) = self.sender.video_counts(ch);
-            current.insert(id.clone(), (ch, frames, bytes));
+            if let Some(slot) = current.get_mut(id) {
+                *slot = (ch, frames, bytes);
+            } else {
+                current.insert(id.clone(), (ch, frames, bytes));
+            }
         }
+        current.retain(|id, _| {
+            self.video_tx_channels
+                .get(id)
+                .is_some_and(|(ch, _)| ch.load(Ordering::Relaxed) != 0)
+        });
         let mut reports = Vec::new();
         let previous_sample = self.video_sample.replace((now, current));
         if let Some((previous_at, previous)) = previous_sample {
@@ -295,17 +308,33 @@ impl PeerSession {
                 .or(guard.connected_peer.as_ref())
                 .map(|p| p.session_id)
                 == Some(self.session_id)
+                && guard.host_desktop_encoders != desktop_encoders
             {
                 guard.host_desktop_encoders.clone_from(&desktop_encoders);
                 changed = true;
             }
             if guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id) {
-                guard.host_gpu_telemetry = gpu.clone();
-                guard.host_tcp_link = tcp_link;
-                if let Some(ref payload) = host_payload_opt {
-                    guard.host_stream_telemetry = Some((now, payload.clone()));
+                let gpu_changed = guard.host_gpu_telemetry.is_some() != gpu.is_some()
+                    || gpu.is_some();
+                if gpu_changed {
+                    guard.host_gpu_telemetry = gpu.clone();
+                    changed = true;
                 }
-                changed = true;
+                if guard.host_tcp_link != tcp_link {
+                    guard.host_tcp_link = tcp_link;
+                    changed = true;
+                }
+                if host_payload_opt.is_some() {
+                    let stored = if legacy {
+                        host_payload_opt.clone()
+                    } else {
+                        host_payload_opt.take()
+                    };
+                    if let Some(payload) = stored {
+                        guard.host_stream_telemetry = Some((now, payload));
+                        changed = true;
+                    }
+                }
             }
             if changed {
                 guard.mark_changed();
@@ -317,8 +346,12 @@ impl PeerSession {
         {
             // APK ProcessPeerUpdateStreamingStatisticsEvent is the verified network handler.
             // UpdatePerformancePanelDataEvent is handled by a local client interface instead.
-            let em = make_event_message(event_types::UPDATE_STREAMING_STATISTICS, &host_payload);
-            let _ = self.sender.try_send_ctrl(ch, Bytes::from(em.encode_to_vec()))?;
+            let wire = encode_event_message_into(
+                &mut self.tx_slab,
+                event_types::UPDATE_STREAMING_STATISTICS,
+                &host_payload,
+            );
+            let _ = self.sender.try_send_ctrl(ch, wire)?;
         }
         // Official PICO Connect 20.6.7.8 only sends UpdateStreamingStatisticsEvent every 2 s
         // while SteamVR is streaming, with GPU, power and network fields (empty video_stream_stats).
@@ -333,8 +366,12 @@ impl PeerSession {
                 gpu_device_type: gpu.as_ref().map(|g| g.name.clone()).unwrap_or_default(),
                 ..Default::default()
             };
-            let em = make_event_message(event_types::UPDATE_STREAMING_STATISTICS, &wire_payload);
-            let _ = self.sender.try_send_ctrl(ch, Bytes::from(em.encode_to_vec()))?;
+            let wire = encode_event_message_into(
+                &mut self.tx_slab,
+                event_types::UPDATE_STREAMING_STATISTICS,
+                &wire_payload,
+            );
+            let _ = self.sender.try_send_ctrl(ch, wire)?;
             self.modern_panel_wire_sent_at = Some(now);
         }
         Ok(())
