@@ -62,6 +62,31 @@ fn choose_vpl_slot_skips_protected_slot() {
 }
 
 #[test]
+fn bitrate_gate_debounces_only_after_reinit_fallback() {
+    use super::pipeline::VplBitrateGate;
+    use std::time::Duration;
+
+    let t0 = Instant::now();
+    let mut gate = VplBitrateGate::new(20_000);
+    // Live Reset path: every change applies immediately.
+    assert!(gate.should_apply(21_000, t0));
+    gate.record_applied(21_000, false, t0);
+    assert!(gate.should_apply(21_500, t0 + Duration::from_millis(250)));
+
+    // Once Close+Init fallback triggers, debounce requires >=25% delta AND >=2.5s cooldown.
+    gate.record_applied(20_000, true, t0);
+    // Small delta after cooldown -> blocked.
+    assert!(!gate.should_apply(24_000, t0 + Duration::from_secs(5)));
+    // Large delta before cooldown -> blocked.
+    assert!(!gate.should_apply(14_000, t0 + Duration::from_millis(2499)));
+    // Large delta at cooldown -> allowed.
+    assert!(gate.should_apply(15_000, t0 + Duration::from_millis(2500)));
+    assert!(gate.should_apply(25_000, t0 + Duration::from_millis(2500)));
+    gate.record_applied(25_000, true, t0 + Duration::from_millis(2500));
+    assert!(!gate.should_apply(10_000, t0 + Duration::from_millis(3000)));
+}
+
+#[test]
 #[ignore = "requires an Intel GPU with oneVPL runtime (libvpl.so.2)"]
 fn live_native_vpl_vr_dmabuf_stereo() {
     use super::super::gbm::{DRM_FORMAT_ABGR8888, DRM_FORMAT_MOD_LINEAR, GbmDevice};

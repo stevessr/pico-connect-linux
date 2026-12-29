@@ -97,6 +97,47 @@ impl SlotTokens {
     }
 }
 
+/// Debounces ABR updates once libmfx-gen falls back from live `Reset` to
+/// `Close + Init` (e.g. HEVC returning `-14`), avoiding stalls every 250 ms.
+pub(super) struct VplBitrateGate {
+    reinit_required: bool,
+    last_applied_kbps: u32,
+    last_reinit_at: Option<Instant>,
+}
+
+impl VplBitrateGate {
+    pub(super) const MIN_DELTA_PCT: u64 = 25;
+    pub(super) const COOLDOWN: Duration = Duration::from_millis(2500);
+
+    pub(super) fn new(initial_kbps: u32) -> Self {
+        Self {
+            reinit_required: false,
+            last_applied_kbps: initial_kbps,
+            last_reinit_at: None,
+        }
+    }
+
+    pub(super) fn should_apply(&self, next_kbps: u32, now: Instant) -> bool {
+        if !self.reinit_required || self.last_applied_kbps == 0 {
+            return true;
+        }
+        let delta_ok = u64::from(next_kbps.abs_diff(self.last_applied_kbps)) * 100
+            >= u64::from(self.last_applied_kbps) * Self::MIN_DELTA_PCT;
+        let cooldown_ok = self
+            .last_reinit_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= Self::COOLDOWN);
+        delta_ok && cooldown_ok
+    }
+
+    pub(super) fn record_applied(&mut self, kbps: u32, used_reinit: bool, now: Instant) {
+        self.last_applied_kbps = kbps;
+        if used_reinit {
+            self.reinit_required = true;
+            self.last_reinit_at = Some(now);
+        }
+    }
+}
+
 /// Selects the next VPP input slot while guarding against evicting a slot
 /// still held by the other deferred PipeWire buffer.
 pub(super) fn choose_vpl_slot(next_slot: &mut usize, protected: Option<usize>) -> usize {
@@ -408,11 +449,13 @@ pub(in crate::desktop) fn run_pipewire(
         "native PipeWire DMA-BUF -> Intel oneVPL active"
     );
     let mut abr = DesktopAbrState::new(kbps);
+    let mut bitrate_gate = VplBitrateGate::new(kbps);
     let node_label = format!("pw-{}", pw.node_id);
     let mut bound = DmabufSlotCache::<VPL_SLOTS>::new();
     let mut next_slot = 0usize;
     let mut held_pw = [false; 2];
-    let mut held_vpl_slot: [Option<usize>; 2] = [None; 2];
+    let mut held_vpl_slot: [Option<(usize, Option<usize>)>; 2] = [None; 2];
+    let mut bs_in_flight = [false; 2];
     let mut next_pw_slot = 0usize;
     let mut frame = PwFrame::empty();
     let mut damage = crate::desktop::desktop_adaptation::DamageTracker::default();
@@ -426,7 +469,11 @@ pub(in crate::desktop) fn run_pipewire(
     let apply_done = |done: VplDone,
                       started: &mut bool,
                       need_idr: &mut bool,
-                      last_encode: &mut Instant| {
+                      last_encode: &mut Instant,
+                      bs_in_flight: &mut [bool; 2]| {
+        if done.bs_slot < bs_in_flight.len() {
+            bs_in_flight[done.bs_slot] = false;
+        }
         if done.produced {
             if done.accepted {
                 *started = true;
@@ -442,7 +489,7 @@ pub(in crate::desktop) fn run_pipewire(
         while !*stop.borrow() && stop.has_changed().is_ok() {
             while collector.in_flight() > 0 {
                 if let Some(done) = collector.poll()? {
-                    apply_done(done, &mut started, &mut need_idr, &mut last_encode);
+                    apply_done(done, &mut started, &mut need_idr, &mut last_encode, &mut bs_in_flight);
                     if done.stopped {
                         return Ok(());
                     }
@@ -453,11 +500,11 @@ pub(in crate::desktop) fn run_pipewire(
             let ch = channel.load(Ordering::Acquire);
             if ch == 0 && sender.benchmark_origin.is_none() {
                 collector.drain(|done| {
-                    apply_done(done, &mut started, &mut need_idr, &mut last_encode);
+                    apply_done(done, &mut started, &mut need_idr, &mut last_encode, &mut bs_in_flight);
                 })?;
                 for pw_s in 0..2 {
-                    if let Some(old) = held_vpl_slot[pw_s].take() {
-                        encoder.sync_slot(old)?;
+                    if let Some((old_slot, _)) = held_vpl_slot[pw_s].take() {
+                        encoder.sync_slot(old_slot)?;
                     }
                     if held_pw[pw_s] {
                         unsafe { pico_pw_release_slot(cap.0, pw_s as i32) };
@@ -484,11 +531,22 @@ pub(in crate::desktop) fn run_pipewire(
             let (next_kbps, changed, congested) =
                 abr.poll(&sender, "vpl", &node_label, ch, &mut need_idr);
             if changed {
-                collector.drain(|done| {
-                    apply_done(done, &mut started, &mut need_idr, &mut last_encode);
-                })?;
-                if let Err(err) = encoder.set_bitrate(next_kbps) {
-                    warn!(%err, next_kbps, "oneVPL PipeWire bitrate update failed");
+                let now = Instant::now();
+                if bitrate_gate.should_apply(next_kbps, now) {
+                    collector.drain(|done| {
+                        apply_done(done, &mut started, &mut need_idr, &mut last_encode, &mut bs_in_flight);
+                    })?;
+                    match encoder.set_bitrate(next_kbps) {
+                        Ok(used_reinit) => {
+                            bitrate_gate.record_applied(next_kbps, used_reinit, now);
+                            if used_reinit {
+                                need_idr = true;
+                            }
+                        }
+                        Err(err) => {
+                            warn!(%err, next_kbps, "oneVPL PipeWire bitrate update failed");
+                        }
+                    }
                 }
             }
             if congested && collector.in_flight() == 0 {
@@ -497,15 +555,33 @@ pub(in crate::desktop) fn run_pipewire(
             }
             let use_deferred = unsafe { pico_pw_pool_buffers(cap.0) } >= 3;
             if !use_deferred && held_pw[1] {
-                if let Some(old) = held_vpl_slot[1].take() {
-                    encoder.sync_slot(old)?;
+                if let Some((old_slot, old_bs)) = held_vpl_slot[1].take() {
+                    if let Some(bs) = old_bs {
+                        while bs_in_flight[bs] {
+                            let done = collector.wait()?;
+                            apply_done(done, &mut started, &mut need_idr, &mut last_encode, &mut bs_in_flight);
+                            if done.stopped {
+                                return Ok(());
+                            }
+                        }
+                    }
+                    encoder.sync_slot(old_slot)?;
                 }
                 unsafe { pico_pw_release_slot(cap.0, 1) };
                 held_pw[1] = false;
             }
             let pw_slot = if use_deferred { next_pw_slot } else { 0 };
-            if let Some(old) = held_vpl_slot[pw_slot].take() {
-                encoder.sync_slot(old)?;
+            if let Some((old_slot, old_bs)) = held_vpl_slot[pw_slot].take() {
+                if let Some(bs) = old_bs {
+                    while bs_in_flight[bs] {
+                        let done = collector.wait()?;
+                        apply_done(done, &mut started, &mut need_idr, &mut last_encode, &mut bs_in_flight);
+                        if done.stopped {
+                            return Ok(());
+                        }
+                    }
+                }
+                encoder.sync_slot(old_slot)?;
             }
             held_pw[pw_slot] = false;
             let timeout_ms = if collector.in_flight() > 0 { 0 } else { 15 };
@@ -526,7 +602,7 @@ pub(in crate::desktop) fn run_pipewire(
                 }
                 let key = DmabufPlaneKey::from_frame(&frame)?;
                 let protected = if use_deferred {
-                    held_vpl_slot[1 - pw_slot]
+                    held_vpl_slot[1 - pw_slot].map(|(s, _)| s)
                 } else {
                     None
                 };
@@ -565,7 +641,7 @@ pub(in crate::desktop) fn run_pipewire(
                 };
                 if !collector.has_free() {
                     let done = collector.wait()?;
-                    apply_done(done, &mut started, &mut need_idr, &mut last_encode);
+                    apply_done(done, &mut started, &mut need_idr, &mut last_encode, &mut bs_in_flight);
                     if done.stopped {
                         return Ok(());
                     }
@@ -585,23 +661,26 @@ pub(in crate::desktop) fn run_pipewire(
                     anyhow::bail!("{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
                 }
                 let vpl_surf = VplSurface(surf);
-                // CRITICAL: sync VPP completion BEFORE submit_slot so we wait only ~0.3 ms
-                // instead of blocking on VCS encode or racing MFXVideoCORE_SyncOperation.
-                let sync_res = encoder.sync_slot(slot);
                 if !use_deferred {
+                    // Non-deferred 2-buffer pool must sync VPP before releasing PipeWire buffer.
+                    let sync_res = encoder.sync_slot(slot);
                     unsafe { pico_pw_release_slot(cap.0, 0) };
                     held_pw[0] = false;
                     held_vpl_slot[0] = None;
-                } else {
-                    held_vpl_slot[pw_slot] = Some(slot);
+                    if let Err(err) = sync_res {
+                        collector.release_unused_slot(bs_slot);
+                        return Err(err);
+                    }
                 }
-                if let Err(err) = sync_res {
-                    collector.release_unused_slot(bs_slot);
-                    return Err(err);
-                }
+                // On deferred 3+-buffer pools, skip pre-submit sync_slot so i915/xe
+                // implicit GEM sync orders VPP -> VCS on GPU with zero CPU wait.
                 let idr = need_idr;
                 match encoder.submit_slot(bs_slot, Some(vpl_surf), idr) {
                     Ok(true) => {
+                        if use_deferred {
+                            held_vpl_slot[pw_slot] = Some((slot, Some(bs_slot)));
+                            bs_in_flight[bs_slot] = true;
+                        }
                         collector.submit(VplJob {
                             bs_slot,
                             channel: ch,
@@ -611,9 +690,21 @@ pub(in crate::desktop) fn run_pipewire(
                     }
                     Ok(false) => {
                         collector.release_unused_slot(bs_slot);
+                        if use_deferred {
+                            let _ = encoder.sync_slot(slot);
+                            unsafe { pico_pw_release_slot(cap.0, pw_slot as i32) };
+                            held_pw[pw_slot] = false;
+                            held_vpl_slot[pw_slot] = None;
+                        }
                     }
                     Err(err) => {
                         collector.release_unused_slot(bs_slot);
+                        if use_deferred {
+                            let _ = encoder.sync_slot(slot);
+                            unsafe { pico_pw_release_slot(cap.0, pw_slot as i32) };
+                            held_pw[pw_slot] = false;
+                            held_vpl_slot[pw_slot] = None;
+                        }
                         return Err(err);
                     }
                 }
@@ -622,14 +713,14 @@ pub(in crate::desktop) fn run_pipewire(
                 }
             } else if collector.in_flight() > 0 {
                 let done = collector.wait()?;
-                apply_done(done, &mut started, &mut need_idr, &mut last_encode);
+                apply_done(done, &mut started, &mut need_idr, &mut last_encode, &mut bs_in_flight);
                 if done.stopped {
                     return Ok(());
                 }
             } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
                 if !collector.has_free() {
                     let done = collector.wait()?;
-                    apply_done(done, &mut started, &mut need_idr, &mut last_encode);
+                    apply_done(done, &mut started, &mut need_idr, &mut last_encode, &mut bs_in_flight);
                     if done.stopped {
                         return Ok(());
                     }
@@ -641,6 +732,7 @@ pub(in crate::desktop) fn run_pipewire(
                 let idr = need_idr;
                 match encoder.submit_slot(bs_slot, None, idr) {
                     Ok(true) => {
+                        bs_in_flight[bs_slot] = true;
                         collector.submit(VplJob {
                             bs_slot,
                             channel: ch,
@@ -661,12 +753,12 @@ pub(in crate::desktop) fn run_pipewire(
         Ok(())
     })();
     let drain_res = collector.drain(|done| {
-        apply_done(done, &mut started, &mut need_idr, &mut last_encode);
+        apply_done(done, &mut started, &mut need_idr, &mut last_encode, &mut bs_in_flight);
     });
     *index = collector.finish();
     for pw_s in 0..2 {
-        if let Some(old) = held_vpl_slot[pw_s].take() {
-            let _ = encoder.sync_slot(old);
+        if let Some((old_slot, _)) = held_vpl_slot[pw_s].take() {
+            let _ = encoder.sync_slot(old_slot);
         }
         if held_pw[pw_s] {
             unsafe { pico_pw_release_slot(cap.0, pw_s as i32) };
@@ -817,6 +909,7 @@ fn stream(
         Duration::from_secs(1)
     };
     let mut abr = DesktopAbrState::new(kbps);
+    let mut bitrate_gate = VplBitrateGate::new(kbps);
     let mut need_idr = true;
     let mut started = false;
     let mut last_channel = 0u8;
@@ -877,11 +970,22 @@ fn stream(
             let (next_kbps, changed, congested) =
                 abr.poll(sender, "vpl", output, ch, &mut need_idr);
             if changed {
-                collector.drain(|done| {
-                    apply_done(done, &mut started, &mut need_idr, &mut last_encode);
-                })?;
-                if let Err(err) = encoder.set_bitrate(next_kbps) {
-                    warn!(%output, %err, next_kbps, "oneVPL bitrate update failed");
+                let now = Instant::now();
+                if bitrate_gate.should_apply(next_kbps, now) {
+                    collector.drain(|done| {
+                        apply_done(done, &mut started, &mut need_idr, &mut last_encode);
+                    })?;
+                    match encoder.set_bitrate(next_kbps) {
+                        Ok(used_reinit) => {
+                            bitrate_gate.record_applied(next_kbps, used_reinit, now);
+                            if used_reinit {
+                                need_idr = true;
+                            }
+                        }
+                        Err(err) => {
+                            warn!(%output, %err, next_kbps, "oneVPL bitrate update failed");
+                        }
+                    }
                 }
             }
             if congested && collector.in_flight() == 0 {

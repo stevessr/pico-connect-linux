@@ -193,6 +193,10 @@ int pico_vpl_direct_nv12_used(const PicoVpl *s) {
     return s ? s->direct_nv12_used : 0;
 }
 
+int pico_vpl_slot_is_direct_nv12(const PicoVpl *s, int slot) {
+    return (s && slot >= 0 && slot < PICO_VPL_SLOTS && s->slot_is_nv12[slot] && s->direct_nv12_used) ? 1 : 0;
+}
+
 int pico_vpl_intra_refresh_active(const PicoVpl *s) {
     return s ? s->intra_refresh_active : 0;
 }

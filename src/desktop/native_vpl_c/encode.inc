@@ -26,7 +26,7 @@ int pico_vpl_set_bitrate(PicoVpl *s, int kbps, char *error) {
         return -1;
     }
     s->enc_open = 1;
-    return 0;
+    return 1;
 fail:
     return -1;
 }

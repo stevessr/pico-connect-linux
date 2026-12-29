@@ -96,6 +96,7 @@ unsafe extern "C" {
     ) -> i32;
     fn pico_vpl_vpp(s: *mut c_void, slot: i32, error: *mut c_char) -> *mut c_void;
     fn pico_vpl_direct_nv12_used(s: *const c_void) -> i32;
+    fn pico_vpl_slot_is_direct_nv12(s: *const c_void, slot: i32) -> i32;
     fn pico_vpl_intra_refresh_active(s: *const c_void) -> i32;
     fn pico_vpl_surface_free(surface: *mut c_void);
     fn pico_vpl_inflight(s: *const c_void) -> i32;
@@ -248,16 +249,16 @@ impl Encoder {
         unsafe { pico_vpl_intra_refresh_active(self.raw) != 0 }
     }
 
-    fn set_bitrate(&mut self, kbps: u32) -> Result<()> {
+    fn set_bitrate(&mut self, kbps: u32) -> Result<bool> {
         ensure!((500..=1_000_000).contains(&kbps), "invalid VPL bitrate");
         let mut error = [0; 256];
         let rc = unsafe { pico_vpl_set_bitrate(self.raw, kbps as i32, error.as_mut_ptr()) };
         ensure!(
-            rc == 0,
+            rc >= 0,
             "{}",
             unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
         );
-        Ok(())
+        Ok(rc == 1)
     }
 
     fn sync_slot(&mut self, slot: usize) -> Result<()> {
@@ -453,7 +454,7 @@ impl VrVpl {
     }
 
     pub(crate) fn set_bitrate(&mut self, kbps: u32) -> Result<()> {
-        self.0.set_bitrate(kbps)
+        self.0.set_bitrate(kbps).map(|_| ())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -556,7 +557,17 @@ impl VrVpl {
             unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
         );
         let surface = VplSurface(raw_surface);
-        // Submit immediately so VCS encode overlaps with VPP completion/fence wait.
+        let direct_nv12 =
+            unsafe { pico_vpl_slot_is_direct_nv12(self.0.raw, slot as i32) != 0 };
+        let mut on_vpp_done = Some(on_vpp_done);
+        if !direct_nv12 {
+            // RGB VPP path: sync VPP completion (~0.3 ms) and release the shared
+            // DMA-BUF slot BEFORE submitting to VCS encode (2-5 ms).
+            self.0.sync_slot(slot)?;
+            if let Some(cb) = on_vpp_done.take() {
+                cb();
+            }
+        }
         let rc = unsafe {
             pico_vpl_submit(
                 self.0.raw,
@@ -565,8 +576,17 @@ impl VrVpl {
                 error.as_mut_ptr(),
             )
         };
-        let sync_res = self.0.sync_slot(slot);
-        on_vpp_done();
+        let sync_res = if direct_nv12 {
+            // Direct NV12 path has no VPP copy; keep the input DMA-BUF locked
+            // until VCS finishes reading/encoding it.
+            let res = self.0.sync_slot(slot);
+            if let Some(cb) = on_vpp_done.take() {
+                cb();
+            }
+            res
+        } else {
+            Ok(())
+        };
         ensure!(
             rc >= 0,
             "{}",
