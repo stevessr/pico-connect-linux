@@ -15,6 +15,7 @@
 
 #pragma once
 
+#include "descriptor_cache.h"
 #include "dp_shaders_spv.h"
 #include "dp_kms.h"
 
@@ -117,13 +118,19 @@ struct DpPackPush {
     float gaze[2];         // normalized 0..1
     int32_t dp_mode;       // 1, 2, or 3
     int32_t rotation;      // 0=90CW, 1=90CCW, 2=0, 3=180
-    int32_t encode_srgb;   // 1 = apply Linear->sRGB OETF for UNORM swapchain
+    int32_t encode_srgb;   // 1 = linear->sRGB (UNORM target), 0 = pass-through, -1 = sRGB->linear (UNORM eye into SRGB target)
 };
 static_assert(sizeof(DpPackPush) == 36, "DpPackPush must be 36 bytes");
 
 inline bool IsSrgbVkFormat(VkFormat f) {
     return f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_SRGB ||
            f == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
+}
+
+inline VkFormat SrgbVariantVkFormat(VkFormat f) {
+    if (f == VK_FORMAT_B8G8R8A8_UNORM) return VK_FORMAT_B8G8R8A8_SRGB;
+    if (f == VK_FORMAT_R8G8B8A8_UNORM) return VK_FORMAT_R8G8B8A8_SRGB;
+    return f;
 }
 
 inline uint32_t Popcount32(uint32_t x) {

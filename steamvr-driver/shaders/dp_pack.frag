@@ -117,10 +117,20 @@ void main() {
     }
 
     vec3 rgb = rgba.rgb;
-    if (pc.encode_srgb != 0) {
-        vec3 lo = rgb * 12.92;
-        vec3 hi = 1.055 * pow(rgb, vec3(1.0 / 2.4)) - 0.055;
-        rgb = mix(lo, hi, step(vec3(0.0031308), rgb));
+    if (pc.encode_srgb > 0) {
+        rgb = clamp(rgb, vec3(0.0), vec3(1.0));
+        vec3 s1 = sqrt(rgb);
+        vec3 s2 = sqrt(s1);
+        vec3 s3 = sqrt(s2);
+        // Max float error < 1.9e-4 on [0.0031308, 1]; 0-ULP roundtrip on all 256 8-bit sRGB codes.
+        vec3 hi = 0.006262084 - 0.016626239 * rgb + 0.63305794 * s1 + 0.738502321 * s2 - 0.361215284 * s3;
+        rgb = mix(rgb * 12.92, hi, step(vec3(0.0031308), rgb));
+    } else if (pc.encode_srgb < 0) {
+        // UNORM SteamVR eye/overlay sampled into an SRGB render target: decode to linear
+        // so hardware sRGB encoding on write does not apply gamma twice.
+        vec3 lo = rgb / 12.92;
+        vec3 hi = pow((rgb + 0.055) / 1.055, vec3(2.4));
+        rgb = mix(lo, hi, step(vec3(0.04045), rgb));
     }
     out_color = vec4(rgb, rgba.a);
 }

@@ -112,8 +112,14 @@ inline void LinuxDpDirectOutput::Shutdown() {
         meta_layout_ = VK_NULL_HANDLE;
         if (desc_pool_ && pfn_destroy_desc_pool_) pfn_destroy_desc_pool_(device_, desc_pool_, nullptr);
         desc_pool_ = VK_NULL_HANDLE;
-        std::memset(pack_desc_views_l_, 0, sizeof(pack_desc_views_l_));
-        std::memset(pack_desc_views_r_, 0, sizeof(pack_desc_views_r_));
+        std::memset(pack_desc_l_, 0, sizeof(pack_desc_l_));
+        std::memset(pack_desc_r_, 0, sizeof(pack_desc_r_));
+        for (uint32_t s = 0; s < kMaxKmsBufs; ++s) {
+            for (uint32_t l = 0; l < kMaxDpLayers; ++l) {
+                pack_desc_cache_l_[s][l].ResetAll();
+                pack_desc_cache_r_[s][l].ResetAll();
+            }
+        }
         if (pack_dsl_ && pfn_destroy_dsl_) pfn_destroy_dsl_(device_, pack_dsl_, nullptr);
         if (meta_dsl_ && pfn_destroy_dsl_) pfn_destroy_dsl_(device_, meta_dsl_, nullptr);
         pack_dsl_ = VK_NULL_HANDLE;

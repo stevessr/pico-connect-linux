@@ -190,6 +190,7 @@ inline bool LinuxDpDirectOutput::InitOutput() {
         }
     }
     swap_fmt_ = chosen_fmt.format;
+    render_fmt_ = swap_fmt_;
     swap_w_ = (caps.currentExtent.width != UINT32_MAX) ? caps.currentExtent.width : best_w;
     swap_h_ = (caps.currentExtent.height != UINT32_MAX) ? caps.currentExtent.height : best_h;
 
@@ -294,6 +295,7 @@ inline std::vector<uint64_t> LinuxDpDirectOutput::VkRenderableModifiers(VkFormat
 inline bool LinuxDpDirectOutput::CreateKmsLinearBuffer(VkFormat fmt, uint32_t fourcc, KmsBuf& kb) {
     VkImageCreateInfo ici{};
     ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
     ici.imageType = VK_IMAGE_TYPE_2D;
     ici.format = fmt;
     ici.extent = {swap_w_, swap_h_, 1};
@@ -465,7 +467,7 @@ inline bool LinuxDpDirectOutput::CreateKmsBuffer(VkFormat fmt, uint32_t fourcc, 
 inline bool LinuxDpDirectOutput::InitRenderResources(uint32_t sc_cnt, VkImageLayout final_layout) {
     // RenderPass with explicit incoming & outgoing external dependencies
     VkAttachmentDescription att{};
-    att.format = swap_fmt_;
+    att.format = render_fmt_;
     att.samples = VK_SAMPLE_COUNT_1_BIT;
     att.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
@@ -491,9 +493,14 @@ inline bool LinuxDpDirectOutput::InitRenderResources(uint32_t sc_cnt, VkImageLay
     deps[1].srcSubpass = 0;
     deps[1].dstSubpass = VK_SUBPASS_EXTERNAL;
     deps[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-    deps[1].dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
     deps[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-    deps[1].dstAccessMask = 0;
+    if (final_layout == VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL) {
+        deps[1].dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        deps[1].dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    } else {
+        deps[1].dstStageMask = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+        deps[1].dstAccessMask = 0;
+    }
 
     VkRenderPassCreateInfo rpci{};
     rpci.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
@@ -512,7 +519,7 @@ inline bool LinuxDpDirectOutput::InitRenderResources(uint32_t sc_cnt, VkImageLay
         ivci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
         ivci.image = swap_images_[i];
         ivci.viewType = VK_IMAGE_VIEW_TYPE_2D;
-        ivci.format = swap_fmt_;
+        ivci.format = render_fmt_;
         ivci.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         if (pfn_create_img_view_(device_, &ivci, nullptr, &swap_views_[i]) != VK_SUCCESS) {
             return false;
@@ -575,9 +582,10 @@ inline bool LinuxDpDirectOutput::InitRenderResources(uint32_t sc_cnt, VkImageLay
         VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, nullptr, 0, 1, &b_meta};
     if (pfn_create_dsl_(device_, &dsl_meta, nullptr, &meta_dsl_) != VK_SUCCESS) return false;
 
-    constexpr uint32_t kSetsPerSlot = kMaxDpLayers * 2u + 2u;
+    constexpr uint32_t kPackSetsPerSlot = kMaxDpLayers * 2u * static_cast<uint32_t>(kDpDescPoolEntries);
+    constexpr uint32_t kSetsPerSlot = kPackSetsPerSlot + 2u;
     VkDescriptorPoolSize psizes[2] = {
-        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kMaxDpLayers * 2u * kMaxKmsBufs},
+        {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, kPackSetsPerSlot * kMaxKmsBufs},
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2u * kMaxKmsBufs},
     };
     VkDescriptorPoolCreateInfo dpci{
@@ -588,20 +596,23 @@ inline bool LinuxDpDirectOutput::InitRenderResources(uint32_t sc_cnt, VkImageLay
     for (uint32_t slot = 0; slot < kMaxKmsBufs; ++slot) {
         VkDescriptorSetLayout layouts_all[kSetsPerSlot]{};
         VkDescriptorSet sets_all[kSetsPerSlot]{};
-        for (uint32_t i = 0; i < kMaxDpLayers * 2u; ++i) layouts_all[i] = pack_dsl_;
-        layouts_all[kMaxDpLayers * 2u] = meta_dsl_;
-        layouts_all[kMaxDpLayers * 2u + 1u] = meta_dsl_;
+        for (uint32_t i = 0; i < kPackSetsPerSlot; ++i) layouts_all[i] = pack_dsl_;
+        layouts_all[kPackSetsPerSlot] = meta_dsl_;
+        layouts_all[kPackSetsPerSlot + 1u] = meta_dsl_;
         VkDescriptorSetAllocateInfo dsai{
             VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr, desc_pool_, kSetsPerSlot, layouts_all};
         if (pfn_alloc_desc_(device_, &dsai, sets_all) != VK_SUCCESS) return false;
+        uint32_t cursor = 0;
         for (uint32_t li = 0; li < kMaxDpLayers; ++li) {
-            pack_desc_l_[slot][li] = sets_all[li * 2u];
-            pack_desc_r_[slot][li] = sets_all[li * 2u + 1u];
-            pack_desc_views_l_[slot][li] = VK_NULL_HANDLE;
-            pack_desc_views_r_[slot][li] = VK_NULL_HANDLE;
+            for (size_t ei = 0; ei < kDpDescPoolEntries; ++ei) {
+                pack_desc_l_[slot][li][ei] = sets_all[cursor++];
+                pack_desc_r_[slot][li][ei] = sets_all[cursor++];
+            }
+            pack_desc_cache_l_[slot][li].ResetAll();
+            pack_desc_cache_r_[slot][li].ResetAll();
         }
-        meta_desc_top_[slot] = sets_all[kMaxDpLayers * 2u];
-        meta_desc_bot_[slot] = sets_all[kMaxDpLayers * 2u + 1u];
+        meta_desc_top_[slot] = sets_all[kPackSetsPerSlot];
+        meta_desc_bot_[slot] = sets_all[kPackSetsPerSlot + 1u];
 
         // Bind this slot's static UBO ranges to its top & bottom metadata descriptor sets
         const VkDeviceSize base = kUboSlotStride * 2u * slot;

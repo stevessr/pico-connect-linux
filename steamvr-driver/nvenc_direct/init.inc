@@ -521,12 +521,10 @@ inline bool DirectStereoNvenc::InitEyeSession(
         enc_cfg.encodeCodecConfig.av1Config.inputPixelBitDepthMinus8 = desktop_10bit_ ? 2 : 0;
         enc_cfg.encodeCodecConfig.av1Config.pixelBitDepthMinus8 = desktop_10bit_ ? 2 : 0;
         enc_cfg.encodeCodecConfig.av1Config.enableBitstreamPadding = 0;
-        if (desktop_pitch_) {
-            enc_cfg.encodeCodecConfig.av1Config.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-            enc_cfg.encodeCodecConfig.av1Config.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
-            enc_cfg.encodeCodecConfig.av1Config.matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS_BT709;
-            enc_cfg.encodeCodecConfig.av1Config.colorRange = desktop_limited_ ? 0 : 1;
-        }
+        enc_cfg.encodeCodecConfig.av1Config.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+        enc_cfg.encodeCodecConfig.av1Config.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+        enc_cfg.encodeCodecConfig.av1Config.matrixCoefficients = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+        enc_cfg.encodeCodecConfig.av1Config.colorRange = desktop_limited_ ? 0 : 1;
     }
 
     NV_ENC_INITIALIZE_PARAMS init_params{};

@@ -134,7 +134,7 @@ bool LinuxDirectModeVulkan::ProcessEncodeJobLocked(const EncodeJob& job, int64_t
     bool want_fused = perf_options_.fused &&
         !fused_failed_ && fused_now >= fused_retry_after_ && can_aadt &&
         layer_count_supported &&
-        (cur_enc_codec == 1 || cur_enc_codec == 2) && fused_layout &&
+        (cur_enc_codec >= 1 && cur_enc_codec <= 3) && fused_layout &&
         EnsureFusedNv12PipelineLocked();
     if (want_fused) {
         for (uint32_t li=0;li<resolved_cnt;++li) {

@@ -162,6 +162,21 @@ inline bool LinuxDpDirectOutput::InitOutputKms(bool* lease_missing) {
         }
         if (!ok) return false;
         swap_fmt_ = c.vk;
+        render_fmt_ = swap_fmt_;
+        if (kms_linear_copy_ && pfn_get_fmt_props2_) {
+            const VkFormat srgb_fmt = SrgbVariantVkFormat(swap_fmt_);
+            if (srgb_fmt != swap_fmt_) {
+                VkFormatProperties2 fp2{};
+                fp2.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+                pfn_get_fmt_props2_(phys_, srgb_fmt, &fp2);
+                const VkFormatFeatureFlags need =
+                    VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+                    VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+                if ((fp2.formatProperties.optimalTilingFeatures & need) == need) {
+                    render_fmt_ = srgb_fmt;
+                }
+            }
+        }
         built = true;
         break;
     }
@@ -171,7 +186,9 @@ inline bool LinuxDpDirectOutput::InitOutputKms(bool* lease_missing) {
     }
     swap_images_.clear();
     for (const auto& kb : kms_bufs_) swap_images_.push_back(kb.img);
-    if (!InitRenderResources(static_cast<uint32_t>(kms_bufs_.size()), VK_IMAGE_LAYOUT_GENERAL)) {
+    if (!InitRenderResources(
+            static_cast<uint32_t>(kms_bufs_.size()),
+            kms_linear_copy_ ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL)) {
         return false;
     }
     kms_.StartEventThread();
@@ -191,9 +208,9 @@ inline bool LinuxDpDirectOutput::InitOutputKms(bool* lease_missing) {
     vblank_closing_.store(false, std::memory_order_release);
     first_present_done_.store(false, std::memory_order_release);
     vblank_enabled_.store(true, std::memory_order_release);
-    DpLog("[pico_dp] InitOutput: KMS scanout ready %ux%u @ %u mHz fmt=%d buffers=%zu foreign_qf=%d linear_copy=%d\n",
-          swap_w_, swap_h_, kms_.RefreshMhz(), static_cast<int>(swap_fmt_), kms_bufs_.size(),
-          kms_foreign_ ? 1 : 0, kms_linear_copy_ ? 1 : 0);
+    DpLog("[pico_dp] InitOutput: KMS scanout ready %ux%u @ %u mHz fmt=%d render_fmt=%d buffers=%zu foreign_qf=%d linear_copy=%d\n",
+          swap_w_, swap_h_, kms_.RefreshMhz(), static_cast<int>(swap_fmt_), static_cast<int>(render_fmt_),
+          kms_bufs_.size(), kms_foreign_ ? 1 : 0, kms_linear_copy_ ? 1 : 0);
     return true;
 }
 

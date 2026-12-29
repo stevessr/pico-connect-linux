@@ -143,33 +143,38 @@ inline bool LinuxDpDirectOutput::PresentDirect(
     // Descriptor/UBO slot: per buffer when frames overlap on the GPU, else slot 0.
     const uint32_t ds = async ? img_idx : 0u;
 
-    // Update Left & Right eye sampler descriptors only when the bound image view changed.
+    // Acquire cached descriptor sets via per-slot/layer LRU so rotating SteamVR eye
+    // swapchains hit cache with zero vkUpdateDescriptorSets calls in steady state.
+    VkDescriptorSet bound_l[kMaxDpLayers]{};
+    VkDescriptorSet bound_r[kMaxDpLayers]{};
     VkDescriptorImageInfo dis[kMaxDpLayers * 2]{};
     VkWriteDescriptorSet writes[kMaxDpLayers * 2]{};
     uint32_t write_count = 0;
     for (uint32_t li = 0; li < nlayers; ++li) {
-        if (pack_desc_views_l_[ds][li] != left_views[li]) {
+        const auto res_l = pack_desc_cache_l_[ds][li].Acquire(left_views[li]);
+        bound_l[li] = pack_desc_l_[ds][li][res_l.index];
+        if (!res_l.hit) {
             dis[write_count] = {sampler_, left_views[li], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             auto& w = writes[write_count];
             w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            w.dstSet = pack_desc_l_[ds][li];
+            w.dstSet = bound_l[li];
             w.dstBinding = 0;
             w.descriptorCount = 1;
             w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             w.pImageInfo = &dis[write_count];
-            pack_desc_views_l_[ds][li] = left_views[li];
             ++write_count;
         }
-        if (pack_desc_views_r_[ds][li] != right_views[li]) {
+        const auto res_r = pack_desc_cache_r_[ds][li].Acquire(right_views[li]);
+        bound_r[li] = pack_desc_r_[ds][li][res_r.index];
+        if (!res_r.hit) {
             dis[write_count] = {sampler_, right_views[li], VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
             auto& w = writes[write_count];
             w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
-            w.dstSet = pack_desc_r_[ds][li];
+            w.dstSet = bound_r[li];
             w.dstBinding = 0;
             w.descriptorCount = 1;
             w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             w.pImageInfo = &dis[write_count];
-            pack_desc_views_r_[ds][li] = right_views[li];
             ++write_count;
         }
     }
@@ -320,7 +325,14 @@ inline bool LinuxDpDirectOutput::PresentDirect(
         pfn_cmd_set_sc_(cmd_buf, 0, 1, &sc);
     };
 
-    const bool swap_is_srgb = IsSrgbVkFormat(swap_fmt_);
+    const bool swap_is_srgb = IsSrgbVkFormat(render_fmt_);
+    auto calc_encode_srgb = [&](VkFormat eye_fmt) -> int32_t {
+        const bool eye_linear =
+            IsSrgbVkFormat(eye_fmt) || eye_fmt == VK_FORMAT_R16G16B16A16_SFLOAT;
+        if (!swap_is_srgb && eye_linear) return 1;
+        if (swap_is_srgb && !eye_linear) return -1;
+        return 0;
+    };
 
     // Pass 1: Left & Right Eye DP packing (rows y = 2 .. swap_h - 2)
     // Layer 0 writes opaque; Layers 1..N-1 alpha-blend SteamVR overlays/Dashboard on top.
@@ -331,18 +343,8 @@ inline bool LinuxDpDirectOutput::PresentDirect(
         float rb[4]{};
         sanitize_bounds(layers[li].left_bounds, lb);
         sanitize_bounds(layers[li].right_bounds, rb);
-        const int32_t encode_srgb_l =
-            (!swap_is_srgb &&
-             (IsSrgbVkFormat(layers[li].left_fmt) ||
-              layers[li].left_fmt == VK_FORMAT_R16G16B16A16_SFLOAT))
-                ? 1
-                : 0;
-        const int32_t encode_srgb_r =
-            (!swap_is_srgb &&
-             (IsSrgbVkFormat(layers[li].right_fmt) ||
-              layers[li].right_fmt == VK_FORMAT_R16G16B16A16_SFLOAT))
-                ? 1
-                : 0;
+        const int32_t encode_srgb_l = calc_encode_srgb(layers[li].left_fmt);
+        const int32_t encode_srgb_r = calc_encode_srgb(layers[li].right_fmt);
 
         DpPackPush pc_l{
             {lb[0], lb[1], lb[2], lb[3]},
@@ -353,7 +355,7 @@ inline bool LinuxDpDirectOutput::PresentDirect(
         };
         set_vp_sc(0.0f, 2.0f, static_cast<float>(half_w), static_cast<float>(active_h));
         pfn_cmd_bind_desc_(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pack_layout_, 0, 1,
-                           &pack_desc_l_[ds][li], 0, nullptr);
+                           &bound_l[li], 0, nullptr);
         pfn_cmd_push_const_(cmd_buf, pack_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                             sizeof(DpPackPush), &pc_l);
         pfn_cmd_draw_(cmd_buf, 3, 1, 0, 0);
@@ -368,7 +370,7 @@ inline bool LinuxDpDirectOutput::PresentDirect(
         set_vp_sc(static_cast<float>(half_w), 2.0f, static_cast<float>(right_w),
                   static_cast<float>(active_h));
         pfn_cmd_bind_desc_(cmd_buf, VK_PIPELINE_BIND_POINT_GRAPHICS, pack_layout_, 0, 1,
-                           &pack_desc_r_[ds][li], 0, nullptr);
+                           &bound_r[li], 0, nullptr);
         pfn_cmd_push_const_(cmd_buf, pack_layout_, VK_SHADER_STAGE_FRAGMENT_BIT, 0,
                             sizeof(DpPackPush), &pc_r);
         pfn_cmd_draw_(cmd_buf, 3, 1, 0, 0);
@@ -415,16 +417,27 @@ inline bool LinuxDpDirectOutput::PresentDirect(
 
     pfn_cmd_end_rp_(cmd_buf);
 
+    // Release all unique SteamVR shared eye images back to external queue / GENERAL right
+    // after the render pass so they do not wait behind the KMS buffer copy below.
+    VkImageMemoryBarrier to_gen[kMaxDpLayers * 2]{};
+    for (uint32_t i = 0; i < unique_cnt; ++i) {
+        to_gen[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        to_gen[i].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        to_gen[i].dstAccessMask = 0;
+        to_gen[i].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        to_gen[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        to_gen[i].srcQueueFamilyIndex = queue_family_;
+        to_gen[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+        to_gen[i].image = unique_imgs[i];
+        to_gen[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    }
+    pfn_cmd_barrier_(cmd_buf, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr,
+                     unique_cnt, to_gen);
+
     if (kms_mode_ && kms_linear_copy_) {
-        // Render target -> exported pitch-linear scanout buffer, then hand it to the display.
-        kms_bar.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-        kms_bar.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        kms_bar.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
-        kms_bar.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-        kms_bar.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        kms_bar.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        pfn_cmd_barrier_(cmd_buf, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &kms_bar);
+        // The render pass finalLayout (TRANSFER_SRC_OPTIMAL) and deps[1] already transitioned
+        // and synchronized kb.img for the copy into the exported linear scanout buffer.
         const KmsBuf& kb = kms_bufs_[img_idx];
         VkBufferImageCopy reg{};
         reg.bufferOffset = 0;
@@ -456,30 +469,15 @@ inline bool LinuxDpDirectOutput::PresentDirect(
                          VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr, 1, &kms_bar);
     }
 
-    // Release all unique SteamVR shared eye images back to external queue / GENERAL
-    VkImageMemoryBarrier to_gen[kMaxDpLayers * 2]{};
-    for (uint32_t i = 0; i < unique_cnt; ++i) {
-        to_gen[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-        to_gen[i].srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        to_gen[i].dstAccessMask = 0;
-        to_gen[i].oldLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        to_gen[i].newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        to_gen[i].srcQueueFamilyIndex = queue_family_;
-        to_gen[i].dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
-        to_gen[i].image = unique_imgs[i];
-        to_gen[i].subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    }
-    pfn_cmd_barrier_(cmd_buf, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-                     VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0, nullptr,
-                     unique_cnt, to_gen);
-
     pfn_end_cmd_buf_(cmd_buf);
 
     if (async) {
         KmsBuf& kb = kms_bufs_[img_idx];
         VkPipelineStageFlags wstages[kMaxDpLayers * 2]{};
         uint64_t sig_vals[1] = {0};
-        for (uint32_t i = 0; i < wait_cnt; ++i) wstages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        for (uint32_t i = 0; i < wait_cnt && i < kMaxDpLayers * 2; ++i) {
+            wstages[i] = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        }
         VkTimelineSemaphoreSubmitInfo tsi{};
         tsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
         tsi.waitSemaphoreValueCount = wait_cnt;
@@ -523,7 +521,9 @@ inline bool LinuxDpDirectOutput::PresentDirect(
 
     if (kms_mode_) {
         VkPipelineStageFlags wstages[kMaxDpLayers * 2]{};
-        for (uint32_t i = 0; i < wait_cnt && i < kMaxDpLayers * 2; ++i) wstages[i] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        for (uint32_t i = 0; i < wait_cnt && i < kMaxDpLayers * 2; ++i) {
+            wstages[i] = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        }
         VkTimelineSemaphoreSubmitInfo tsi{};
         tsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
         tsi.waitSemaphoreValueCount = wait_cnt;

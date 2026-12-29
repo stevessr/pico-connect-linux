@@ -6,6 +6,7 @@ public:
     static constexpr uint32_t kMaxDpLayers = 8;
     // Per-scanout-buffer descriptor/UBO slots (async KMS present keeps up to this many frames in flight).
     static constexpr uint32_t kMaxKmsBufs = 4;
+    static constexpr size_t kDpDescPoolEntries = 6;
 
     struct DpEyeLayerInput {
         VkImage left_img = VK_NULL_HANDLE;
@@ -159,8 +160,8 @@ public:
             const VkImageView view = it->second;
             for (uint32_t s = 0; s < kMaxKmsBufs; ++s) {
                 for (uint32_t l = 0; l < kMaxDpLayers; ++l) {
-                    if (pack_desc_views_l_[s][l] == view) pack_desc_views_l_[s][l] = VK_NULL_HANDLE;
-                    if (pack_desc_views_r_[s][l] == view) pack_desc_views_r_[s][l] = VK_NULL_HANDLE;
+                    pack_desc_cache_l_[s][l].InvalidateKeys();
+                    pack_desc_cache_r_[s][l].InvalidateKeys();
                 }
             }
             if (device_ && pfn_destroy_img_view_) {
@@ -320,6 +321,7 @@ private:
     VkSurfaceKHR surface_ = VK_NULL_HANDLE;
     VkSwapchainKHR swapchain_ = VK_NULL_HANDLE;
     VkFormat swap_fmt_ = VK_FORMAT_R8G8B8A8_UNORM;
+    VkFormat render_fmt_ = VK_FORMAT_R8G8B8A8_UNORM;
     uint32_t swap_w_ = 0;
     uint32_t swap_h_ = 0;
     std::vector<VkImage> swap_images_;
@@ -335,10 +337,10 @@ private:
     VkDescriptorSetLayout pack_dsl_ = VK_NULL_HANDLE;
     VkDescriptorSetLayout meta_dsl_ = VK_NULL_HANDLE;
     VkDescriptorPool desc_pool_ = VK_NULL_HANDLE;
-    VkDescriptorSet pack_desc_l_[kMaxKmsBufs][kMaxDpLayers]{};
-    VkDescriptorSet pack_desc_r_[kMaxKmsBufs][kMaxDpLayers]{};
-    VkImageView pack_desc_views_l_[kMaxKmsBufs][kMaxDpLayers]{};
-    VkImageView pack_desc_views_r_[kMaxKmsBufs][kMaxDpLayers]{};
+    VkDescriptorSet pack_desc_l_[kMaxKmsBufs][kMaxDpLayers][kDpDescPoolEntries]{};
+    VkDescriptorSet pack_desc_r_[kMaxKmsBufs][kMaxDpLayers][kDpDescPoolEntries]{};
+    pico_nv12::DescriptorLruCache<VkImageView, kDpDescPoolEntries> pack_desc_cache_l_[kMaxKmsBufs][kMaxDpLayers]{};
+    pico_nv12::DescriptorLruCache<VkImageView, kDpDescPoolEntries> pack_desc_cache_r_[kMaxKmsBufs][kMaxDpLayers]{};
     VkDescriptorSet meta_desc_top_[kMaxKmsBufs]{};
     VkDescriptorSet meta_desc_bot_[kMaxKmsBufs]{};
     VkPipelineLayout pack_layout_ = VK_NULL_HANDLE;
