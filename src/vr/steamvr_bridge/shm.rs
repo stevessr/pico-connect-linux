@@ -67,11 +67,27 @@ impl SteamVrShmReader {
         Some((left, right, ts, lg, rg, pose))
     }
 
+    /// Fast check whether the SHM header holds a sequence number we have not yet consumed.
+    pub(in crate::vr) fn has_new_frame(&self) -> bool {
+        let hdr_ptr = self.ptr as *const ShmFrameHeader;
+        let magic = unsafe { std::ptr::read_volatile(&(*hdr_ptr).magic) };
+        if magic != SHM_MAGIC {
+            return false;
+        }
+        let seq = unsafe { (*hdr_ptr).seq.load(Ordering::Acquire) };
+        seq != 0 && seq != self.last_seq
+    }
+
     /// Fully overwrites both caller-owned buffers on a successful seqlock read.
     /// Keeping the Vec length between frames avoids reallocation/zero-fill.
     pub(in crate::vr) fn try_read_stereo_rgba_into(
         &mut self, dst_w: usize, dst_h: usize, left: &mut Vec<u8>, right: &mut Vec<u8>,
     ) -> Option<(i64, [f32; 2], [f32; 2], Option<ShmFramePose>)> {
+        const ODD_SPIN_ITERS: usize = 48;
+        const ODD_YIELD_ITERS: usize = 6;
+        const ODD_SLEEP_ITERS: usize = 20;
+        const ODD_SLEEP_DURATION: Duration = Duration::from_micros(75);
+
         if dst_w == 0 || dst_h == 0 {
             return None;
         }
@@ -82,13 +98,32 @@ impl SteamVrShmReader {
         }
         let hdr = unsafe { &*hdr_ptr };
         for _attempt in 0..8 {
-            let seq1 = hdr.seq.load(Ordering::Acquire);
+            let mut seq1 = hdr.seq.load(Ordering::Acquire);
             if seq1 == 0 || seq1 == self.last_seq {
                 return None;
             }
             if (seq1 & 1) == 1 {
-                std::thread::sleep(Duration::from_micros(500));
-                continue;
+                let mut spins = 0;
+                let mut yields = 0;
+                let mut sleeps = 0;
+                while (seq1 & 1) == 1 {
+                    if spins < ODD_SPIN_ITERS {
+                        std::hint::spin_loop();
+                        spins += 1;
+                    } else if yields < ODD_YIELD_ITERS {
+                        std::thread::yield_now();
+                        yields += 1;
+                    } else if sleeps < ODD_SLEEP_ITERS {
+                        std::thread::sleep(ODD_SLEEP_DURATION);
+                        sleeps += 1;
+                    } else {
+                        return None;
+                    }
+                    seq1 = hdr.seq.load(Ordering::Acquire);
+                    if seq1 == 0 || seq1 == self.last_seq {
+                        return None;
+                    }
+                }
             }
             let version = unsafe { std::ptr::read_volatile(&(*hdr_ptr).version) };
             let src_w = unsafe { std::ptr::read_volatile(&(*hdr_ptr).width) } as usize;
@@ -123,14 +158,41 @@ impl SteamVrShmReader {
             left.resize(row_bytes * dst_h, 0);
             right.resize(row_bytes * dst_h, 0);
 
-            if eye_src_w == dst_w && src_h == dst_h && !is_bgra {
-                for y in 0..dst_h {
-                    let s_off = y * stride;
-                    let d_off = y * row_bytes;
-                    left[d_off..d_off + row_bytes]
-                        .copy_from_slice(&pixels[s_off..s_off + row_bytes]);
-                    right[d_off..d_off + row_bytes]
-                        .copy_from_slice(&pixels[s_off + row_bytes..s_off + row_bytes * 2]);
+            if eye_src_w == dst_w && src_h == dst_h {
+                if !is_bgra {
+                    for y in 0..dst_h {
+                        let s_off = y * stride;
+                        let d_off = y * row_bytes;
+                        left[d_off..d_off + row_bytes]
+                            .copy_from_slice(&pixels[s_off..s_off + row_bytes]);
+                        right[d_off..d_off + row_bytes]
+                            .copy_from_slice(&pixels[s_off + row_bytes..s_off + row_bytes * 2]);
+                    }
+                } else {
+                    for y in 0..dst_h {
+                        let s_off = y * stride;
+                        let d_off = y * row_bytes;
+                        let src_l = &pixels[s_off..s_off + row_bytes];
+                        let src_r = &pixels[s_off + row_bytes..s_off + row_bytes * 2];
+                        for (s, d) in src_l
+                            .chunks_exact(4)
+                            .zip(left[d_off..d_off + row_bytes].chunks_exact_mut(4))
+                        {
+                            d[0] = s[2];
+                            d[1] = s[1];
+                            d[2] = s[0];
+                            d[3] = 255;
+                        }
+                        for (s, d) in src_r
+                            .chunks_exact(4)
+                            .zip(right[d_off..d_off + row_bytes].chunks_exact_mut(4))
+                        {
+                            d[0] = s[2];
+                            d[1] = s[1];
+                            d[2] = s[0];
+                            d[3] = 255;
+                        }
+                    }
                 }
             } else {
                 for dy in 0..dst_h {

@@ -58,16 +58,38 @@ enum Backend {
     Software,
 }
 
-/// At most one free stereo pair per producer; in-flight ownership remains
+/// Bounded pool of reusable stereo eye buffers; in-flight ownership remains
 /// with its encoder/pipe. Contention never blocks capture or a worker.
+/// Oversized buffers are dropped on downscale instead of retaining stale capacity.
+const SHM_POOL_FREE_CAP: usize = 8;
+
 #[derive(Default)]
 pub(super) struct ShmBufferPool {
     free: Mutex<Vec<Vec<u8>>>,
+    max_bytes: std::sync::atomic::AtomicUsize,
 }
 
 impl ShmBufferPool {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn acquire(self: &Arc<Self>) -> ShmEyeBuffer {
         let bytes = self.free.try_lock().ok().and_then(|mut free| free.pop()).unwrap_or_default();
+        ShmEyeBuffer { bytes, pool: Some(Arc::clone(self)) }
+    }
+
+    pub(super) fn acquire_for(self: &Arc<Self>, target_bytes: usize) -> ShmEyeBuffer {
+        let max_keep = target_bytes.saturating_add(target_bytes / 4);
+        let prev = self
+            .max_bytes
+            .swap(target_bytes, std::sync::atomic::Ordering::Relaxed);
+        let bytes = if let Ok(mut free) = self.free.try_lock() {
+            if prev != 0 && target_bytes < prev {
+                free.retain(|b| b.capacity() <= max_keep);
+            }
+            free.pop().filter(|b| target_bytes == 0 || b.capacity() <= max_keep)
+        } else {
+            None
+        }
+        .unwrap_or_default();
         ShmEyeBuffer { bytes, pool: Some(Arc::clone(self)) }
     }
 }
@@ -98,9 +120,17 @@ impl Drop for ShmEyeBuffer {
     fn drop(&mut self) {
         if let Some(pool) = self.pool.as_ref()
             && !self.bytes.is_empty()
-            && let Ok(mut free) = pool.free.try_lock()
-            && free.len() < 2 {
-            free.push(std::mem::take(&mut self.bytes));
+            && self.bytes.capacity() <= self.bytes.len().saturating_mul(2)
+        {
+            let target = pool.max_bytes.load(std::sync::atomic::Ordering::Relaxed);
+            if target != 0 && self.bytes.capacity() > target.saturating_add(target / 4) {
+                return;
+            }
+            if let Ok(mut free) = pool.free.try_lock()
+                && free.len() < SHM_POOL_FREE_CAP
+            {
+                free.push(std::mem::take(&mut self.bytes));
+            }
         }
     }
 }

@@ -35,7 +35,6 @@ mod desktop_adaptation;
 
 #[cfg(native_desktop)]
 mod native_screencopy;
-#[cfg(native_desktop)]
 pub(crate) mod frame_timer;
 
 #[cfg(native_qsv)]

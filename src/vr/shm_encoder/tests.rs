@@ -20,12 +20,41 @@ fn shm_pool_preserves_inflight_ownership_and_bounds_free_buffers() {
     assert_eq!(reused.as_ptr(), ptr);
     reused.bytes_mut().fill(3);
     assert!(second.iter().all(|&b| b == 29));
-    let mut third = pool.acquire();
-    third.bytes_mut().resize(64, 5);
     drop(second);
     drop(reused);
-    drop(third);
-    assert_eq!(pool.free.lock().unwrap().len(), 2);
+
+    // Pool cap is 8 free buffers.
+    let mut batch: Vec<_> = (0..10)
+        .map(|i| {
+            let mut b = pool.acquire();
+            b.bytes_mut().resize(64, i as u8);
+            b
+        })
+        .collect();
+    batch.clear();
+    assert_eq!(pool.free.lock().unwrap().len(), 8);
+
+    // Oversized buffers (capacity > 2 * len) are dropped instead of returned.
+    let pool2 = Arc::new(ShmBufferPool::default());
+    let mut big = pool2.acquire();
+    big.bytes_mut().reserve_exact(1024);
+    big.bytes_mut().resize(64, 1);
+    assert!(big.bytes_mut().capacity() > big.len() * 2);
+    drop(big);
+    assert_eq!(pool2.free.lock().unwrap().len(), 0);
+
+    // Moderate downscale via acquire_for drops stale free buffers exceeding 1.25x target.
+    let mut prev = pool2.acquire_for(1000);
+    prev.bytes_mut().resize(1000, 7);
+    drop(prev);
+    assert_eq!(pool2.free.lock().unwrap().len(), 1);
+    let mut smaller = pool2.acquire_for(600);
+    assert_eq!(smaller.bytes_mut().capacity(), 0);
+    smaller.bytes_mut().resize(600, 9);
+    assert_eq!(pool2.free.lock().unwrap().len(), 0);
+    drop(smaller);
+    assert_eq!(pool2.free.lock().unwrap().len(), 1);
+
     let mut taken = pool.acquire();
     taken.bytes_mut().resize(128, 0);
     assert_eq!(taken.len(), 128);
@@ -243,8 +272,8 @@ async fn drain_to_newest_pair_drops_stale_unencoded_frames_and_returns_buffers_t
     assert_eq!((lm.frame_index, rm.frame_index), (3, 3));
     assert!(matches!(l_frame, RawEyeFrame::Shm(ref b) if b[0] == 3));
     assert!(matches!(r_frame, RawEyeFrame::Shm(ref b) if b[0] == 3));
-    // Dropped stale frames returned their buffers to the bounded pool (cap 2).
-    assert_eq!(pool.free.lock().unwrap().len(), 2);
+    // Dropped stale frames returned all 4 buffers to the bounded pool (cap 8).
+    assert_eq!(pool.free.lock().unwrap().len(), 4);
 }
 
 fn packet(index: u32, idr: bool) -> FfmpegPacket {

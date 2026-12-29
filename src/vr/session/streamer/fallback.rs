@@ -84,6 +84,11 @@ pub(super) fn spawn_fallback_pipeline(
         let _ = std::thread::Builder::new()
             .name("pico-vr-capture".into())
             .spawn(move || {
+                crate::thread_sched::configure_realtime_media_thread("vr-shm-fallback");
+                let mut frame_timer = crate::desktop::frame_timer::FrameTimer::new();
+                const SHM_IDLE_SYNTHETIC_FALLBACK: Duration = Duration::from_millis(500);
+                const SHM_MISS_POLL_INTERVAL: Duration = Duration::from_micros(750);
+
                 #[cfg(any(native_qsv, native_vpl))]
                 let mut dmabuf_receiver = if use_dmabuf {
                     match crate::vr::steamvr_bridge::SteamVrDmabufReceiver::bind(
@@ -305,68 +310,72 @@ pub(super) fn spawn_fallback_pipeline(
 
                     let mut pushed_real = false;
                     // Do not memcpy tens of MiB and then discover that the pair
-                    // cannot enter the raw queues. The latest SHM seq is retained
-                    // for the next tick. Only synthesize when a real read was tried.
+                    // cannot enter the raw queues. Check SHM sequence first to avoid
+                    // reserving/acquiring buffers on miss polls. Only synthesize when
+                    // a real read was tried.
                     let mut checked_shm = shm_reader.is_none();
-                    if let Some(reader) = shm_reader.as_mut()
-                        && let Some((left_slot, right_slot)) = shm_encoder::reserve_raw_pair(&left_raw_tx, &right_raw_tx)
-                    {
-                        checked_shm = true;
-                        let mut left_rgba = shm_pool.acquire();
-                        let mut right_rgba = shm_pool.acquire();
-                        if let Some((shm_ts, shm_lg, shm_rg, shm_pose)) = reader.try_read_stereo_rgba_into(
-                            w, h, left_rgba.bytes_mut(), right_rgba.bytes_mut(),
-                        ) {
-                            let meta_ts = if shm_ts > 0 { shm_ts } else { capture_ns };
-                            let (frame_pose, frame_pose_ts) = if let Some(p) = shm_pose {
-                                (
-                                    PoseHeader {
-                                        orientation: p.orientation,
-                                        position: p.position,
+                    let eye_bytes = w.saturating_mul(h).saturating_mul(4);
+                    if let Some(reader) = shm_reader.as_mut() {
+                        if !reader.has_new_frame() {
+                            checked_shm = true;
+                        } else if let Some((left_slot, right_slot)) = shm_encoder::reserve_raw_pair(&left_raw_tx, &right_raw_tx) {
+                            checked_shm = true;
+                            let mut left_rgba = shm_pool.acquire_for(eye_bytes);
+                            let mut right_rgba = shm_pool.acquire_for(eye_bytes);
+                            if let Some((shm_ts, shm_lg, shm_rg, shm_pose)) = reader.try_read_stereo_rgba_into(
+                                w, h, left_rgba.bytes_mut(), right_rgba.bytes_mut(),
+                            ) {
+                                let meta_ts = if shm_ts > 0 { shm_ts } else { capture_ns };
+                                let (frame_pose, frame_pose_ts) = if let Some(p) = shm_pose {
+                                    (
+                                        PoseHeader {
+                                            orientation: p.orientation,
+                                            position: p.position,
+                                        },
+                                        if p.timestamp_ns > 0 {
+                                            p.timestamp_ns
+                                        } else {
+                                            pose_ts
+                                        },
+                                    )
+                                } else {
+                                    (pose_hdr, pose_ts)
+                                };
+                                let lg = sanitize_gaze(shm_lg, left_gaze);
+                                let rg = sanitize_gaze(shm_rg, right_gaze);
+                                let fidx = pair_frame_index;
+                                pair_frame_index = pair_frame_index.wrapping_add(1).max(1);
+                                let capture_ms = now_ms();
+                                let captured_at = Some(Instant::now());
+                                left_slot.send((
+                                    shm_encoder::RawEyeFrame::Shm(left_rgba),
+                                    FramePoseMeta {
+                                        frame_index: fidx,
+                                        pose: frame_pose,
+                                        pose_ts: frame_pose_ts,
+                                        capture_ns: meta_ts,
+                                        capture_ms,
+                                        captured_at,
+                                        gaze: lg,
                                     },
-                                    if p.timestamp_ns > 0 {
-                                        p.timestamp_ns
-                                    } else {
-                                        pose_ts
+                                ));
+                                right_slot.send((
+                                    shm_encoder::RawEyeFrame::Shm(right_rgba),
+                                    FramePoseMeta {
+                                        frame_index: fidx,
+                                        pose: frame_pose,
+                                        pose_ts: frame_pose_ts,
+                                        capture_ns: meta_ts,
+                                        capture_ms,
+                                        captured_at,
+                                        gaze: rg,
                                     },
-                                )
-                            } else {
-                                (pose_hdr, pose_ts)
-                            };
-                            let lg = sanitize_gaze(shm_lg, left_gaze);
-                            let rg = sanitize_gaze(shm_rg, right_gaze);
-                            let fidx = pair_frame_index;
-                            pair_frame_index = pair_frame_index.wrapping_add(1).max(1);
-                            let capture_ms = now_ms();
-                            let captured_at = Some(Instant::now());
-                            left_slot.send((
-                                shm_encoder::RawEyeFrame::Shm(left_rgba),
-                                FramePoseMeta {
-                                    frame_index: fidx,
-                                    pose: frame_pose,
-                                    pose_ts: frame_pose_ts,
-                                    capture_ns: meta_ts,
-                                    capture_ms,
-                                    captured_at,
-                                    gaze: lg,
-                                },
-                            ));
-                            right_slot.send((
-                                shm_encoder::RawEyeFrame::Shm(right_rgba),
-                                FramePoseMeta {
-                                    frame_index: fidx,
-                                    pose: frame_pose,
-                                    pose_ts: frame_pose_ts,
-                                    capture_ns: meta_ts,
-                                    capture_ms,
-                                    captured_at,
-                                    gaze: rg,
-                                },
-                            ));
-                            hub.steamvr_frames_captured.fetch_add(1, Ordering::Relaxed);
-                            stat_shm_frames += 1;
-                            last_shm_frame_at = Instant::now();
-                            pushed_real = true;
+                                ));
+                                hub.steamvr_frames_captured.fetch_add(1, Ordering::Relaxed);
+                                stat_shm_frames += 1;
+                                last_shm_frame_at = Instant::now();
+                                pushed_real = true;
+                            }
                         }
                     }
                     if last_stat_at.elapsed() >= Duration::from_secs(5) {
@@ -383,12 +392,12 @@ pub(super) fn spawn_fallback_pipeline(
 
                     if checked_shm && !pushed_real
                         && frame_source != VrFrameSource::SteamVrOnly
-                        && last_shm_frame_at.elapsed() > Duration::from_millis(500)
+                        && last_shm_frame_at.elapsed() > SHM_IDLE_SYNTHETIC_FALLBACK
                         && let Some((left_slot, right_slot)) = shm_encoder::reserve_raw_pair(&left_raw_tx, &right_raw_tx) {
                             let fidx = pair_frame_index;
                             pair_frame_index = pair_frame_index.wrapping_add(1).max(1);
-                            let mut left_rgba = shm_pool.acquire();
-                            let mut right_rgba = shm_pool.acquire();
+                            let mut left_rgba = shm_pool.acquire_for(eye_bytes);
+                            let mut right_rgba = shm_pool.acquire_for(eye_bytes);
                             render_vr_horizon_frame(w, h, &snap.hmd_orientation, -0.5, frame_no, left_rgba.bytes_mut());
                             render_vr_horizon_frame(w, h, &snap.hmd_orientation, 0.5, frame_no, right_rgba.bytes_mut());
                             let capture_ms = now_ms();
@@ -419,13 +428,22 @@ pub(super) fn spawn_fallback_pipeline(
                             ));
                         }
 
-                    frame_no = frame_no.wrapping_add(1);
-                    next_tick += frame_interval;
-                    let now = Instant::now();
-                    if next_tick > now {
-                        std::thread::sleep(next_tick - now);
+                    if pushed_real {
+                        frame_no = frame_no.wrapping_add(1);
+                        next_tick = Instant::now();
+                    } else if shm_reader.is_some()
+                        && last_shm_frame_at.elapsed() <= SHM_IDLE_SYNTHETIC_FALLBACK
+                    {
+                        frame_timer.wait_until(Instant::now() + SHM_MISS_POLL_INTERVAL);
                     } else {
-                        next_tick = now;
+                        frame_no = frame_no.wrapping_add(1);
+                        next_tick += frame_interval;
+                        let now = Instant::now();
+                        if next_tick > now {
+                            frame_timer.wait_until(next_tick);
+                        } else {
+                            next_tick = now;
+                        }
                     }
                 }
                 debug!("{}", crate::i18n::tr("VR stereo SHM fallback producer thread exited", "VR 双眼共享内存后备生产线程已退出"));

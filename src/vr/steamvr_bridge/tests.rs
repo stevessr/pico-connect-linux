@@ -377,3 +377,137 @@ fn shm_reader_extracts_render_time_pose_and_falls_back_on_v1() {
     drop(reader);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn shm_reader_bgra_one_to_one_tight_and_padded_stride_forces_alpha_255() {
+    use std::os::unix::fs::FileExt;
+    let path = std::env::temp_dir().join(format!(
+        "pico-shm-bgra-test-{}.bin",
+        uuid::Uuid::new_v4()
+    ));
+    let mut reader = SteamVrShmReader::open_path(&path).unwrap();
+    let writer = OpenOptions::new().write(true).open(&path).unwrap();
+
+    let src_w = 8u32; // 4 px per eye
+    let src_h = 4u32;
+    let write_hdr = |seq: u64, stride: u32| {
+        writer.write_all_at(&SHM_MAGIC.to_ne_bytes(), 0).unwrap();
+        writer.write_all_at(&2u32.to_ne_bytes(), 4).unwrap();
+        writer.write_all_at(&src_w.to_ne_bytes(), 16).unwrap();
+        writer.write_all_at(&src_h.to_ne_bytes(), 20).unwrap();
+        writer.write_all_at(&stride.to_ne_bytes(), 24).unwrap();
+        writer.write_all_at(&2u32.to_ne_bytes(), 28).unwrap(); // BGRA8
+        writer.write_all_at(&seq.to_ne_bytes(), 8).unwrap();
+    };
+
+    // Tight stride (8 * 4 = 32 bytes/row), non-255 input alpha
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    let tight_stride = src_w as usize * 4;
+    let mut tight = vec![0u8; tight_stride * src_h as usize];
+    for y in 0..src_h as usize {
+        for x in 0..src_w as usize {
+            let off = y * tight_stride + x * 4;
+            let b = (x * 20 + y) as u8;
+            let g = (y * 40 + x) as u8;
+            let r = (100 + x * 10 + y) as u8;
+            let a = (x * 30) as u8; // non-255
+            tight[off..off + 4].copy_from_slice(&[b, g, r, a]);
+        }
+    }
+    writer.write_all_at(&tight, SHM_HEADER_SIZE as u64).unwrap();
+    assert!(!reader.has_new_frame());
+    write_hdr(2, tight_stride as u32);
+    assert!(reader.has_new_frame());
+    assert!(reader.try_read_stereo_rgba_into(4, 4, &mut left, &mut right).is_some());
+    assert!(!reader.has_new_frame());
+    for y in 0..4usize {
+        for x in 0..4usize {
+            let d = (y * 4 + x) * 4;
+            let sl = y * tight_stride + x * 4;
+            let sr = y * tight_stride + (x + 4) * 4;
+            assert_eq!(&left[d..d + 4], &[tight[sl + 2], tight[sl + 1], tight[sl], 255]);
+            assert_eq!(&right[d..d + 4], &[tight[sr + 2], tight[sr + 1], tight[sr], 255]);
+        }
+    }
+
+    // Padded stride (tight_stride + 16 garbage bytes per row), non-255 input alpha
+    let padded_stride = tight_stride + 16;
+    let mut padded = vec![0xEEu8; padded_stride * src_h as usize];
+    for y in 0..src_h as usize {
+        for x in 0..src_w as usize {
+            let off = y * padded_stride + x * 4;
+            let b = (x * 13 + y * 7) as u8;
+            let g = (y * 31 + x * 5) as u8;
+            let r = (200 - x * 11 - y) as u8;
+            let a = (17 + y * 23) as u8; // non-255
+            padded[off..off + 4].copy_from_slice(&[b, g, r, a]);
+        }
+    }
+    writer.write_all_at(&padded, SHM_HEADER_SIZE as u64).unwrap();
+    write_hdr(4, padded_stride as u32);
+    assert!(reader.try_read_stereo_rgba_into(4, 4, &mut left, &mut right).is_some());
+    for y in 0..4usize {
+        for x in 0..4usize {
+            let d = (y * 4 + x) * 4;
+            let sl = y * padded_stride + x * 4;
+            let sr = y * padded_stride + (x + 4) * 4;
+            assert_eq!(&left[d..d + 4], &[padded[sl + 2], padded[sl + 1], padded[sl], 255]);
+            assert_eq!(&right[d..d + 4], &[padded[sr + 2], padded[sr + 1], padded[sr], 255]);
+        }
+    }
+
+    drop(writer);
+    drop(reader);
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn shm_reader_waits_for_odd_to_even_seqlock_and_exits_bounded_when_stuck_odd() {
+    use std::os::unix::fs::FileExt;
+    use std::sync::atomic::AtomicU64;
+    use std::time::{Duration, Instant};
+
+    let path = std::env::temp_dir().join(format!(
+        "pico-shm-seqlock-test-{}.bin",
+        uuid::Uuid::new_v4()
+    ));
+    let mut reader = SteamVrShmReader::open_path(&path).unwrap();
+    let writer = OpenOptions::new().write(true).open(&path).unwrap();
+    writer.write_all_at(&SHM_MAGIC.to_ne_bytes(), 0).unwrap();
+    writer.write_all_at(&2u32.to_ne_bytes(), 4).unwrap();
+    writer.write_all_at(&8u32.to_ne_bytes(), 16).unwrap();
+    writer.write_all_at(&4u32.to_ne_bytes(), 20).unwrap();
+    writer.write_all_at(&32u32.to_ne_bytes(), 24).unwrap();
+    writer.write_all_at(&1u32.to_ne_bytes(), 28).unwrap(); // RGBA8
+    // Begin write: odd sequence 3
+    writer.write_all_at(&3u64.to_ne_bytes(), 8).unwrap();
+    let pixel_data = vec![42u8; 32 * 4];
+    writer.write_all_at(&pixel_data, SHM_HEADER_SIZE as u64).unwrap();
+
+    let writer_path = path.clone();
+    let t = std::thread::spawn(move || {
+        let w = OpenOptions::new().write(true).open(&writer_path).unwrap();
+        std::thread::sleep(Duration::from_micros(200));
+        w.write_all_at(&4u64.to_ne_bytes(), 8).unwrap(); // complete write -> even 4
+    });
+
+    let mut left = Vec::new();
+    let mut right = Vec::new();
+    assert!(reader.try_read_stereo_rgba_into(4, 4, &mut left, &mut right).is_some());
+    assert!(left.iter().all(|&b| b == 42));
+    assert!(right.iter().all(|&b| b == 42));
+    t.join().unwrap();
+
+    // Stuck odd writer returns None promptly (bounded wait, no hang)
+    let stuck_seq = AtomicU64::new(5);
+    writer.write_all_at(&stuck_seq.load(std::sync::atomic::Ordering::Relaxed).to_ne_bytes(), 8).unwrap();
+    assert!(reader.has_new_frame());
+    let start = Instant::now();
+    assert!(reader.try_read_stereo_rgba_into(4, 4, &mut left, &mut right).is_none());
+    assert!(start.elapsed() < Duration::from_secs(1));
+
+    drop(writer);
+    drop(reader);
+    let _ = std::fs::remove_file(&path);
+}

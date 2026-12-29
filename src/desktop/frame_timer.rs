@@ -37,10 +37,10 @@ fn add_timespec(base: libc::timespec, delta: Duration) -> Option<libc::timespec>
     })
 }
 
-pub(super) struct FrameTimer(Option<TimerAnchor>);
+pub(crate) struct FrameTimer(Option<TimerAnchor>);
 
 impl FrameTimer {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         if !precise_wait_enabled() {
             return Self(None);
         }
@@ -65,7 +65,7 @@ impl FrameTimer {
         }))
     }
 
-    pub(super) fn wait_until(&mut self, deadline: Instant) {
+    pub(crate) fn wait_until(&mut self, deadline: Instant) {
         let Some(anchor) = self.0.as_ref() else {
             return sleep_until(deadline);
         };
