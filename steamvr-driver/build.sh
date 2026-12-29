@@ -19,6 +19,10 @@ compile_shader() {
   local spv="${OUT_DIR}/${name}.spv"
   local hdr="${OUT_DIR}/${name}_generated.h"
   "${GLSLANG_VALIDATOR}" -V --target-env "${target_env}" -Os "$@" -o "${spv}" "${SCRIPT_DIR}/shaders/${src}"
+  if command -v spirv-opt >/dev/null 2>&1; then
+    spirv-opt -O --target-env="${target_env}" "${spv}" -o "${spv}" || \
+      echo "warning: spirv-opt failed on ${name}; keeping glslangValidator output" >&2
+  fi
   spirv-val --target-env "${target_env}" "${spv}"
   {
     printf '#pragma once\n#include <cstddef>\n#include <cstdint>\n\n'

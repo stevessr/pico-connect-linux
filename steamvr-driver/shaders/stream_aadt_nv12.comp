@@ -246,9 +246,12 @@ vec3 composite_rgb(vec2 uv, vec2 dx, vec2 dy, uint active_layers, vec2 sz0, vec2
     }
     return linear_to_srgb(rgb);
 }
-vec3 rgb_to_yuv(vec3 rgb) {
-    float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-    return vec3(y, (rgb.b-y)/1.8556 + 128.0/255.0, (rgb.r-y)/1.5748 + 128.0/255.0);
+float rgb_to_y(vec3 rgb) {
+    return dot(rgb, vec3(0.2126, 0.7152, 0.0722));
+}
+vec2 rgb_to_uv(vec3 rgb, float y) {
+    return vec2((rgb.b - y) * (1.0 / 1.8556) + 128.0 / 255.0,
+                (rgb.r - y) * (1.0 / 1.5748) + 128.0 / 255.0);
 }
 uint byte_value(float x) { return uint(round(clamp(x,0.0,1.0)*255.0)); }
 uint pack4(vec4 x) {
@@ -339,40 +342,45 @@ void main() {
         if (active_layers > 2u) sz2 = vec2(textureSize(u_eye_tex[2], 0));
         if (active_layers > 3u) sz3 = vec2(textureSize(u_eye_tex[3], 0));
     }
+    vec4 b0 = pc.bounds[0];
+    vec2 span0 = vec2(b0.y - b0.x, b0.w - b0.z);
+    vec2 o0 = vec2(b0.x, b0.z);
+    float dy_span_y = abs(dy.y * span0.y) * sz0.y;
     // Keep one 2x2 quad live at a time, rather than eight RGB/YUV triples.
     for(uint pair=0u;pair<2u;++pair) {
         uint k=pair*2u;
         float x0=xs[k],x1=xs[k+1u];
         vec2 dx=vec2(x1-x0,0.0);
-        vec3 a, b, c, e;
+        vec3 ra, rb, rc, re;
         // Single UNORM tap: decoding and then encoding sRGB cancel. This is
         // valid only without linear-light averaging or alpha composition.
         if (kLayerLimit == 1u && pc.decode_srgb[0] != 0) {
-            vec4 b0 = pc.bounds[0];
-            vec2 span0 = vec2(b0.y - b0.x, b0.w - b0.z);
-            float footprint = max(abs(dx.x * span0.x) * sz0.x, abs(dy.y * span0.y) * sz0.y);
+            float footprint = max(abs(dx.x * span0.x) * sz0.x, dy_span_y);
             if (footprint <= 1.25) {
-                vec2 o0 = vec2(b0.x, b0.z);
-                a = rgb_to_yuv(clamp(textureLod(u_eye_tex[0], o0 + vec2(x0, y0) * span0, 0.0).rgb, vec3(0.0), vec3(1.0)));
-                b = rgb_to_yuv(clamp(textureLod(u_eye_tex[0], o0 + vec2(x1, y0) * span0, 0.0).rgb, vec3(0.0), vec3(1.0)));
-                c = rgb_to_yuv(clamp(textureLod(u_eye_tex[0], o0 + vec2(x0, y1) * span0, 0.0).rgb, vec3(0.0), vec3(1.0)));
-                e = rgb_to_yuv(clamp(textureLod(u_eye_tex[0], o0 + vec2(x1, y1) * span0, 0.0).rgb, vec3(0.0), vec3(1.0)));
+                ra = clamp(textureLod(u_eye_tex[0], o0 + vec2(x0, y0) * span0, 0.0).rgb, vec3(0.0), vec3(1.0));
+                rb = clamp(textureLod(u_eye_tex[0], o0 + vec2(x1, y0) * span0, 0.0).rgb, vec3(0.0), vec3(1.0));
+                rc = clamp(textureLod(u_eye_tex[0], o0 + vec2(x0, y1) * span0, 0.0).rgb, vec3(0.0), vec3(1.0));
+                re = clamp(textureLod(u_eye_tex[0], o0 + vec2(x1, y1) * span0, 0.0).rgb, vec3(0.0), vec3(1.0));
             } else {
-                a = rgb_to_yuv(composite_rgb(vec2(x0, y0), dx, dy, active_layers, sz0, sz1, sz2, sz3));
-                b = rgb_to_yuv(composite_rgb(vec2(x1, y0), dx, dy, active_layers, sz0, sz1, sz2, sz3));
-                c = rgb_to_yuv(composite_rgb(vec2(x0, y1), dx, dy, active_layers, sz0, sz1, sz2, sz3));
-                e = rgb_to_yuv(composite_rgb(vec2(x1, y1), dx, dy, active_layers, sz0, sz1, sz2, sz3));
+                ra = composite_rgb(vec2(x0, y0), dx, dy, active_layers, sz0, sz1, sz2, sz3);
+                rb = composite_rgb(vec2(x1, y0), dx, dy, active_layers, sz0, sz1, sz2, sz3);
+                rc = composite_rgb(vec2(x0, y1), dx, dy, active_layers, sz0, sz1, sz2, sz3);
+                re = composite_rgb(vec2(x1, y1), dx, dy, active_layers, sz0, sz1, sz2, sz3);
             }
         } else {
-            a = rgb_to_yuv(composite_rgb(vec2(x0, y0), dx, dy, active_layers, sz0, sz1, sz2, sz3));
-            b = rgb_to_yuv(composite_rgb(vec2(x1, y0), dx, dy, active_layers, sz0, sz1, sz2, sz3));
-            c = rgb_to_yuv(composite_rgb(vec2(x0, y1), dx, dy, active_layers, sz0, sz1, sz2, sz3));
-            e = rgb_to_yuv(composite_rgb(vec2(x1, y1), dx, dy, active_layers, sz0, sz1, sz2, sz3));
+            ra = composite_rgb(vec2(x0, y0), dx, dy, active_layers, sz0, sz1, sz2, sz3);
+            rb = composite_rgb(vec2(x1, y0), dx, dy, active_layers, sz0, sz1, sz2, sz3);
+            rc = composite_rgb(vec2(x0, y1), dx, dy, active_layers, sz0, sz1, sz2, sz3);
+            re = composite_rgb(vec2(x1, y1), dx, dy, active_layers, sz0, sz1, sz2, sz3);
         }
-        vec2 uv=(a.yz+b.yz+c.yz+e.yz)*0.25;
+        float ya = rgb_to_y(ra);
+        float yb = rgb_to_y(rb);
+        float yc = rgb_to_y(rc);
+        float ye = rgb_to_y(re);
+        vec2 uv = rgb_to_uv((ra + rb + rc + re) * 0.25, (ya + yb + yc + ye) * 0.25);
         uint shift=pair*16u;
-        top|=(byte_value(a.x)|(byte_value(b.x)<<8u))<<shift;
-        bottom|=(byte_value(c.x)|(byte_value(e.x)<<8u))<<shift;
+        top|=(byte_value(ya)|(byte_value(yb)<<8u))<<shift;
+        bottom|=(byte_value(yc)|(byte_value(ye)<<8u))<<shift;
         uv_word|=(byte_value(uv.x)|(byte_value(uv.y)<<8u))<<shift;
     }
     output_nv12.words[luma]=top;
