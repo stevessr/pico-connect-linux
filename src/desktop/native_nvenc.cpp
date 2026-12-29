@@ -2,8 +2,10 @@
 #include <new>
 #include <algorithm>
 #include <cmath>
+#include <fcntl.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #if __has_include(<linux/dma-buf.h>)
 #include <linux/dma-buf.h>
 #endif
@@ -423,13 +425,78 @@ struct AdaConverter {
                    map,vector_path) ? 1 : -1;
     }
 };
+
+struct DmabufMmapCache {
+    static constexpr size_t kSlots = 4;
+    struct Entry {
+        uint64_t dev = 0;
+        uint64_t ino = 0;
+        void* mapped = nullptr;
+        size_t len = 0;
+        int dup_fd = -1;
+    };
+    Entry entries[kSlots]{};
+    size_t lru = 0;
+
+    static void release_entry(Entry& e) noexcept {
+        if (e.mapped) ::munmap(e.mapped, e.len);
+        if (e.dup_fd >= 0) ::close(e.dup_fd);
+        e = Entry{};
+    }
+
+    void clear() noexcept {
+        for (auto& e : entries) release_entry(e);
+        lru = 0;
+    }
+
+    void* map_or_get(int dmabuf_fd, size_t dmabuf_len) noexcept {
+        struct stat st{};
+        if (::fstat(dmabuf_fd, &st) != 0) return nullptr;
+        const uint64_t dev = static_cast<uint64_t>(st.st_dev);
+        const uint64_t ino = static_cast<uint64_t>(st.st_ino);
+        for (auto& e : entries) {
+            if (e.mapped && e.dev == dev && e.ino == ino) {
+                if (e.len >= dmabuf_len) return e.mapped;
+                release_entry(e);
+                break;
+            }
+        }
+        // Keep a dup'd fd alive while mapped so the kernel cannot recycle (st_dev, st_ino).
+        const int dup_fd = ::fcntl(dmabuf_fd, F_DUPFD_CLOEXEC, 0);
+        if (dup_fd < 0) return nullptr;
+        void* mapped = ::mmap(nullptr, dmabuf_len, PROT_READ, MAP_SHARED, dup_fd, 0);
+        if (mapped == MAP_FAILED) {
+            ::close(dup_fd);
+            return nullptr;
+        }
+        Entry* target = nullptr;
+        for (auto& e : entries) {
+            if (!e.mapped) {
+                target = &e;
+                break;
+            }
+        }
+        if (!target) {
+            target = &entries[lru++ % kSlots];
+            release_entry(*target);
+        }
+        target->dev = dev;
+        target->ino = ino;
+        target->mapped = mapped;
+        target->len = dmabuf_len;
+        target->dup_fd = dup_fd;
+        return mapped;
+    }
+};
 } // namespace
 
 struct DesktopEncoder {
     pico_nvenc::DirectStereoNvenc encoder;
     std::vector<uint8_t> au;
     AdaConverter ada;
+    DmabufMmapCache dmabuf_mmaps;
     ~DesktopEncoder() {
+        dmabuf_mmaps.clear();
         if (ada.attempted) encoder.WithDesktopCuda([&](void*, DevicePtr, uint32_t, uint32_t, uint32_t) {
             ada.release();
             return 1;
@@ -502,13 +569,15 @@ int pico_nvenc_ada_convert_dmabuf(void* ptr, int dmabuf_fd, size_t dmabuf_len, u
         if (!ptr || dmabuf_fd < 0 || slot > 1 || dmabuf_len == 0 || offset >= dmabuf_len) return -1;
         const size_t min_len = static_cast<size_t>(offset) + static_cast<size_t>(src_pitch) * src_h;
         if (dmabuf_len < min_len) return -1;
+        auto* d = static_cast<DesktopEncoder*>(ptr);
+        if (d->ada.attempted && !d->ada.available) return 0;
 #if __has_include(<linux/dma-buf.h>)
         struct dma_buf_sync sync_start{};
         sync_start.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ;
         (void)::ioctl(dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_start);
 #endif
-        void* mapped = ::mmap(nullptr, dmabuf_len, PROT_READ, MAP_SHARED, dmabuf_fd, 0);
-        if (mapped == MAP_FAILED) {
+        void* mapped = d->dmabuf_mmaps.map_or_get(dmabuf_fd, dmabuf_len);
+        if (!mapped) {
 #if __has_include(<linux/dma-buf.h>)
             struct dma_buf_sync sync_end{};
             sync_end.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
@@ -516,19 +585,20 @@ int pico_nvenc_ada_convert_dmabuf(void* ptr, int dmabuf_fd, size_t dmabuf_len, u
 #endif
             return 0; // fall back cleanly to Vulkan DMA-BUF import
         }
-        auto* d = static_cast<DesktopEncoder*>(ptr);
         const uint8_t* pixels = static_cast<const uint8_t*>(mapped) + offset;
         const size_t avail = dmabuf_len - offset;
         const int rc = d->encoder.WithDesktopCuda([&](void* lib, DevicePtr dst, uint32_t w, uint32_t h, uint32_t pitch) {
             return d->ada.convert(lib, dst, w, h, pitch, pixels, avail, active_w, src_w, src_h,
                                   src_pitch, transform, is_rgb, invert_y, slot);
         }, slot == 1);
-        ::munmap(mapped, dmabuf_len);
 #if __has_include(<linux/dma-buf.h>)
         struct dma_buf_sync sync_end{};
         sync_end.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ;
         (void)::ioctl(dmabuf_fd, DMA_BUF_IOCTL_SYNC, &sync_end);
 #endif
+        if (!d->ada.available) {
+            d->dmabuf_mmaps.clear();
+        }
         return rc;
     } catch (...) { return -1; }
 }
