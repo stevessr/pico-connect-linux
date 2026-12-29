@@ -24,7 +24,7 @@ use super::gl_api::{
     GL_VERTEX_SHADER, Gl, upload_format,
 };
 use super::helper::FrameFds;
-use super::{CAT, Settings};
+use super::{CAT, RenderSettings};
 
 struct Uniforms {
     src: i32,
@@ -571,7 +571,7 @@ impl GlState {
         fds: &FrameFds,
         target: u32,
         (w, h): (i32, i32),
-        settings: &Settings,
+        settings: &RenderSettings,
     ) -> Result<(), String> {
         let mut fd_iter = fds.iter();
         // Primary plane: zero-copy via cached EGLImage (including external OES for linear),

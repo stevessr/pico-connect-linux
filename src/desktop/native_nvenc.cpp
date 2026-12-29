@@ -47,7 +47,7 @@ void wc_copy_avx2(uint8_t* dst, const uint8_t* src, size_t n) noexcept {
         n -= 32;
     }
     if (n) std::memcpy(dst, src, n);
-    _mm_mfence();
+    _mm_sfence();
 }
 
 __attribute__((target("sse4.1")))
@@ -85,7 +85,7 @@ void wc_copy_sse41(uint8_t* dst, const uint8_t* src, size_t n) noexcept {
         n -= 16;
     }
     if (n) std::memcpy(dst, src, n);
-    _mm_mfence();
+    _mm_sfence();
 }
 
 void wc_memcpy(void* dst_v, const void* src_v, size_t n) noexcept {

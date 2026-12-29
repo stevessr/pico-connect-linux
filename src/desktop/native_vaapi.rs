@@ -404,11 +404,11 @@ pub(super) fn run(
                 frame.plane_fds = [raw_fd, -1, -1, -1];
                 frame.plane_strides = [qf.stride, 0, 0, 0];
                 frame.plane_offsets = [0; 4];
-                qf.slot
+                (qf.slot, qf.allocation)
             })
         };
-        let (encoded, encode_us) = if let Some(ring_slot) = got_frame {
-            let key = DmabufPlaneKey::from_frame(&frame)?;
+        let (encoded, encode_us) = if let Some((ring_slot, allocation)) = got_frame {
+            let key = DmabufPlaneKey::from_allocation(allocation);
             let va_slot = if let Some(s) = bound.get(key) {
                 s
             } else {

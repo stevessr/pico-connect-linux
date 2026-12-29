@@ -68,6 +68,8 @@ fn native_opt_flags() -> &'static [&'static str] {
             "-fvisibility=hidden",
             "-fno-semantic-interposition",
             "-fno-math-errno",
+            "-ffunction-sections",
+            "-fdata-sections",
         ]
     } else {
         &["-O2", "-fPIC"]

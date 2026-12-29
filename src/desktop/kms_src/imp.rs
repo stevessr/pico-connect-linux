@@ -241,7 +241,7 @@ impl GLBaseSrcImpl for KmsSrc {
                 .frame()
                 .map_err(|e| gst::loggable_error!(CAT, "{}", e))?
         };
-        let settings = self.settings.lock().unwrap().clone();
+        let settings = self.settings.lock().unwrap().render();
         let size = (memory.texture_width(), memory.texture_height());
         state
             .draw(&frame, &fds, memory.texture_id(), size, &settings)

@@ -45,6 +45,14 @@ glib::wrapper! {
         @extends gst_gl::GLBaseSrc, gst_base::PushSrc, gst_base::BaseSrc, gst::Element, gst::Object;
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) struct RenderSettings {
+    pub(super) map: bool,
+    pub(super) sdr: bool,
+    pub(super) min_nits: f32,
+    pub(super) max_nits: f32,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct Settings {
     pub(super) connector: String,
@@ -53,6 +61,18 @@ pub(super) struct Settings {
     pub(super) sdr: bool,
     pub(super) min_nits: f32,
     pub(super) max_nits: f32,
+}
+
+impl Settings {
+    #[inline]
+    pub(super) fn render(&self) -> RenderSettings {
+        RenderSettings {
+            map: self.map,
+            sdr: self.sdr,
+            min_nits: self.min_nits,
+            max_nits: self.max_nits,
+        }
+    }
 }
 
 impl Default for Settings {

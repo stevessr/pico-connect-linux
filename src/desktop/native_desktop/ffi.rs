@@ -78,6 +78,16 @@ impl DmabufPlaneKey {
         }
         Ok(Self { len: n as u8, planes })
     }
+
+    /// Allocation-ID key for owned Wayland screencopy ring buffers (avoids per-frame `fstat`).
+    /// Sentinel `len = 0x80` cannot collide with `from_frame` keys (`len` in `1..=4`).
+    #[inline]
+    pub(in crate::desktop) const fn from_allocation(allocation: u64) -> Self {
+        Self {
+            len: 0x80,
+            planes: [(allocation, 0, 0), (0, 0, 0), (0, 0, 0), (0, 0, 0)],
+        }
+    }
 }
 
 pub(in crate::desktop) struct DmabufSlotCache<const N: usize> {
