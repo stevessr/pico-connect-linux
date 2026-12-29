@@ -8,6 +8,7 @@ mod tests;
 
 use super::{
     capture::{DESKTOP_AU_SLAB_BYTES, package_desktop_au_slice_timed_into},
+    gbm::{DRM_FORMAT_MOD_LINEAR, I915_FORMAT_MOD_4_TILED, I915_FORMAT_MOD_Y_TILED},
     native_screencopy::OutputUnavailable,
 };
 #[cfg(test)]
@@ -22,8 +23,9 @@ use encoder::{
     Encoder, QSV_SLOTS, QsvSurface, pico_qsv_bind_slot_planes, pico_qsv_encode, pico_qsv_vpp,
 };
 pub(crate) use encoder::VrQsv;
+use pipeline::{EncodeDone, EncodeJob, Pipeline};
 #[cfg(test)]
-use pipeline::{EncodeJob, PacketOrder, Pipeline};
+use pipeline::PacketOrder;
 use stream::stream;
 #[cfg(test)]
 pub(super) use tests::bench_qsv_stream;
@@ -87,8 +89,9 @@ pub(super) fn run_pipewire(
             bgra: *const u64, bgra_count: usize,
             rgba: *const u64, rgba_count: usize,
         ) -> *mut c_void;
-        fn pico_pw_next(p: *mut c_void, timeout: i32, frame: *mut PwFrame) -> i32;
-        fn pico_pw_release(p: *mut c_void);
+        fn pico_pw_pool_buffers(p: *mut c_void) -> u32;
+        fn pico_pw_next_slot(p: *mut c_void, timeout: i32, slot: i32, frame: *mut PwFrame) -> i32;
+        fn pico_pw_release_slot(p: *mut c_void, slot: i32);
         fn pico_pw_close(p: *mut c_void);
     }
     struct PwGuard(*mut c_void);
@@ -98,89 +101,313 @@ pub(super) fn run_pipewire(
         }
     }
     let _rt_guard = crate::thread_sched::enter_realtime_media_thread("desktop-qsv-pw");
-    let mods = [0u64];
+    let _guard = ActiveQsvGuard::enter();
+    let mode = fast_mode(cfg, pad);
+    let tiled_mods = [
+        I915_FORMAT_MOD_4_TILED,
+        I915_FORMAT_MOD_Y_TILED,
+        DRM_FORMAT_MOD_LINEAR,
+    ];
+    let linear_mods = [DRM_FORMAT_MOD_LINEAR];
+    let mods: &[u64] = if mode.tiled { &tiled_mods } else { &linear_mods };
     let fd = pw.pw_fd.take().map_or(-1, IntoRawFd::into_raw_fd);
     let cap = PwGuard(unsafe {
         pico_pw_open(fd, pw.node_id, cfg.fps, mods.as_ptr(), mods.len(), mods.as_ptr(), mods.len())
     });
     ensure!(!cap.0.is_null(), "native PipeWire open failed for QSV");
-    let _guard = ActiveQsvGuard::enter();
-    let mode = fast_mode(cfg, pad);
+    // Declare encoder before pipeline so pipeline always joins before pico_qsv_close.
     let mut encoder = Encoder::open(cfg, pad, rotation, mode.low_power, mode.tile_cols)?;
-    info!(node = pw.node_id, codec = ?cfg.codec, "native PipeWire DMA-BUF -> QSV active");
+    let use_pipeline = cfg.tuning.effective_qsv_pipeline();
+    let mut pipeline = if use_pipeline {
+        Some(Pipeline::start(
+            &encoder,
+            sender.clone(),
+            channel.clone(),
+            stop.clone(),
+            package,
+            cfg.codec,
+            *index,
+        )?)
+    } else {
+        None
+    };
+    info!(
+        node = pw.node_id,
+        codec = ?cfg.codec,
+        tiled = mode.tiled,
+        use_pipeline,
+        "native PipeWire DMA-BUF -> QSV active"
+    );
     let mut bound = DmabufSlotCache::<QSV_SLOTS>::new();
     let mut next_slot = 0usize;
+    let mut held_pw = [false; 2];
+    let mut held_qsv_slot: [Option<usize>; 2] = [None; 2];
+    let mut next_pw_slot = 0usize;
     let mut frame = PwFrame::empty();
     let mut started = false;
+    let mut buffered = 0usize;
+    let mut in_flight = false;
     let mut need_idr = true;
     let mut last_ch = 0u8;
     let mut last_encode = Instant::now();
     let heartbeat = Duration::from_secs(1);
     let mut pkt_slab = bytes::BytesMut::with_capacity(DESKTOP_AU_SLAB_BYTES);
 
-    while !*stop.borrow() && stop.has_changed().is_ok() {
-        let ch = channel.load(Ordering::Acquire);
-        if ch != last_ch { last_ch = ch; need_idr = true; }
-        while keyframe.try_recv().is_ok() { need_idr = true; }
-        let rc = unsafe { pico_pw_next(cap.0, 15, &mut frame) };
-        ensure!(rc >= 0, "native PipeWire capture failed");
-        let (encoded, encode_us) = if rc > 0 {
-            if frame.fd < 0 {
-                unsafe { pico_pw_release(cap.0) };
-                anyhow::bail!("PipeWire did not negotiate DMA-BUF");
+    let apply_done = |done: EncodeDone,
+                      started: &mut bool,
+                      buffered: &mut usize,
+                      need_idr: &mut bool,
+                      last_encode: &mut Instant|
+     -> Result<bool> {
+        if done.stopped {
+            return Ok(true);
+        }
+        if !done.produced {
+            *buffered += 1;
+            ensure!(*buffered <= 8, "QSV PipeWire returned no packets");
+        } else {
+            *buffered = 0;
+            if done.accepted {
+                *started = true;
+                *need_idr = false;
+                *last_encode = Instant::now();
+            } else {
+                *need_idr = true;
             }
-            let key = DmabufPlaneKey::from_frame(&frame)?;
-            let slot = if let Some(s) = bound.get(key) { s } else {
-                let (n, fds, strides, offsets) = DmabufPlaneKey::plane_layout(&frame);
-                let s = next_slot % QSV_SLOTS;
-                next_slot = next_slot.wrapping_add(1);
-                let mut err = [0 as c_char; 256];
-                let brc = unsafe {
-                    pico_qsv_bind_slot_planes(
-                        encoder.raw, s as i32, n as u32,
-                        fds.as_ptr(), strides.as_ptr(), offsets.as_ptr(),
-                        frame.width, frame.height, frame.fourcc, frame.modifier,
-                        0, 0, 0, 0, err.as_mut_ptr(),
-                    )
+        }
+        Ok(false)
+    };
+
+    let res = (|| -> Result<()> {
+        while !*stop.borrow() && stop.has_changed().is_ok() {
+            if in_flight
+                && let Some(p) = &pipeline
+                && let Some(done) = p.poll()?
+            {
+                in_flight = false;
+                if apply_done(done, &mut started, &mut buffered, &mut need_idr, &mut last_encode)? {
+                    break;
+                }
+            }
+            let ch = channel.load(Ordering::Acquire);
+            if ch == 0 && sender.benchmark_origin.is_none() {
+                if in_flight
+                    && let Some(p) = &pipeline
+                {
+                    let done = p.wait()?;
+                    in_flight = false;
+                    if apply_done(done, &mut started, &mut buffered, &mut need_idr, &mut last_encode)? {
+                        break;
+                    }
+                }
+                for pw_s in 0..2 {
+                    if let Some(old) = held_qsv_slot[pw_s].take() {
+                        encoder.sync_slot(old)?;
+                    }
+                    if held_pw[pw_s] {
+                        unsafe { pico_pw_release_slot(cap.0, pw_s as i32) };
+                        held_pw[pw_s] = false;
+                    }
+                }
+                if sender.defer_unbound_desktop(ch) {
+                    if last_ch != 0 {
+                        last_ch = 0;
+                        started = false;
+                        need_idr = true;
+                    }
+                    continue;
+                }
+            }
+            if ch != last_ch { last_ch = ch; need_idr = true; }
+            while keyframe.try_recv().is_ok() { need_idr = true; }
+            let feedback = sender.desktop_feedback(ch, false);
+            if let Some(f) = feedback {
+                need_idr |= f.needs_idr;
+            }
+            let backlog = feedback.is_some_and(|f| f.pending_frames > 0);
+            if backlog {
+                sender.wait_desktop_drain(ch, Duration::from_millis(5));
+                continue;
+            }
+            let use_deferred = unsafe { pico_pw_pool_buffers(cap.0) } >= 3;
+            if !use_deferred && held_pw[1] {
+                if let Some(old) = held_qsv_slot[1].take() {
+                    encoder.sync_slot(old)?;
+                }
+                unsafe { pico_pw_release_slot(cap.0, 1) };
+                held_pw[1] = false;
+            }
+            let pw_slot = if use_deferred { next_pw_slot } else { 0 };
+            if let Some(old) = held_qsv_slot[pw_slot].take() {
+                encoder.sync_slot(old)?;
+            }
+            held_pw[pw_slot] = false;
+            let timeout_ms = if in_flight { 0 } else { 15 };
+            let rc = unsafe { pico_pw_next_slot(cap.0, timeout_ms, pw_slot as i32, &mut frame) };
+            ensure!(rc >= 0, "native PipeWire capture failed");
+            if rc > 0 {
+                held_pw[pw_slot] = true;
+                if frame.fd < 0 {
+                    unsafe { pico_pw_release_slot(cap.0, pw_slot as i32) };
+                    held_pw[pw_slot] = false;
+                    anyhow::bail!("PipeWire did not negotiate DMA-BUF");
+                }
+                let key = DmabufPlaneKey::from_frame(&frame)?;
+                let protected = if use_deferred { held_qsv_slot[1 - pw_slot] } else { None };
+                let slot = if let Some(s) = bound.get(key) { s } else {
+                    let (n, fds, strides, offsets) = DmabufPlaneKey::plane_layout(&frame);
+                    let mut s = next_slot % QSV_SLOTS;
+                    if protected == Some(s) {
+                        next_slot = next_slot.wrapping_add(1);
+                        s = next_slot % QSV_SLOTS;
+                    }
+                    next_slot = next_slot.wrapping_add(1);
+                    let mut err = [0 as c_char; 256];
+                    let brc = unsafe {
+                        pico_qsv_bind_slot_planes(
+                            encoder.raw, s as i32, n as u32,
+                            fds.as_ptr(), strides.as_ptr(), offsets.as_ptr(),
+                            frame.width, frame.height, frame.fourcc, frame.modifier,
+                            0, 0, 0, 0, err.as_mut_ptr(),
+                        )
+                    };
+                    ensure!(brc == 0, "{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
+                    bound.insert(key, s);
+                    s
                 };
-                ensure!(brc == 0, "{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
-                bound.insert(key, s);
-                s
-            };
-            let mut err = [0 as c_char; 256];
-            let surf = unsafe { pico_qsv_vpp(encoder.raw, slot as i32, err.as_mut_ptr()) };
-            if surf.is_null() {
-                unsafe { pico_pw_release(cap.0) };
-                anyhow::bail!("{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
+                let vpp_t0 = Instant::now();
+                let mut err = [0 as c_char; 256];
+                let surf = unsafe { pico_qsv_vpp(encoder.raw, slot as i32, err.as_mut_ptr()) };
+                if surf.is_null() {
+                    if !use_deferred {
+                        unsafe { pico_pw_release_slot(cap.0, 0) };
+                        held_pw[0] = false;
+                    }
+                    anyhow::bail!("{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
+                }
+                let surf = QsvSurface(surf);
+                if !use_deferred {
+                    let sync_res = encoder.sync_slot(slot);
+                    unsafe { pico_pw_release_slot(cap.0, 0) };
+                    held_pw[0] = false;
+                    held_qsv_slot[0] = None;
+                    sync_res?;
+                } else {
+                    held_qsv_slot[pw_slot] = Some(slot);
+                }
+                let vpp_us = vpp_t0.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                if let Some(p) = &pipeline {
+                    if in_flight {
+                        let done = p.wait()?;
+                        in_flight = false;
+                        if apply_done(done, &mut started, &mut buffered, &mut need_idr, &mut last_encode)? {
+                            break;
+                        }
+                    }
+                    let idr = std::mem::take(&mut need_idr);
+                    last_encode = Instant::now();
+                    p.submit(EncodeJob {
+                        captured_at: vpp_t0,
+                        surface: Some(surf),
+                        channel: ch,
+                        idr,
+                        fps: cfg.fps,
+                        vpp_us,
+                    })?;
+                    in_flight = true;
+                } else {
+                    let mut data = std::ptr::null();
+                    let mut pts = -1;
+                    let enc_t0 = Instant::now();
+                    let bytes = unsafe {
+                        pico_qsv_encode(
+                            encoder.raw,
+                            surf.into_raw(),
+                            i32::from(need_idr),
+                            &mut data,
+                            &mut pts,
+                            err.as_mut_ptr(),
+                        )
+                    };
+                    let encode_us = enc_t0.elapsed().as_micros().max(1) as u64;
+                    ensure!(bytes >= 0, "{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
+                    if bytes > 0 {
+                        let au = unsafe { std::slice::from_raw_parts(data, bytes as usize) };
+                        let is_key = is_desktop_keyframe_au(cfg.codec, au);
+                        let pkt = package_desktop_au_slice_timed_into(
+                            &mut pkt_slab, package, *index, au, encode_us,
+                        );
+                        *index = index.wrapping_add(1);
+                        sender.record_desktop_encode_us(ch, encode_us);
+                        let ok = sender.try_send_native_desktop_frame(ch, pkt, is_key, cfg.fps);
+                        if ok { started = true; need_idr = false; last_encode = Instant::now(); }
+                        else { need_idr = true; }
+                    }
+                }
+                if use_deferred {
+                    next_pw_slot ^= 1;
+                }
+            } else if in_flight
+                && let Some(p) = &pipeline
+            {
+                if let Some(done) = p.wait_for(Duration::from_millis(5))? {
+                    in_flight = false;
+                    if apply_done(done, &mut started, &mut buffered, &mut need_idr, &mut last_encode)? {
+                        break;
+                    }
+                }
+            } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
+                if let Some(p) = &pipeline {
+                    let idr = std::mem::take(&mut need_idr);
+                    last_encode = Instant::now();
+                    p.submit(EncodeJob {
+                        captured_at: last_encode,
+                        surface: None,
+                        channel: ch,
+                        idr,
+                        fps: cfg.fps,
+                        vpp_us: 0,
+                    })?;
+                    in_flight = true;
+                } else {
+                    let enc_t0 = Instant::now();
+                    let res = encoder.encode_packet(None, need_idr)?;
+                    let encode_us = enc_t0.elapsed().as_micros().max(1) as u64;
+                    if let Some((_, au)) = res {
+                        let is_key = is_desktop_keyframe_au(cfg.codec, au);
+                        let pkt = package_desktop_au_slice_timed_into(
+                            &mut pkt_slab, package, *index, au, encode_us,
+                        );
+                        *index = index.wrapping_add(1);
+                        sender.record_desktop_encode_us(ch, encode_us);
+                        let ok = sender.try_send_native_desktop_frame(ch, pkt, is_key, cfg.fps);
+                        if ok { started = true; need_idr = false; last_encode = Instant::now(); }
+                        else { need_idr = true; }
+                    }
+                }
             }
-            let surf = QsvSurface(surf);
-            let sync_res = encoder.sync_slot(slot);
-            unsafe { pico_pw_release(cap.0) };
-            sync_res?;
-            let mut data = std::ptr::null();
-            let mut pts = -1;
-            let enc_t0 = Instant::now();
-            let bytes = unsafe { pico_qsv_encode(encoder.raw, surf.into_raw(), i32::from(need_idr), &mut data, &mut pts, err.as_mut_ptr()) };
-            let encode_us = enc_t0.elapsed().as_micros().max(1) as u64;
-            ensure!(bytes >= 0, "{}", unsafe { CStr::from_ptr(err.as_ptr()) }.to_string_lossy());
-            if bytes == 0 { (None, encode_us) } else { (Some((pts, unsafe { std::slice::from_raw_parts(data, bytes as usize) })), encode_us) }
-        } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
-            let enc_t0 = Instant::now();
-            let res = encoder.encode_packet(None, need_idr)?;
-            (res, enc_t0.elapsed().as_micros().max(1) as u64)
-        } else { (None, 0) };
-        if let Some((_, au)) = encoded {
-            let is_key = is_desktop_keyframe_au(cfg.codec, au);
-            let pkt =
-                package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, encode_us);
-            *index = index.wrapping_add(1);
-            sender.record_desktop_encode_us(ch, encode_us);
-            let ok = sender.try_send_native_desktop_frame(ch, pkt, is_key, cfg.fps);
-            if ok { started = true; need_idr = false; last_encode = Instant::now(); }
-            else { need_idr = true; }
+        }
+        Ok(())
+    })();
+    if in_flight
+        && let Some(p) = &pipeline
+        && let Ok(done) = p.wait()
+    {
+        let _ = apply_done(done, &mut started, &mut buffered, &mut need_idr, &mut last_encode);
+    }
+    if let Some(p) = pipeline.take() {
+        *index = p.finish();
+    }
+    for pw_s in 0..2 {
+        if let Some(old) = held_qsv_slot[pw_s].take() {
+            let _ = encoder.sync_slot(old);
+        }
+        if held_pw[pw_s] {
+            unsafe { pico_pw_release_slot(cap.0, pw_s as i32) };
+            held_pw[pw_s] = false;
         }
     }
-    Ok(())
+    res
 }
 
 #[allow(clippy::too_many_arguments)]
