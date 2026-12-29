@@ -18,6 +18,7 @@ typedef struct {
     AVCodecContext *codec;
     AVPacket *packet;
     AVFrame *cached;
+    AVFrame *work;
     VADisplay display;
     VAConfigID config;
     VAContextID context;
@@ -42,6 +43,7 @@ void pico_vaapi_close(PicoVaapi *s) {
     }
     av_packet_free(&s->packet);
     av_frame_free(&s->cached);
+    av_frame_free(&s->work);
     avcodec_free_context(&s->codec);
     for (int i = 0; i < PICO_VA_SLOTS; i++) {
         if (s->pipelines[i] != VA_INVALID_ID) vaDestroyBuffer(s->display, s->pipelines[i]);
@@ -131,7 +133,13 @@ PicoVaapi *pico_vaapi_open(const char *node, unsigned w, unsigned h, unsigned pa
     REQUIRE(enc);
     AVCodecContext *c = s->codec = avcodec_alloc_context3(enc);
     s->packet = av_packet_alloc();
-    REQUIRE(c && s->packet);
+    s->cached = av_frame_alloc();
+    s->work = av_frame_alloc();
+    REQUIRE(c && s->packet && s->cached && s->work);
+    for (int i = 0; i < PICO_VA_SLOTS; i++) {
+        s->slot_fence_frame[i] = av_frame_alloc();
+        REQUIRE(s->slot_fence_frame[i]);
+    }
     c->hw_frames_ctx = av_buffer_ref(s->pool);
     REQUIRE(c->hw_frames_ctx);
     c->width = w + pad;
@@ -168,7 +176,7 @@ int pico_vaapi_sync_slot(PicoVaapi *s, int slot, char *error) {
     if (s->slot_fence_dst[slot] != VA_INVALID_ID) {
         VAStatus rc = vaSyncSurface(s->display, s->slot_fence_dst[slot]);
         s->slot_fence_dst[slot] = VA_INVALID_ID;
-        av_frame_free(&s->slot_fence_frame[slot]);
+        av_frame_unref(s->slot_fence_frame[slot]);
         if (rc != VA_STATUS_SUCCESS) {
             snprintf(error, 256, "vaSyncSurface: %s", vaErrorStr(rc));
             return -1;
@@ -261,30 +269,27 @@ fail:
 
 int pico_vaapi_encode_slot(PicoVaapi *s, int slot, int idr,
                            const uint8_t **data, int64_t *pts, char *error) {
-    AVFrame *f = NULL;
     if (slot >= 0) {
         REQUIRE(slot < PICO_VA_SLOTS && s->pipelines[slot] != VA_INVALID_ID);
-        f = av_frame_alloc();
-        REQUIRE(f);
-        CHECK_AV(av_hwframe_get_buffer(s->pool, f, 0));
-        VASurfaceID dst = (VASurfaceID)(uintptr_t)f->data[3];
+        av_frame_unref(s->work);
+        CHECK_AV(av_hwframe_get_buffer(s->pool, s->work, 0));
+        VASurfaceID dst = (VASurfaceID)(uintptr_t)s->work->data[3];
         CHECK_VA(vaBeginPicture(s->display, s->context, dst));
         CHECK_VA(vaRenderPicture(s->display, s->context, &s->pipelines[slot], 1));
         CHECK_VA(vaEndPicture(s->display, s->context));
-        f->width = s->codec->width;
-        f->height = s->codec->height;
-        f->colorspace = s->codec->colorspace;
-        f->color_range = s->codec->color_range;
-        f->color_primaries = s->codec->color_primaries;
-        f->color_trc = s->codec->color_trc;
-        AVFrame *fence = av_frame_clone(f);
-        REQUIRE(fence);
-        av_frame_free(&s->slot_fence_frame[slot]);
-        s->slot_fence_frame[slot] = fence;
+        s->work->width = s->codec->width;
+        s->work->height = s->codec->height;
+        s->work->colorspace = s->codec->colorspace;
+        s->work->color_range = s->codec->color_range;
+        s->work->color_primaries = s->codec->color_primaries;
+        s->work->color_trc = s->codec->color_trc;
+        av_frame_unref(s->slot_fence_frame[slot]);
+        CHECK_AV(av_frame_ref(s->slot_fence_frame[slot], s->work));
         s->slot_fence_dst[slot] = dst;
-        av_frame_free(&s->cached);
-        s->cached = f;
-        f = NULL;
+        AVFrame *prev = s->cached;
+        s->cached = s->work;
+        s->work = prev;
+        av_frame_unref(s->work);
     } else {
         REQUIRE(s->cached && s->cached->hw_frames_ctx);
     }
@@ -304,6 +309,6 @@ int pico_vaapi_encode_slot(PicoVaapi *s, int slot, int idr,
     *data = s->packet->data;
     return s->packet->size;
 fail:
-    av_frame_free(&f);
+    av_frame_unref(s->work);
     return -1;
 }
