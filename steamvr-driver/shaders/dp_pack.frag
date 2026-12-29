@@ -84,36 +84,36 @@ void main() {
         mix(pc.bounds.z, pc.bounds.w, clamp(warped.y, 0.0, 1.0))
     );
 
-    // Analytic Jacobian-adaptive supersampling (matches stream_aadt.frag) so 5492x5076 -> 2800x2588
-    // ET-AADT periphery minification (3x..6x without mipmaps) does not shimmer or alias.
+    // Axis-separable Jacobian-adaptive anisotropic supersampling so 5600x5176 -> 2800x2588
+    // ET-AADT periphery minification (3x..6x without mipmaps) avoids aliasing while skipping
+    // redundant taps along the sharper axis in the four cross bands.
     vec2 dx = dFdx(sample_uv);
     vec2 dy = dFdy(sample_uv);
     vec2 tex_sz = vec2(textureSize(u_eye_tex, 0));
     vec2 dx_px = dx * tex_sz;
     vec2 dy_px = dy * tex_sz;
-    float max_span_sq = max(dot(dx_px, dx_px), dot(dy_px, dy_px));
+    float sx_sq = dot(dx_px, dx_px);
+    float sy_sq = dot(dy_px, dy_px);
 
     vec4 rgba = vec4(0.0);
-    if (max_span_sq <= 1.5625) {
-        rgba = clamp(texture(u_eye_tex, sample_uv), vec4(0.0), vec4(1.0));
-    } else if (max_span_sq <= 7.5625) {
-        const float o[2] = float[2](-0.25, 0.25);
-        for (int j = 0; j < 2; ++j) {
-            for (int i = 0; i < 2; ++i) {
-                vec2 s = clamp(sample_uv + dx * o[i] + dy * o[j], vec2(0.0), vec2(1.0));
-                rgba += clamp(texture(u_eye_tex, s), vec4(0.0), vec4(1.0));
-            }
-        }
-        rgba *= 0.25;
+    if (sx_sq <= 1.5625 && sy_sq <= 1.5625) {
+        rgba = clamp(textureLod(u_eye_tex, sample_uv, 0.0), vec4(0.0), vec4(1.0));
     } else {
-        const float o[4] = float[4](-0.375, -0.125, 0.125, 0.375);
-        for (int j = 0; j < 4; ++j) {
-            for (int i = 0; i < 4; ++i) {
-                vec2 s = clamp(sample_uv + dx * o[i] + dy * o[j], vec2(0.0), vec2(1.0));
-                rgba += clamp(texture(u_eye_tex, s), vec4(0.0), vec4(1.0));
+        int nx = (sx_sq <= 1.5625) ? 1 : ((sx_sq <= 7.5625) ? 2 : 4);
+        int ny = (sy_sq <= 1.5625) ? 1 : ((sy_sq <= 7.5625) ? 2 : 4);
+        float inv_nx = (nx == 1) ? 1.0 : ((nx == 2) ? 0.5 : 0.25);
+        float inv_ny = (ny == 1) ? 1.0 : ((ny == 2) ? 0.5 : 0.25);
+        vec2 step_x = dx * inv_nx;
+        vec2 step_y = dy * inv_ny;
+        vec2 base_uv = sample_uv + dx * (0.5 * inv_nx - 0.5) + dy * (0.5 * inv_ny - 0.5);
+        for (int j = 0; j < ny; ++j) {
+            vec2 row_uv = base_uv + step_y * float(j);
+            for (int i = 0; i < nx; ++i) {
+                vec2 s = clamp(row_uv + step_x * float(i), vec2(0.0), vec2(1.0));
+                rgba += clamp(textureLod(u_eye_tex, s, 0.0), vec4(0.0), vec4(1.0));
             }
         }
-        rgba *= 0.0625;
+        rgba *= inv_nx * inv_ny;
     }
 
     vec3 rgb = rgba.rgb;

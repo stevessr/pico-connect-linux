@@ -18,10 +18,12 @@ compile_shader() {
 
   local spv="${OUT_DIR}/${name}.spv"
   local hdr="${OUT_DIR}/${name}_generated.h"
-  "${GLSLANG_VALIDATOR}" -V --target-env "${target_env}" -Os "$@" -o "${spv}" "${SCRIPT_DIR}/shaders/${src}"
   if command -v spirv-opt >/dev/null 2>&1; then
+    "${GLSLANG_VALIDATOR}" -V --target-env "${target_env}" "$@" -o "${spv}" "${SCRIPT_DIR}/shaders/${src}"
     spirv-opt -O --target-env="${target_env}" "${spv}" -o "${spv}" || \
       echo "warning: spirv-opt failed on ${name}; keeping glslangValidator output" >&2
+  else
+    "${GLSLANG_VALIDATOR}" -V --target-env "${target_env}" -Os "$@" -o "${spv}" "${SCRIPT_DIR}/shaders/${src}"
   fi
   spirv-val --target-env "${target_env}" "${spv}"
   {
@@ -34,6 +36,9 @@ compile_shader() {
   mv "${hdr}.tmp" "${hdr}"
 }
 
+compile_shader vulkan1.0 dp_fullscreen.vert    dp_fullscreen_vert         kDpFullscreenVertSpv
+compile_shader vulkan1.0 dp_pack.frag          dp_pack_frag               kDpPackFragSpv
+compile_shader vulkan1.0 dp_metadata.frag      dp_metadata_frag           kDpMetadataFragSpv
 compile_shader vulkan1.0 stream_aadt.frag      stream_aadt                kStreamAadtFragSpv
 compile_shader vulkan1.0 stream_aadt_nv12.comp stream_aadt_nv12           kStreamAadtNv12Spv
 compile_shader vulkan1.0 stream_aadt_nv12.comp stream_aadt_nv12_wide      kStreamAadtNv12WideSpv      -DWG_X=16 -DWG_Y=4
@@ -88,19 +93,21 @@ echo "OpenVR IPC interface: $(grep -m1 'IVRIPCResourceManagerClient_Version =' "
 read -r -a EXTRA_CXX_ARR <<< "${EXTRA_CXXFLAGS:-}"
 
 echo "Building driver_pico_linux.so (OPENVR_INC=${OPENVR_INC}, VULKAN_INC=${VULKAN_INC})..."
-g++ -O2 -std=c++20 -fPIC -shared -fvisibility=hidden "${EXTRA_CXX_ARR[@]}" \
+g++ -O3 -fno-math-errno -fno-trapping-math -std=c++20 -fPIC -shared \
+  -fvisibility=hidden -fvisibility-inlines-hidden "${EXTRA_CXX_ARR[@]}" \
   -I"${OUT_DIR}" \
   -I"${OPENVR_INC}" \
   -I"${VULKAN_INC}" \
   "${SCRIPT_DIR}/driver_pico_linux.cpp" \
-  -lpthread -ldl \
+  -Wl,-O1,--as-needed -lpthread -ldl \
   -o "${OUT_DIR}/driver_pico_linux.so"
 
 echo "Building libpico_vulkan_layer.so (VULKAN_INC=${VULKAN_INC})..."
-g++ -O2 -std=c++20 -fPIC -shared -fvisibility=hidden "${EXTRA_CXX_ARR[@]}" \
+g++ -O3 -fno-math-errno -fno-trapping-math -std=c++20 -fPIC -shared \
+  -fvisibility=hidden -fvisibility-inlines-hidden "${EXTRA_CXX_ARR[@]}" \
   -I"${VULKAN_INC}" \
   "${SCRIPT_DIR}/vk_capture_layer.cpp" \
-  -lpthread \
+  -Wl,-O1,--as-needed -lpthread \
   -o "${OUT_DIR}/libpico_vulkan_layer.so"
 
 run_test() {

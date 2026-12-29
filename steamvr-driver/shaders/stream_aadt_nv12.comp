@@ -189,12 +189,17 @@ vec4 sample_linear(sampler2D tex, vec2 tex_sz, int decode, vec2 sample_uv, vec2 
         int cap=pc.sample_quality==0u?4:pc.sample_quality==1u?3:2;
         int nx=min(cap,footprint.x<=1.25?1:footprint.x<=2.75?2:4);
         int ny=min(cap,footprint.y<=1.25?1:footprint.y<=2.75?2:4);
-        for(int j=0;j<ny;++j)for(int i=0;i<nx;++i) {
-            float ox=(float(i)+0.5)/float(nx)-0.5;
-            float oy=(float(j)+0.5)/float(ny)-0.5;
-            acc+=ACC_TYPE(fetch_linear(tex,decode,clamp(sample_uv+dx*ox+dy*oy,vec2(0.0),vec2(1.0))));
+        float inv_nx=1.0/float(nx);
+        float inv_ny=1.0/float(ny);
+        for(int j=0;j<ny;++j) {
+            float oy=(float(j)+0.5)*inv_ny-0.5;
+            vec2 row_uv=sample_uv+dy*oy;
+            for(int i=0;i<nx;++i) {
+                float ox=(float(i)+0.5)*inv_nx-0.5;
+                acc+=ACC_TYPE(fetch_linear(tex,decode,clamp(row_uv+dx*ox,vec2(0.0),vec2(1.0))));
+            }
         }
-        return vec4(acc)/float(nx*ny);
+        return vec4(acc)*(inv_nx*inv_ny);
     }
     if (max_span <= 2.75 || pc.sample_quality >= 2u) {
         // Moderate minification (1.25x..2.75x): 2x2 stratified supersampling (+/-0.25 px)
