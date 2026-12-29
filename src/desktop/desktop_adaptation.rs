@@ -234,19 +234,32 @@ impl DamageRect {
         Self { x0: self.x0.min(other.x0), y0: self.y0.min(other.y0),
             x1: self.x1.max(other.x1), y1: self.y1.max(other.y1) }
     }
+    /// One shader workgroup covers `tile_w x tile_h` output pixels. Align
+    /// outwards to preserve 2x2 chroma blocks and packed stores.
+    pub(super) fn workgroups_tiled(
+        self,
+        width: u32,
+        height: u32,
+        tile_w: u32,
+        tile_h: u32,
+    ) -> Option<[u32; 4]> {
+        if tile_w == 0 || tile_h == 0
+            || self.x0 >= self.x1 || self.y0 >= self.y1 || self.x1 > width || self.y1 > height
+        {
+            return None;
+        }
+        // Include one adjacent pixel for bilinear filtering at pixel centres.
+        let x = self.x0.saturating_sub(1) / tile_w;
+        let y = self.y0.saturating_sub(1) / tile_h;
+        let end_x = self.x1.saturating_add(1).min(width).div_ceil(tile_w);
+        let end_y = self.y1.saturating_add(1).min(height).div_ceil(tile_h);
+        Some([x, y, end_x - x, end_y - y])
+    }
     /// One shader workgroup (local_size 16x4, 4x2 pixels/thread) covers 64x8
     /// output pixels. Align outwards to preserve 2x2 chroma blocks and packed
     /// 4-byte stores.
     pub(super) fn workgroups(self, width: u32, height: u32) -> Option<[u32; 4]> {
-        if self.x0 >= self.x1 || self.y0 >= self.y1 || self.x1 > width || self.y1 > height {
-            return None;
-        }
-        // Include one adjacent pixel for bilinear filtering at pixel centres.
-        let x = self.x0.saturating_sub(1) / 64;
-        let y = self.y0.saturating_sub(1) / 8;
-        let end_x = self.x1.saturating_add(1).min(width).div_ceil(64);
-        let end_y = self.y1.saturating_add(1).min(height).div_ceil(8);
-        Some([x, y, end_x - x, end_y - y])
+        self.workgroups_tiled(width, height, 64, 8)
     }
 }
 
@@ -260,8 +273,18 @@ pub(super) struct SurfaceDamage {
 }
 
 impl SurfaceDamage {
-    pub(super) fn plan(&mut self, slot: usize, rect: Option<DamageRect>,
-        width: u32, height: u32, padded_w: u32, now: Instant) -> Option<[u32; 4]> {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn plan_tiled(
+        &mut self,
+        slot: usize,
+        rect: Option<DamageRect>,
+        width: u32,
+        height: u32,
+        padded_w: u32,
+        tile_w: u32,
+        tile_h: u32,
+        now: Instant,
+    ) -> Option<[u32; 4]> {
         if let Some(rect) = rect {
             for pending in &mut self.pending {
                 *pending = Some(pending.map_or(rect, |old| old.union(rect)));
@@ -274,13 +297,53 @@ impl SurfaceDamage {
         let groups = self.last_full[slot]
             .filter(|t| now.saturating_duration_since(*t) < Duration::from_secs(2))
             .and(changed)
-            .and_then(|r| r.workgroups(width, height))
+            .and_then(|r| r.workgroups_tiled(width, height, tile_w, tile_h))
             .filter(|g| u64::from(g[2]) * u64::from(g[3]) * 4
-                < u64::from(padded_w.div_ceil(64)) * u64::from(height.div_ceil(8)) * 3);
+                < u64::from(padded_w.div_ceil(tile_w)) * u64::from(height.div_ceil(tile_h)) * 3);
         if groups.is_none() {
             self.last_full[slot] = Some(now);
         }
         groups
+    }
+
+    pub(super) fn plan(&mut self, slot: usize, rect: Option<DamageRect>,
+        width: u32, height: u32, padded_w: u32, now: Instant) -> Option<[u32; 4]> {
+        self.plan_tiled(slot, rect, width, height, padded_w, 64, 8, now)
+    }
+
+    /// Plan an even-aligned dirty row band `[y0, y1)` for Ada PTX partial updates.
+    /// Returns `None` (triggering a full-frame refresh) when the surface is cold,
+    /// damage is unknown/invalid, or the band covers >= 50% of the frame height.
+    pub(super) fn plan_rows(
+        &mut self,
+        slot: usize,
+        rect: Option<DamageRect>,
+        width: u32,
+        height: u32,
+        now: Instant,
+    ) -> Option<(u32, u32)> {
+        if let Some(rect) = rect {
+            for pending in &mut self.pending {
+                *pending = Some(pending.map_or(rect, |old| old.union(rect)));
+            }
+        } else {
+            *self = Self::default();
+        }
+        let changed = self.pending[slot].take();
+        let band = self.last_full[slot]
+            .filter(|t| now.saturating_duration_since(*t) < Duration::from_secs(2))
+            .and(changed)
+            .filter(|r| r.x0 < r.x1 && r.y0 < r.y1 && r.x1 <= width && r.y1 <= height)
+            .map(|r| {
+                let y0 = r.y0 & !1;
+                let y1 = (r.y1.saturating_add(1) & !1).min(height);
+                (y0, y1)
+            })
+            .filter(|&(y0, y1)| y1 > y0 && (y1 - y0) < height / 2);
+        if band.is_none() {
+            self.last_full[slot] = Some(now);
+        }
+        band
     }
 }
 
@@ -357,6 +420,50 @@ mod tests {
         assert_eq!(d.plan(0, b, 1920, 1080, 1920, later), None);
         assert_eq!(d.plan(1, None, 1920, 1080, 1920, later), None);
         assert_eq!(d.plan(0, a, 1920, 1080, 1920, later), None);
+    }
+
+    #[test]
+    fn plan_tiled_16x16_covers_missed_frames_and_bounds() {
+        let mut d = SurfaceDamage::default();
+        let t = Instant::now();
+        let a = DamageRect::from_xywh(16, 16, 2, 2);
+        let b = DamageRect::from_xywh(48, 32, 3, 2);
+        assert_eq!(a.unwrap().workgroups_tiled(1920, 1080, 16, 16), Some([0, 0, 2, 2]));
+        assert_eq!(a.unwrap().workgroups_tiled(1920, 1080, 0, 16), None);
+        assert_eq!(d.plan_tiled(0, None, 1920, 1080, 1920, 16, 16, t), None);
+        assert_eq!(d.plan_tiled(1, a, 1920, 1080, 1920, 16, 16, t), None);
+        // Slot 0 missed `a`, so union covers x=[15..52)->tiles 0..4, y=[15..35)->tiles 0..3.
+        assert_eq!(d.plan_tiled(0, b, 1920, 1080, 1920, 16, 16, t), Some([0, 0, 4, 3]));
+        // >= 75% of frame falls back to full frame.
+        let big = DamageRect::from_xywh(0, 0, 1920, 900);
+        assert_eq!(d.plan_tiled(0, big, 1920, 1080, 1920, 16, 16, t), None);
+        // Slot 1 still has the missed big rect pending.
+        assert_eq!(d.plan_tiled(1, a, 1920, 1080, 1920, 16, 16, t), None);
+    }
+
+    #[test]
+    fn plan_rows_aligns_even_bands_and_rejects_large_or_stale_updates() {
+        let mut d = SurfaceDamage::default();
+        let t = Instant::now();
+        let r1 = DamageRect::from_xywh(10, 11, 40, 21); // y: [11..32) -> aligned [10..32)
+        let r2 = DamageRect::from_xywh(5, 50, 10, 11);  // y: [50..61) -> aligned [50..62)
+        // Cold slots return None first.
+        assert_eq!(d.plan_rows(0, r1, 1920, 1080, t), None);
+        assert_eq!(d.plan_rows(1, r1, 1920, 1080, t), None);
+        // Slot 0 receives aligned band.
+        assert_eq!(d.plan_rows(0, r1, 1920, 1080, t), Some((10, 32)));
+        // Slot 1 missed r1, then receives r2 -> union covers [10..62).
+        assert_eq!(d.plan_rows(1, r2, 1920, 1080, t), Some((10, 62)));
+        // Exact 50% height (540 of 1080) returns None (uses full-frame CUDA Graph).
+        let half = DamageRect::from_xywh(0, 0, 100, 540);
+        assert_eq!(d.plan_rows(0, half, 1920, 1080, t), None);
+        // Unknown damage resets both slots.
+        assert_eq!(d.plan_rows(1, None, 1920, 1080, t), None);
+        assert_eq!(d.plan_rows(0, r2, 1920, 1080, t), None);
+        // Stale surface (>2s) refreshes full frame.
+        let later = t + Duration::from_secs(2);
+        assert_eq!(d.plan_rows(1, r2, 1920, 1080, later), None);
+        assert_eq!(d.plan_rows(0, r2, 1920, 1080, later), None);
     }
     #[test]
     fn ada_integer_bt709_matches_reference_with_bounded_rounding() {

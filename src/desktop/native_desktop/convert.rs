@@ -8,8 +8,8 @@ use crate::desktop::gbm::{DRM_FORMAT_ABGR8888, DRM_FORMAT_XBGR8888};
 use crate::desktop::vulkan_nv12::{VulkanNv12Stream, drm_fourcc_to_vk};
 use crate::media::encoder::VideoEncoderConfig;
 use super::ffi::{
-    DmabufPlaneKey, DmabufSlotCache, Encoder, PwFrame, pico_nvenc_ada_convert,
-    pico_nvenc_ada_convert_dmabuf, pico_nvenc_upload_rgb,
+    DmabufPlaneKey, DmabufSlotCache, Encoder, PwFrame, pico_nvenc_ada_convert_band,
+    pico_nvenc_ada_convert_dmabuf_band, pico_nvenc_ada_sync_slot, pico_nvenc_upload_rgb,
 };
 use super::policy::{ActiveCapture, StartupSample, rgb_input, wait_convert_and_pump};
 
@@ -37,6 +37,7 @@ pub(super) struct FrameConverter {
     surfaces: SurfaceDamage,
     ada_ptx: bool,
     ada_logged: bool,
+    ada_slot_used: [bool; 2],
     slot_cached: [bool; 2],
     pub(super) pending_timeline_ready: Option<u64>,
     pub(super) pending_kick: bool,
@@ -97,6 +98,7 @@ impl FrameConverter {
             surfaces: SurfaceDamage::default(),
             ada_ptx,
             ada_logged: false,
+            ada_slot_used: [false; 2],
             slot_cached: [false; 2],
             pending_timeline_ready: None,
             pending_kick: false,
@@ -186,7 +188,7 @@ impl FrameConverter {
                 } else {
                     self.convert_shm(
                         config, enc, cap, &frame, inverted, target_slot, vk,
-                        fmt, swap, color_flags,
+                        fmt, swap, color_flags, color_changed, convert_start,
                     )?;
                 }
             } else {
@@ -212,18 +214,67 @@ impl FrameConverter {
         Ok(())
     }
 
+    fn sync_ada_before_vulkan(&mut self, enc: &Encoder, target_slot: usize) -> Result<()> {
+        if self.ada_slot_used[target_slot] {
+            if unsafe { pico_nvenc_ada_sync_slot(enc.0, target_slot as u32) } != 1 {
+                bail!("Ada PTX slot sync failed before Vulkan conversion");
+            }
+            self.ada_slot_used[target_slot] = false;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_ada_band(
+        &mut self,
+        config: &ConvertConfig<'_>,
+        cap: &ActiveCapture,
+        frame: &PwFrame,
+        vk_dst_w: u32,
+        vk_dst_h: u32,
+        exact: bool,
+        inverted: bool,
+        target_slot: usize,
+        color_changed: bool,
+        now: Instant,
+    ) -> (u32, u32) {
+        if config.partial_damage
+            && config.transform == 0
+            && !inverted
+            && exact
+            && frame.stride % 16 == 0
+            && let ActiveCapture::Wayland(w) = cap
+        {
+            let rect = if color_changed { None } else { w.damage_rect() };
+            self.surfaces
+                .plan_rows(target_slot, rect, vk_dst_w, vk_dst_h, now)
+                .unwrap_or((0, 0))
+        } else {
+            self.surfaces = SurfaceDamage::default();
+            (0, 0)
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_ada_dmabuf(
         &mut self,
         config: &ConvertConfig<'_>,
         enc: &Encoder,
+        cap: &ActiveCapture,
+        vk: &VulkanNv12Stream,
         f: &PwFrame,
-        vk_dst_w: u32,
+        exact: bool,
         rgb: bool,
         inverted: bool,
         target_slot: usize,
+        color_changed: bool,
+        convert_start: Instant,
     ) -> Result<bool> {
         let output = config.output;
+        vk.wait_convert()?;
+        let (dirty_y0, dirty_y1) = self.plan_ada_band(
+            config, cap, f, vk.dst_w, vk.dst_h, exact, inverted, target_slot, color_changed, convert_start,
+        );
         let (dfd, dstride, doff) = if f.num_planes >= 1 {
             (f.plane_fds[0], f.plane_strides[0], f.plane_offsets[0])
         } else {
@@ -232,12 +283,12 @@ impl FrameConverter {
         let dlen = (doff as usize)
             .saturating_add((dstride as usize).saturating_mul(f.height as usize));
         let rc = unsafe {
-            pico_nvenc_ada_convert_dmabuf(
+            pico_nvenc_ada_convert_dmabuf_band(
                 enc.0,
                 dfd,
                 dlen,
                 doff,
-                vk_dst_w,
+                vk.dst_w,
                 f.width,
                 f.height,
                 dstride,
@@ -245,22 +296,28 @@ impl FrameConverter {
                 u32::from(rgb) | (u32::from(config.limited) << 1),
                 u32::from(inverted),
                 target_slot as u32,
+                dirty_y0,
+                dirty_y1,
             )
         };
         if rc < 0 {
             bail!("Ada PTX linear DMA-BUF conversion failed rc={rc}");
         }
         if rc == 0 {
+            self.surfaces = SurfaceDamage::default();
             return Ok(false);
         }
+        self.ada_slot_used[target_slot] = true;
         self.ada_frames += 1;
         if rc == 2 { self.ada_graph_frames += 1; }
         if rc == 3 { self.ada_scaled_frames += 1; }
+        if rc == 4 { self.partial_frames += 1; }
         if !self.ada_logged {
             self.ada_logged = true;
-            info!(%output, graph = rc == 2, scaled = rc == 3, transform = config.transform, "Ada SM 8.9 PTX linear DMA-BUF converter active");
+            info!(%output, graph = rc == 2, scaled = rc == 3, partial = rc == 4, transform = config.transform, "Ada SM 8.9 PTX linear DMA-BUF converter active");
         }
         self.pending_timeline_ready = None;
+        self.pending_kick = matches!(cap, ActiveCapture::Wayland(_));
         Ok(true)
     }
 
@@ -297,10 +354,11 @@ impl FrameConverter {
             && config.transform <= 7 && !swap && (exact || config.scale_enabled)
             && vk.dst_w % 4 == 0 && frame.stride % 4 == 0;
         let prefer_ada_dmabuf = ada_dmabuf_eligible && config.prefer_ada_dmabuf;
-        let vk_dst_w = vk.dst_w;
         let converted_dmabuf_ada = if prefer_ada_dmabuf {
             poll_dmabuf_cpu(frame.fd)?;
-            self.try_ada_dmabuf(config, enc, frame, vk_dst_w, rgb, inverted, target_slot)?
+            self.try_ada_dmabuf(
+                config, enc, cap, vk, frame, exact, rgb, inverted, target_slot, color_changed, convert_start,
+            )?
         } else {
             false
         };
@@ -327,7 +385,9 @@ impl FrameConverter {
                 Ok(s) => Some(s),
                 Err(e) if ada_dmabuf_eligible => {
                     poll_dmabuf_cpu(frame.fd)?;
-                    if self.try_ada_dmabuf(config, enc, frame, vk_dst_w, rgb, inverted, target_slot)? {
+                    if self.try_ada_dmabuf(
+                        config, enc, cap, vk, frame, exact, rgb, inverted, target_slot, color_changed, convert_start,
+                    )? {
                         debug!(%output, err = %e, "Vulkan DMA-BUF import failed; used Ada PTX linear DMA-BUF fallback");
                         None
                     } else {
@@ -337,6 +397,7 @@ impl FrameConverter {
                 Err(e) => return Err(e),
             };
             if let Some(slot) = slot {
+                self.sync_ada_before_vulkan(enc, target_slot)?;
                 // Import the acquire sync_file only when submitting to Vulkan so
                 // Ada CPU mmap paths never leave acquire_sem_armed dangling.
                 let gpu_synced = config.use_sync_file && vk.import_dmabuf_sync_fd(frame.fd);
@@ -383,6 +444,8 @@ impl FrameConverter {
         fmt: u32,
         swap: bool,
         color_flags: u32,
+        color_changed: bool,
+        convert_start: Instant,
     ) -> Result<()> {
         let output = config.output;
         if frame.pixels.is_null() { bail!("{}", crate::i18n::tr("null PipeWire buffer", "PipeWire 缓冲区为空")); }
@@ -399,26 +462,35 @@ impl FrameConverter {
         let eligible = self.ada_ptx && self.slot_cached[target_slot] && color_flags == 0 && config.transform <= 7 && !swap && (exact || config.scale_enabled)
             && vk.dst_w % 4 == 0 && frame.stride % 4 == 0;
         let converted_by_ada = if eligible {
-            let rc = unsafe { pico_nvenc_ada_convert(enc.0, pixels.as_ptr(), pixels.len(),
+            vk.wait_convert()?;
+            let (dirty_y0, dirty_y1) = self.plan_ada_band(
+                config, cap, frame, vk.dst_w, vk.dst_h, exact, inverted, target_slot, color_changed, convert_start,
+            );
+            let rc = unsafe { pico_nvenc_ada_convert_band(enc.0, pixels.as_ptr(), pixels.len(),
                 vk.dst_w, frame.width, frame.height, frame.stride, config.transform,
-                u32::from(rgb) | (u32::from(config.limited) << 1), u32::from(inverted), target_slot as u32) };
+                u32::from(rgb) | (u32::from(config.limited) << 1), u32::from(inverted),
+                target_slot as u32, dirty_y0, dirty_y1) };
             if rc < 0 { bail!("Ada PTX conversion failed; restart on a fallback capture path"); }
             if rc == 0 {
                 self.ada_ptx = false;
+                self.surfaces = SurfaceDamage::default();
                 debug!(%output, "{}", crate::i18n::tr("Ada PTX unavailable; retaining Vulkan conversion", "Ada PTX 不可用，继续使用 Vulkan 转换"));
                 false
             } else {
+                self.ada_slot_used[target_slot] = true;
                 self.ada_frames += 1;
                 if rc == 2 { self.ada_graph_frames += 1; }
                 if rc == 3 { self.ada_scaled_frames += 1; }
+                if rc == 4 { self.partial_frames += 1; }
                 if !self.ada_logged {
                     self.ada_logged = true;
-                    info!(%output, graph = rc == 2, scaled = rc == 3, transform = config.transform, "{}", crate::i18n::tr("Ada SM 8.9 PTX NV12 converter active (GPU self-test passed)", "已启用 Ada SM 8.9 PTX NV12 转换器（GPU 自检通过）"));
+                    info!(%output, graph = rc == 2, scaled = rc == 3, partial = rc == 4, transform = config.transform, "{}", crate::i18n::tr("Ada SM 8.9 PTX NV12 converter active (GPU self-test passed)", "已启用 Ada SM 8.9 PTX NV12 转换器（GPU 自检通过）"));
                 }
                 true
             }
         } else { false };
         if !converted_by_ada {
+            self.sync_ada_before_vulkan(enc, target_slot)?;
             vk.submit_shm(pixels, frame.width, frame.height, frame.stride, fmt, config.transform, inverted, swap)?;
             finish_vulkan_submit(
                 vk,
@@ -429,7 +501,7 @@ impl FrameConverter {
             )?;
         } else {
             self.pending_timeline_ready = None;
-            self.pending_kick = false;
+            self.pending_kick = matches!(&*cap, ActiveCapture::Wayland(_));
         }
         Ok(())
     }

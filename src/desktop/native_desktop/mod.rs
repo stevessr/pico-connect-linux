@@ -26,9 +26,10 @@ use super::vulkan_nv12::{VulkanNv12Stream, drm_fourcc_to_vk};
 #[cfg(test)]
 use ffi::{
     EncodeJob, Pipeline, conversion_slot, encode_nvenc_slot, encode_nvenc_slot_timeline,
-    pico_nvenc_active_slices, pico_nvenc_ada_convert_dmabuf, pico_nvenc_import_slot,
-    pico_nvenc_import_timeline, pico_nvenc_intra_refresh_active, pico_nvenc_io_streams_bound,
-    pico_nvenc_open, pico_nvenc_slot_frame, pico_nvenc_temporal_aq_active,
+    pico_nvenc_active_slices, pico_nvenc_ada_convert_dmabuf, pico_nvenc_ada_convert_dmabuf_band,
+    pico_nvenc_import_slot, pico_nvenc_import_timeline, pico_nvenc_intra_refresh_active,
+    pico_nvenc_io_streams_bound, pico_nvenc_open, pico_nvenc_slot_frame,
+    pico_nvenc_temporal_aq_active, pico_nvenc_wc_memcpy,
 };
 #[cfg(test)]
 use policy::{IdrCadence, RecoveryPoll, gdr_suppresses_periodic_idr, nvenc_quality_tier};

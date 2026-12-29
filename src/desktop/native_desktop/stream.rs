@@ -365,6 +365,34 @@ impl Worker {
                     &convert_cfg, &enc, cap, startup, frame, inverted,
                     target_slot, vk, in_flight, cached_rgb_logged,
                 )?;
+                if converter.pending_kick && (in_flight || pipeline.is_none()) {
+                    if let ActiveCapture::Wayland(w) = &mut *cap {
+                        match w.next_copy_delay() {
+                            Some(d) if d.is_zero() => {
+                                let other = if target_slot == 1 {
+                                    primary.as_ref()
+                                } else {
+                                    secondary_vk.as_ref()
+                                };
+                                if let Some(other) = other {
+                                    other.wait_convert()?;
+                                }
+                                if pipeline.is_none() {
+                                    w.kick_next_copy()?;
+                                } else {
+                                    w.kick_next_copy_nonblocking()?;
+                                }
+                                converter.pending_kick = false;
+                            }
+                            None => {
+                                converter.pending_kick = false;
+                            }
+                            Some(_) => {}
+                        }
+                    } else {
+                        converter.pending_kick = false;
+                    }
+                }
             }
             if !converter.cached && started.elapsed() > Duration::from_secs(5) { bail!("{}", crate::i18n::tr("native desktop capture startup timed out", "原生桌面采集启动超时")); }
             if in_flight {

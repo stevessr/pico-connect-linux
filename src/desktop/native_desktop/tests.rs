@@ -111,6 +111,46 @@ mod tests {
     fn pipewire_frame_ffi_layout() {
         assert_eq!(std::mem::size_of::<PwFrame>(), unsafe { pico_pw_frame_size() });
     }
+
+    #[test]
+    fn wc_memcpy_handles_unaligned_buffers_and_boundary_sizes() {
+        let sizes = [0usize, 1, 7, 15, 16, 31, 32, 63, 64, 65, 127, 128, 4099, 65537];
+        let src_offsets = [0usize, 1, 7, 15, 16, 31, 32, 63];
+        let dst_offsets = [0usize, 1, 13, 31, 33];
+        let max_len = sizes.iter().copied().max().unwrap() + 128;
+        let mut src_buf = vec![0u8; max_len];
+        for (i, b) in src_buf.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131)).wrapping_add(i >> 3).wrapping_add(17)) as u8;
+        }
+        let mut dst_buf = vec![0xa5u8; max_len];
+        for &size in &sizes {
+            for &so in &src_offsets {
+                for &doff in &dst_offsets {
+                    dst_buf[..doff + size + 16].fill(0xa5);
+                    unsafe {
+                        pico_nvenc_wc_memcpy(
+                            dst_buf.as_mut_ptr().add(doff).cast(),
+                            src_buf.as_ptr().add(so).cast(),
+                            size,
+                        );
+                    }
+                    assert!(
+                        dst_buf[..doff].iter().all(|&b| b == 0xa5),
+                        "head clobbered for size={size} so={so} doff={doff}"
+                    );
+                    assert_eq!(
+                        &dst_buf[doff..doff + size],
+                        &src_buf[so..so + size],
+                        "data mismatch for size={size} so={so} doff={doff}"
+                    );
+                    assert!(
+                        dst_buf[doff + size..doff + size + 16].iter().all(|&b| b == 0xa5),
+                        "tail clobbered for size={size} so={so} doff={doff}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 mod slot_tests{
@@ -492,7 +532,59 @@ mod live_bench_tests {
         let pkg = crate::session::ServerConfig::default().media_package(None);
         let (pkt, kf) = encode_nvenc_slot(enc.0, 0, true, pkg, 0, VideoCodecType::KH265)?;
         anyhow::ensure!(kf && !pkt.is_empty(), "expected valid IDR after Ada PTX DMA-BUF convert");
-        eprintln!("Ada SM 8.9 PTX linear DMA-BUF: rc={rc} idr_bytes={}", pkt.len());
+        // Exercise async dual-slot band converter + partial row-band return 4 + encode_cb sync.
+        let (vk1, fd1) = VulkanNv12Stream::new_with_format(ctx.clone(), width, height, pad, false)?;
+        anyhow::ensure!(
+            unsafe { pico_nvenc_import_slot(enc.0, fd1.into_raw_fd(), vk1.mem_alloc_size, vk1.buf_size) } != 0,
+            "pico_nvenc_import_slot failed"
+        );
+        let rc_slot1 = unsafe {
+            pico_nvenc_ada_convert_dmabuf_band(
+                enc.0,
+                bo.fd.as_raw_fd(),
+                dmabuf_len,
+                bo.offset,
+                width,
+                width,
+                height,
+                bo.stride,
+                0,
+                0,
+                0,
+                1,
+                0,
+                0,
+            )
+        };
+        anyhow::ensure!(rc_slot1 > 0, "slot 1 full convert failed rc={rc_slot1}");
+        let rc_band = unsafe {
+            pico_nvenc_ada_convert_dmabuf_band(
+                enc.0,
+                bo.fd.as_raw_fd(),
+                dmabuf_len,
+                bo.offset,
+                width,
+                width,
+                height,
+                bo.stride,
+                0,
+                0,
+                0,
+                0,
+                100,
+                228,
+            )
+        };
+        anyhow::ensure!(rc_band == 4, "expected partial row-band rc=4, got {rc_band}");
+        let (pkt1, _) = encode_nvenc_slot(enc.0, 1, false, pkg, 1, VideoCodecType::KH265)?;
+        let (pkt0, _) = encode_nvenc_slot(enc.0, 0, false, pkg, 2, VideoCodecType::KH265)?;
+        anyhow::ensure!(!pkt1.is_empty() && !pkt0.is_empty(), "expected non-empty P frames after dual-slot Ada convert");
+        eprintln!(
+            "Ada SM 8.9 PTX linear DMA-BUF: rc={rc} slot1={rc_slot1} band={rc_band} idr_bytes={} p1={} p0={}",
+            pkt.len(),
+            pkt1.len(),
+            pkt0.len()
+        );
         Ok(())
     }
 

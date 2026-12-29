@@ -133,12 +133,23 @@ unsafe extern "C" {
         width: u32, height: u32, pitch: u32, fps: u32, codec: u32, kbps: u32, limited: u32,
         bit_depth_10: u32, quality_tier: u32, cuda_sched: i32, io_streams: i32, intra_refresh: i32,
         error: *mut std::ffi::c_char, error_len: usize) -> *mut c_void;
+    #[allow(dead_code)]
     pub(super) fn pico_nvenc_ada_convert(p: *mut c_void, pixels: *const u8, len: usize,
         active_w: u32, src_w: u32, src_h: u32, src_pitch: u32, transform: u32,
         is_rgb: u32, invert_y: u32, slot: u32) -> i32;
+    pub(super) fn pico_nvenc_ada_convert_band(p: *mut c_void, pixels: *const u8, len: usize,
+        active_w: u32, src_w: u32, src_h: u32, src_pitch: u32, transform: u32,
+        is_rgb: u32, invert_y: u32, slot: u32, dirty_y0: u32, dirty_y1: u32) -> i32;
+    #[cfg(test)]
     pub(super) fn pico_nvenc_ada_convert_dmabuf(p: *mut c_void, dmabuf_fd: i32, dmabuf_len: usize, offset: u32,
         active_w: u32, src_w: u32, src_h: u32, src_pitch: u32, transform: u32,
         is_rgb: u32, invert_y: u32, slot: u32) -> i32;
+    pub(super) fn pico_nvenc_ada_convert_dmabuf_band(p: *mut c_void, dmabuf_fd: i32, dmabuf_len: usize, offset: u32,
+        active_w: u32, src_w: u32, src_h: u32, src_pitch: u32, transform: u32,
+        is_rgb: u32, invert_y: u32, slot: u32, dirty_y0: u32, dirty_y1: u32) -> i32;
+    pub(super) fn pico_nvenc_ada_sync_slot(p: *mut c_void, slot: u32) -> i32;
+    #[cfg(test)]
+    pub(super) fn pico_nvenc_wc_memcpy(dst: *mut c_void, src: *const c_void, len: usize);
     pub(super) fn pico_nvenc_bitrate(p: *mut c_void, kbps: u32) -> i32;
     pub(super) fn pico_nvenc_intra_refresh_active(p: *mut c_void) -> i32;
     pub(super) fn pico_nvenc_temporal_aq_active(p: *mut c_void) -> i32;

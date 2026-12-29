@@ -16,7 +16,8 @@ R"ptx(
     .param .u32 src_pitch,
     .param .u32 dst_pitch,
     .param .u32 is_rgb,
-    .param .u32 invert_y
+    .param .u32 invert_y,
+    .param .u64 uv_dst
 )
 {
     .reg .pred %p<6>;
@@ -294,11 +295,10 @@ WRITE_WORDS:
     add.u64 %rd8, %rd5, %rd7;
     st.global.u32 [%rd5], %r30;
     st.global.u32 [%rd8], %r31;
-    mul.wide.u32 %rd9, %r2, %r4;
+    ld.param.u64 %rd9, [uv_dst];
     mul.wide.u32 %rd10, %r11, %r4;
     add.u64 %rd9, %rd9, %rd10;
     add.u64 %rd9, %rd9, %rd6;
-    add.u64 %rd9, %rd1, %rd9;
     st.global.u32 [%rd9], %r32;
 DONE:
     ret;

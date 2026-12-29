@@ -1,6 +1,7 @@
 #include "../../steamvr-driver/nvenc_direct.h"
 #include <new>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -9,8 +10,110 @@
 #if __has_include(<linux/dma-buf.h>)
 #include <linux/dma-buf.h>
 #endif
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
 
 namespace {
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2")))
+void wc_copy_avx2(uint8_t* dst, const uint8_t* src, size_t n) noexcept {
+    if (n < 64) {
+        if (n) std::memcpy(dst, src, n);
+        return;
+    }
+    const uintptr_t mis = reinterpret_cast<uintptr_t>(src) & 63u;
+    if (mis) {
+        const size_t head = 64u - mis;
+        std::memcpy(dst, src, head);
+        dst += head;
+        src += head;
+        n -= head;
+    }
+    while (n >= 64) {
+        const __m256i v0 = _mm256_stream_load_si256(reinterpret_cast<const __m256i*>(src));
+        const __m256i v1 = _mm256_stream_load_si256(reinterpret_cast<const __m256i*>(src + 32));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), v0);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + 32), v1);
+        src += 64;
+        dst += 64;
+        n -= 64;
+    }
+    if (n >= 32) {
+        const __m256i v0 = _mm256_stream_load_si256(reinterpret_cast<const __m256i*>(src));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), v0);
+        src += 32;
+        dst += 32;
+        n -= 32;
+    }
+    if (n) std::memcpy(dst, src, n);
+    _mm_mfence();
+}
+
+__attribute__((target("sse4.1")))
+void wc_copy_sse41(uint8_t* dst, const uint8_t* src, size_t n) noexcept {
+    if (n < 64) {
+        if (n) std::memcpy(dst, src, n);
+        return;
+    }
+    const uintptr_t mis = reinterpret_cast<uintptr_t>(src) & 63u;
+    if (mis) {
+        const size_t head = 64u - mis;
+        std::memcpy(dst, src, head);
+        dst += head;
+        src += head;
+        n -= head;
+    }
+    while (n >= 64) {
+        const __m128i v0 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<uint8_t*>(src)));
+        const __m128i v1 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<uint8_t*>(src + 16)));
+        const __m128i v2 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<uint8_t*>(src + 32)));
+        const __m128i v3 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<uint8_t*>(src + 48)));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), v0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 16), v1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 32), v2);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + 48), v3);
+        src += 64;
+        dst += 64;
+        n -= 64;
+    }
+    while (n >= 16) {
+        const __m128i v0 = _mm_stream_load_si128(reinterpret_cast<__m128i*>(const_cast<uint8_t*>(src)));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), v0);
+        src += 16;
+        dst += 16;
+        n -= 16;
+    }
+    if (n) std::memcpy(dst, src, n);
+    _mm_mfence();
+}
+
+void wc_memcpy(void* dst_v, const void* src_v, size_t n) noexcept {
+    if (!n) return;
+    static const int mode = []() noexcept {
+#if defined(__GNUC__) && !defined(__clang__)
+        __builtin_cpu_init();
+#endif
+        if (__builtin_cpu_supports("avx2")) return 2;
+        if (__builtin_cpu_supports("sse4.1")) return 1;
+        return 0;
+    }();
+    auto* dst = static_cast<uint8_t*>(dst_v);
+    const auto* src = static_cast<const uint8_t*>(src_v);
+    if (mode == 2) {
+        wc_copy_avx2(dst, src, n);
+    } else if (mode == 1) {
+        wc_copy_sse41(dst, src, n);
+    } else {
+        std::memcpy(dst, src, n);
+    }
+}
+#else
+void wc_memcpy(void* dst_v, const void* src_v, size_t n) noexcept {
+    if (n) std::memcpy(dst_v, src_v, n);
+}
+#endif
+
 using DevicePtr = pico_nvenc::CUdeviceptr;
 using Result = pico_nvenc::CUresult;
 constexpr const char* kAdaPtx =
@@ -74,10 +177,19 @@ struct AdaConverter {
     Result (*stream_destroy)(void*) = nullptr;
     Result (*stream_sync)(void*) = nullptr;
     Result (*download)(void*, DevicePtr, size_t) = nullptr;
+    Result (*event_create)(void**, unsigned) = nullptr;
+    Result (*event_destroy)(void*) = nullptr;
+    Result (*event_record)(void*, void*) = nullptr;
+    Result (*event_sync)(void*) = nullptr;
 
-    // Graph is a default-on pinned-host + CUDA Graph path with per-slot caching
-    // so alternating external NV12 slots avoid destroying/recreating graphs.
-    void* pinned = nullptr;
+    // Double-buffered pinned staging + per-slot CUevents so capture thread only
+    // waits for the same slot's HtoD completion while NVENC reader thread waits
+    // on `ada_done[slot]` right before encoding.
+    void* pinned[2]{};
+    void* htod_done[2]{};
+    void* ada_done[2]{};
+    bool htod_pending[2]{};
+    std::atomic<bool> ada_pending[2]{{false}, {false}};
     void* graph[2]{};
     void* graph_exec[2]{};
     bool graph_enabled = false;
@@ -104,8 +216,21 @@ struct AdaConverter {
     Result (*graph_destroy)(void*) = nullptr;
     Result (*exec_destroy)(void*) = nullptr;
 
+    bool wait_htod(uint32_t slot) noexcept {
+        if (slot >= 2 || !htod_pending[slot]) return true;
+        const Result rc = event_sync(htod_done[slot]);
+        htod_pending[slot] = false;
+        return rc == 0;
+    }
+
+    bool sync_ada_event(uint32_t slot) noexcept {
+        if (slot >= 2 || !ada_done[slot] || !event_sync) return true;
+        return event_sync(ada_done[slot]) == 0;
+    }
+
     void clear_graph_slot(uint32_t slot) {
         if (slot >= 2) return;
+        if ((graph_exec[slot] || graph[slot]) && stream && stream_sync) stream_sync(stream);
         if (graph_exec[slot] && exec_destroy) exec_destroy(graph_exec[slot]);
         if (graph[slot] && graph_destroy) graph_destroy(graph[slot]);
         graph_exec[slot] = nullptr;
@@ -116,15 +241,30 @@ struct AdaConverter {
         clear_graph_slot(0);
         clear_graph_slot(1);
     }
-    void release_graph() {
+    void disable_graph() {
+        if (stream && stream_sync) stream_sync(stream);
+        htod_pending[0] = htod_pending[1] = false;
         clear_graph();
-        if (pinned && host_free) host_free(pinned);
-        pinned=nullptr; pinned_bytes=0; graph_enabled=false;
+        graph_enabled = false;
+    }
+    void release_graph() {
+        if ((pinned[0] || pinned[1] || graph_exec[0] || graph_exec[1] || graph[0] || graph[1]) &&
+            stream && stream_sync) {
+            stream_sync(stream);
+        }
+        htod_pending[0] = htod_pending[1] = false;
+        clear_graph();
+        for (uint32_t i = 0; i < 2; ++i) {
+            if (pinned[i] && host_free) host_free(pinned[i]);
+            pinned[i] = nullptr;
+        }
+        pinned_bytes = 0;
+        graph_enabled = false;
     }
 
     void init_graph(void* lib, size_t bytes) {
         const char* setting = std::getenv("PICO_DESKTOP_CUDA_GRAPH");
-        if (setting && std::strcmp(setting, "0") == 0) return;
+        const bool explicit_off = setting && std::strcmp(setting, "0") == 0;
         const bool explicit_on = setting && std::strcmp(setting, "1") == 0;
         const size_t cap = explicit_on ? (128u * 1024u * 1024u) : (64u * 1024u * 1024u);
         if (!bytes || bytes > cap) return;
@@ -139,59 +279,100 @@ struct AdaConverter {
         exec_destroy=reinterpret_cast<decltype(exec_destroy)>(::dlsym(lib,"cuGraphExecDestroy"));
         if (!host_alloc || !host_free || !upload_async) return;
         // Write-combined pinned host memory (0x04 = CU_MEMHOSTALLOC_WRITECOMBINED) for CPU write-only staging.
-        if (host_alloc(&pinned, bytes, 0x04u) != 0 && host_alloc(&pinned, bytes, 0) != 0) return;
-        pinned_bytes=bytes;
-        if (begin_capture && end_capture && instantiate && graph_launch && graph_destroy && exec_destroy) {
-            graph_enabled=true;
+        for (uint32_t i = 0; i < 2; ++i) {
+            if (host_alloc(&pinned[i], bytes, 0x04u) != 0 && host_alloc(&pinned[i], bytes, 0) != 0) {
+                release_graph();
+                return;
+            }
+        }
+        pinned_bytes = bytes;
+        if (!explicit_off && begin_capture && end_capture && instantiate &&
+            graph_launch && graph_destroy && exec_destroy) {
+            graph_enabled = true;
         }
     }
 
     // Build once per slot for stable buffers and geometry, not once per frame.
     // 0: unsupported graph setup, safe to use direct path; -1: submitted
-    // graph failed, surface state cannot be trusted; 1: completed.
-    int run_graph(const uint8_t* pixels, size_t bytes, const GraphKey& key, uint32_t slot) {
-        if (!graph_enabled || slot >= 2 || bytes!=pinned_bytes) return 0;
-        if (!graph_exec[slot] || !graph_key_valid[slot] || !(graph_key[slot]==key)) {
+    // graph failed, surface state cannot be trusted; 1: launched asynchronously.
+    int run_graph(const uint8_t* pixels, size_t bytes, const GraphKey& key, uint32_t slot, bool wc_src) {
+        if (!graph_enabled || slot >= 2 || !pinned[slot] || bytes != pinned_bytes) return 0;
+        if (!graph_exec[slot] || !graph_key_valid[slot] || !(graph_key[slot] == key)) {
+            if (stream_sync(stream) != 0) return -1;
+            htod_pending[0] = htod_pending[1] = false;
             clear_graph_slot(slot);
-            if (begin_capture(stream,2)!=0) { release_graph(); return 0; } // RELAXED
-            const Result uploaded=upload_async(key.input,pinned,bytes,stream);
-            auto input=key.input, output=key.output;
-            auto w=key.w,coded=key.coded,h=key.h,sp=key.sp,dp=key.dp,rgb=key.rgb,inv=key.inv;
-            auto origin=key.origin,dx=key.dx,dy=key.dy;
-            void* args[]={&input,&output,&w,&coded,&h,&sp,&dp,&rgb,&inv,&origin,&dx,&dy};
-            const Result launched=uploaded==0 ? launch(key.vector?kernel:affine_kernel,
-                (coded+127)/128,(h+7)/8,1,32,4,1,0,stream,args,nullptr) : uploaded;
-            const Result ended=end_capture(stream,&graph[slot]);
-            if (ended!=0) {
+            if (begin_capture(stream, 2) != 0) { disable_graph(); return 0; } // RELAXED
+            const Result uploaded = upload_async(key.input, pinned[slot], bytes, stream);
+            auto input = key.input, output = key.output;
+            auto uv_dst = key.output + uint64_t(key.h) * key.dp;
+            auto w = key.w, coded = key.coded, h = key.h, sp = key.sp, dp = key.dp, rgb = key.rgb, inv = key.inv;
+            auto origin = key.origin, dx = key.dx, dy = key.dy;
+            void* vec_args[] = {&input, &output, &w, &coded, &h, &sp, &dp, &rgb, &inv, &uv_dst};
+            void* aff_args[] = {&input, &output, &w, &coded, &h, &sp, &dp, &rgb, &inv, &origin, &dx, &dy};
+            const Result launched = uploaded == 0 ? launch(
+                key.vector ? kernel : affine_kernel,
+                (coded + 127) / 128, (h + 7) / 8, 1, 32, 4, 1, 0, stream,
+                key.vector ? vec_args : aff_args, nullptr) : uploaded;
+            const Result ended = end_capture(stream, &graph[slot]);
+            if (ended != 0) {
                 // EndCapture errors can indicate an invalidated capture;
                 // never submit direct work to a stream of uncertain state.
                 return -1;
             }
-            if (uploaded!=0 || launched!=0 || !graph[slot] || instantiate(&graph_exec[slot],graph[slot],0)!=0) {
-                release_graph(); return 0;
+            if (uploaded != 0 || launched != 0 || !graph[slot] || instantiate(&graph_exec[slot], graph[slot], 0) != 0) {
+                disable_graph();
+                return 0;
             }
-            graph_key[slot]=key;
-            graph_key_valid[slot]=true;
+            graph_key[slot] = key;
+            graph_key_valid[slot] = true;
         }
-        std::memcpy(pinned,pixels,bytes);
-        const Result submitted=graph_launch(graph_exec[slot],stream);
-        const Result completed=stream_sync(stream);
-        return submitted==0 && completed==0 ? 1 : -1;
+        if (!wait_htod(slot)) return -1;
+        if (wc_src) {
+            wc_memcpy(pinned[slot], pixels, bytes);
+        } else {
+            std::memcpy(pinned[slot], pixels, bytes);
+        }
+        if (graph_launch(graph_exec[slot], stream) != 0) return -1;
+        if (event_record(htod_done[slot], stream) != 0) return -1;
+        htod_pending[slot] = true;
+        if (event_record(ada_done[slot], stream) != 0) return -1;
+        ada_pending[slot].store(true, std::memory_order_release);
+        return 1;
     }
 
-    // Prefer pinned HtoDAsync on `stream` so conversion kernel ordering avoids
-    // synchronizing the default stream.
-    bool upload_async_or_ready(DevicePtr dst, const uint8_t* pixels, size_t bytes) {
-        if (pinned && upload_async && bytes == pinned_bytes) {
-            std::memcpy(pinned, pixels, bytes);
-            return upload_async(dst, pinned, bytes, stream) == 0;
+    // Prefer per-slot pinned HtoDAsync on `stream`, recording `htod_done[slot]`
+    // immediately after the DMA copy so capture can return without waiting on PTX.
+    bool upload_async_or_ready(uint32_t slot, DevicePtr dst, const uint8_t* pixels, size_t bytes, bool wc_src) {
+        if (slot < 2 && pinned[slot] && upload_async && bytes <= pinned_bytes) {
+            if (!wait_htod(slot)) return false;
+            if (wc_src) {
+                wc_memcpy(pinned[slot], pixels, bytes);
+            } else {
+                std::memcpy(pinned[slot], pixels, bytes);
+            }
+            if (upload_async(dst, pinned[slot], bytes, stream) != 0) return false;
+            if (event_record(htod_done[slot], stream) != 0) return false;
+            htod_pending[slot] = true;
+            return true;
         }
+        // Fallback when pinned host staging is unavailable: sync `stream` first so
+        // default-stream upload never overwrites `staging` while an earlier PTX reads it.
+        if (stream_sync(stream) != 0) return false;
+        htod_pending[0] = htod_pending[1] = false;
         return upload_ready(dst, pixels, bytes);
     }
 
     void release() {
         if (stream && stream_sync) stream_sync(stream);
         release_graph();
+        for (uint32_t i = 0; i < 2; ++i) {
+            if (htod_done[i] && event_destroy) event_destroy(htod_done[i]);
+            if (ada_done[i] && event_destroy) event_destroy(ada_done[i]);
+            htod_done[i] = nullptr;
+            ada_done[i] = nullptr;
+            htod_pending[i] = false;
+            ada_pending[i].store(false, std::memory_order_relaxed);
+        }
         if (staging && free_mem) free_mem(staging);
         if (module && unload) unload(module);
         if (stream && stream_destroy) stream_destroy(stream);
@@ -214,8 +395,13 @@ struct AdaConverter {
         stream_destroy = reinterpret_cast<decltype(stream_destroy)>(::dlsym(lib, "cuStreamDestroy_v2"));
         stream_sync = reinterpret_cast<decltype(stream_sync)>(::dlsym(lib, "cuStreamSynchronize"));
         download = reinterpret_cast<decltype(download)>(::dlsym(lib, "cuMemcpyDtoH_v2"));
+        event_create = reinterpret_cast<decltype(event_create)>(::dlsym(lib, "cuEventCreate"));
+        event_destroy = reinterpret_cast<decltype(event_destroy)>(::dlsym(lib, "cuEventDestroy_v2"));
+        event_record = reinterpret_cast<decltype(event_record)>(::dlsym(lib, "cuEventRecord"));
+        event_sync = reinterpret_cast<decltype(event_sync)>(::dlsym(lib, "cuEventSynchronize"));
         if (!get_device || !get_attr || !load || !get_fn || !unload || !free_mem ||
-            !alloc || !upload || !launch || !stream_create || !stream_destroy || !stream_sync || !download) return false;
+            !alloc || !upload || !launch || !stream_create || !stream_destroy || !stream_sync ||
+            !download || !event_create || !event_destroy || !event_record || !event_sync) return false;
         int device = 0, major = 0, minor = 0;
         // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR/MINOR.
         if (get_device(&device) != 0 || get_attr(&major, 75, device) != 0 ||
@@ -227,6 +413,13 @@ struct AdaConverter {
             release();
             return false;
         }
+        // CU_EVENT_DISABLE_TIMING = 0x02u; inherits context's BLOCKING_SYNC policy.
+        for (uint32_t i = 0; i < 2; ++i) {
+            if (event_create(&htod_done[i], 0x02u) != 0 || event_create(&ada_done[i], 0x02u) != 0) {
+                release();
+                return false;
+            }
+        }
         capacity = bytes;
         // Check real GPU output before modifying the encoder-owned surface.
         // Return to Vulkan if JIT, channel order, padding or rotations disagree.
@@ -234,32 +427,48 @@ struct AdaConverter {
             release();
             return false;
         }
-        init_graph(lib,bytes);
+        init_graph(lib, bytes);
         available = true;
         return true;
     }
 
+    bool run_vector(DevicePtr input, DevicePtr y_dst, DevicePtr uv_dst, uint32_t active_w,
+                    uint32_t coded_w, uint32_t h, uint32_t src_pitch, uint32_t dst_pitch,
+                    uint32_t is_rgb, uint32_t invert_y, bool sync) {
+        void* args[] = {&input, &y_dst, &active_w, &coded_w, &h, &src_pitch,
+                        &dst_pitch, &is_rgb, &invert_y, &uv_dst};
+        const Result launched = launch(kernel,
+            (coded_w + 127) / 128, (h + 7) / 8, 1, 32, 4, 1, 0, stream, args, nullptr);
+        if (launched != 0) return false;
+        return !sync || stream_sync(stream) == 0;
+    }
+
     bool run(DevicePtr input, DevicePtr output, uint32_t active_w, uint32_t coded_w, uint32_t h,
              uint32_t src_pitch, uint32_t dst_pitch, uint32_t is_rgb, uint32_t invert_y,
-             const Affine& map, bool vector_path) {
+             const Affine& map, bool vector_path, bool sync = true) {
+        if (vector_path) {
+            const DevicePtr uv_dst = output + uint64_t(h) * dst_pitch;
+            return run_vector(input, output, uv_dst, active_w, coded_w, h,
+                              src_pitch, dst_pitch, is_rgb, invert_y, sync);
+        }
         int32_t origin = map.origin, dx = map.dx, dy = map.dy;
         void* args[] = {&input, &output, &active_w, &coded_w, &h, &src_pitch,
                         &dst_pitch, &is_rgb, &invert_y, &origin, &dx, &dy};
-        const Result launched = launch(vector_path ? kernel : affine_kernel,
+        const Result launched = launch(affine_kernel,
             (coded_w + 127) / 128, (h + 7) / 8, 1, 32, 4, 1, 0, stream, args, nullptr);
-        const Result completed = stream_sync(stream);
-        return launched == 0 && completed == 0;
+        if (launched != 0) return false;
+        return !sync || stream_sync(stream) == 0;
     }
 
     bool run_scaled(DevicePtr input, DevicePtr output, uint32_t w, uint32_t coded, uint32_t h,
                     uint32_t sp, uint32_t dp, uint32_t rgb, uint32_t inv, const Affine& map,
-                    uint32_t lw, uint32_t lh) {
+                    uint32_t lw, uint32_t lh, bool sync = true) {
         int32_t origin=map.origin, dx=map.dx, dy=map.dy;
         float sx=float(lw)/float(w), sy=float(lh)/float(h);
         void* args[]={&input,&output,&w,&coded,&h,&sp,&dp,&rgb,&inv,&origin,&dx,&dy,&lw,&lh,&sx,&sy};
         const Result launched=launch(scale_kernel,(coded+127)/128,(h+7)/8,1,32,4,1,0,stream,args,nullptr);
-        const Result completed=stream_sync(stream);
-        return launched==0 && completed==0;
+        if (launched != 0) return false;
+        return !sync || stream_sync(stream) == 0;
     }
 
     // Pageable synchronous HtoD may return before DMA completes on the
@@ -388,6 +597,42 @@ struct AdaConverter {
                 }
             }
         }
+        // Verify upright partial dirty row-band update preserves untouched rows
+        // and writes exact Y + UV planes for the updated band [2..4).
+        if (ok) {
+            constexpr uint32_t coded = sw + 4;
+            uint8_t base_in[sp * sh]{};
+            uint8_t mod_in[sp * sh]{};
+            for (uint32_t i = 0; i < sw * sh; ++i) {
+                base_in[i * 4] = uint8_t((i * 29 + 13) & 0xff);
+                base_in[i * 4 + 1] = uint8_t((i * 53 + 7) & 0xff);
+                base_in[i * 4 + 2] = uint8_t((i * 97 + 41) & 0xff);
+                base_in[i * 4 + 3] = 0xff;
+                mod_in[i * 4] = (i >= sw * 2) ? uint8_t((i * 83 + 199) & 0xff) : base_in[i * 4];
+                mod_in[i * 4 + 1] = (i >= sw * 2) ? uint8_t((i * 17 + 131) & 0xff) : base_in[i * 4 + 1];
+                mod_in[i * 4 + 2] = (i >= sw * 2) ? uint8_t((i * 61 + 211) & 0xff) : base_in[i * 4 + 2];
+                mod_in[i * 4 + 3] = 0xff;
+            }
+            for (uint32_t limited = 0; limited < 2 && ok; ++limited) {
+                uint8_t expected[dp * sh * 3 / 2]{};
+                uint8_t actual[dp * sh * 3 / 2]{};
+                ok = upload_ready(test_input, mod_in, sizeof(mod_in))
+                    && run_vector(test_input, test_output, test_output + uint64_t(sh) * dp,
+                                  sw, coded, sh, sp, dp, limited << 1, 0, true)
+                    && download(expected, test_output, sizeof(expected)) == 0
+                    && upload_ready(test_input, base_in, sizeof(base_in))
+                    && run_vector(test_input, test_output, test_output + uint64_t(sh) * dp,
+                                  sw, coded, sh, sp, dp, limited << 1, 0, true)
+                    && upload_ready(test_input, mod_in + 2 * sp, 2 * sp)
+                    && run_vector(test_input, test_output + uint64_t(2) * dp,
+                                  test_output + uint64_t(sh) * dp + uint64_t(1) * dp,
+                                  sw, coded, 2, sp, dp, limited << 1, 0, true)
+                    && download(actual, test_output, sizeof(actual)) == 0;
+                for (uint32_t y = 0; y < sh * 3 / 2 && ok; ++y)
+                    for (uint32_t x = 0; x < coded && ok; ++x)
+                        ok = actual[y * dp + x] == expected[y * dp + x];
+            }
+        }
         free_mem(test_output); free_mem(test_input);
         return ok;
     }
@@ -395,7 +640,7 @@ struct AdaConverter {
     int convert(void* lib, DevicePtr output, uint32_t coded_w, uint32_t h, uint32_t dst_pitch,
                 const uint8_t* pixels, size_t len, uint32_t active_w, uint32_t src_w, uint32_t src_h,
                 uint32_t src_pitch, uint32_t transform, uint32_t is_rgb, uint32_t invert_y,
-                uint32_t slot) {
+                uint32_t slot, bool wc_src, uint32_t dirty_y0, uint32_t dirty_y1) {
         Affine map{};
         const uint32_t lw=(transform&1)?src_h:src_w, lh=(transform&1)?src_w:src_h;
         const bool scaled=lw!=active_w || lh!=h;
@@ -409,21 +654,43 @@ struct AdaConverter {
         if (!available || bytes != capacity) return 0;
         // A runtime failure after launch is fatal to this native worker. Do not
         // reuse a potentially corrupted CUDA/Vulkan shared surface.
-        // The scaled kernel retains direct submission; graph acceleration
-        // is used for stable exact-size vector/affine conversions on both slots.
         if (scaled) {
-            if (!upload_async_or_ready(staging,pixels,bytes)) return -1;
-            return run_scaled(staging,output,active_w,coded_w,h,src_pitch,dst_pitch,is_rgb,invert_y,map,lw,lh)?3:-1;
+            if (!upload_async_or_ready(slot, staging, pixels, bytes, wc_src)) return -1;
+            if (!run_scaled(staging, output, active_w, coded_w, h, src_pitch, dst_pitch,
+                            is_rgb, invert_y, map, lw, lh, false)) return -1;
+            if (event_record(ada_done[slot], stream) != 0) return -1;
+            ada_pending[slot].store(true, std::memory_order_release);
+            return 3;
         }
-        const bool vector_path=transform==0 && src_pitch%16==0;
-        const GraphKey key{staging,output,active_w,coded_w,h,src_pitch,dst_pitch,is_rgb,invert_y,
-                           map.origin,map.dx,map.dy,vector_path};
-        const int graph_result=run_graph(pixels,bytes,key,slot);
-        if (graph_result<0) return -1;
-        if (graph_result>0) return 2;
-        if (!upload_async_or_ready(staging,pixels,bytes)) return -1;
-        return run(staging,output,active_w,coded_w,h,src_pitch,dst_pitch,is_rgb,invert_y,
-                   map,vector_path) ? 1 : -1;
+        const bool vector_path = transform == 0 && src_pitch % 16 == 0;
+        const bool partial_band = vector_path && invert_y == 0 &&
+            dirty_y1 > dirty_y0 && dirty_y1 <= h &&
+            (dirty_y0 % 2 == 0) && (dirty_y1 % 2 == 0) &&
+            (dirty_y1 - dirty_y0) < (h / 2);
+        if (partial_band) {
+            const uint32_t band_h = dirty_y1 - dirty_y0;
+            const size_t src_off = size_t(dirty_y0) * src_pitch;
+            const size_t band_bytes = size_t(band_h) * src_pitch;
+            if (!upload_async_or_ready(slot, staging, pixels + src_off, band_bytes, wc_src)) return -1;
+            const DevicePtr y_dst = output + uint64_t(dirty_y0) * dst_pitch;
+            const DevicePtr uv_dst = output + uint64_t(h) * dst_pitch + uint64_t(dirty_y0 / 2) * dst_pitch;
+            if (!run_vector(staging, y_dst, uv_dst, active_w, coded_w, band_h,
+                            src_pitch, dst_pitch, is_rgb, 0, false)) return -1;
+            if (event_record(ada_done[slot], stream) != 0) return -1;
+            ada_pending[slot].store(true, std::memory_order_release);
+            return 4;
+        }
+        const GraphKey key{staging, output, active_w, coded_w, h, src_pitch, dst_pitch, is_rgb, invert_y,
+                           map.origin, map.dx, map.dy, vector_path};
+        const int graph_result = run_graph(pixels, bytes, key, slot, wc_src);
+        if (graph_result < 0) return -1;
+        if (graph_result > 0) return 2;
+        if (!upload_async_or_ready(slot, staging, pixels, bytes, wc_src)) return -1;
+        if (!run(staging, output, active_w, coded_w, h, src_pitch, dst_pitch, is_rgb, invert_y,
+                 map, vector_path, false)) return -1;
+        if (event_record(ada_done[slot], stream) != 0) return -1;
+        ada_pending[slot].store(true, std::memory_order_release);
+        return 1;
     }
 };
 
@@ -496,6 +763,15 @@ struct DesktopEncoder {
     std::vector<uint8_t> au;
     AdaConverter ada;
     DmabufMmapCache dmabuf_mmaps;
+
+    bool wait_ada_slot(uint32_t slot) noexcept {
+        if (slot >= 2) return false;
+        if (!ada.ada_pending[slot].exchange(false, std::memory_order_acq_rel)) return true;
+        return encoder.WithDesktopCuda([&](void*, DevicePtr, uint32_t, uint32_t, uint32_t) {
+            return ada.sync_ada_event(slot) ? 1 : 0;
+        }, false) == 1;
+    }
+
     ~DesktopEncoder() {
         dmabuf_mmaps.clear();
         if (ada.attempted) encoder.WithDesktopCuda([&](void*, DevicePtr, uint32_t, uint32_t, uint32_t) {
@@ -548,26 +824,36 @@ void* pico_nvenc_open(const uint8_t* uuid, int fd, uint64_t allocation, uint64_t
     delete d;
     return nullptr;
 }
-// Returns 3 for scaled, 2 for graph, 1 for direct success, 0 on unsupported device/geometry/JIT and -1 on
-// a runtime fault. Caller must already have released Vulkan ownership.
+// Returns 4 for partial dirty row-band, 3 for scaled, 2 for graph, 1 for direct success,
+// 0 on unsupported device/geometry/JIT and -1 on a runtime fault.
+// Caller must already have released Vulkan ownership.
+int pico_nvenc_ada_convert_band(void* ptr, const uint8_t* pixels, size_t len,
+                                uint32_t active_w, uint32_t src_w, uint32_t src_h,
+                                uint32_t src_pitch, uint32_t transform, uint32_t is_rgb,
+                                uint32_t invert_y, uint32_t slot,
+                                uint32_t dirty_y0, uint32_t dirty_y1) noexcept {
+    try {
+        if (!ptr || slot > 1) return -1;
+        auto* d = static_cast<DesktopEncoder*>(ptr);
+        return d->encoder.WithDesktopCuda([&](void* lib, DevicePtr dst, uint32_t w, uint32_t h, uint32_t pitch) {
+            return d->ada.convert(lib, dst, w, h, pitch, pixels, len, active_w, src_w, src_h,
+                                  src_pitch, transform, is_rgb, invert_y, slot, false, dirty_y0, dirty_y1);
+        }, slot == 1);
+    } catch (...) { return -1; }
+}
 int pico_nvenc_ada_convert(void* ptr, const uint8_t* pixels, size_t len,
                           uint32_t active_w, uint32_t src_w, uint32_t src_h,
                           uint32_t src_pitch, uint32_t transform, uint32_t is_rgb,
                           uint32_t invert_y, uint32_t slot) noexcept {
-    try {
-        if(slot>1)return -1;
-        auto* d = static_cast<DesktopEncoder*>(ptr);
-        return d->encoder.WithDesktopCuda([&](void* lib, DevicePtr dst, uint32_t w, uint32_t h, uint32_t pitch) {
-            return d->ada.convert(lib, dst, w, h, pitch, pixels, len, active_w, src_w, src_h,
-                                  src_pitch, transform, is_rgb, invert_y, slot);
-        },slot==1);
-    } catch (...) { return -1; }
+    return pico_nvenc_ada_convert_band(ptr, pixels, len, active_w, src_w, src_h,
+                                       src_pitch, transform, is_rgb, invert_y, slot, 0, 0);
 }
-// Direct linear DMA-BUF -> Ada SM 8.9 PTX / CUDA Graph converter (zero intermediate CPU copy).
-int pico_nvenc_ada_convert_dmabuf(void* ptr, int dmabuf_fd, size_t dmabuf_len, uint32_t offset,
-                                  uint32_t active_w, uint32_t src_w, uint32_t src_h,
-                                  uint32_t src_pitch, uint32_t transform, uint32_t is_rgb,
-                                  uint32_t invert_y, uint32_t slot) noexcept {
+// Direct linear DMA-BUF -> Ada SM 8.9 PTX / CUDA Graph converter (WC VMOVNTDQA staging + async CUevent).
+int pico_nvenc_ada_convert_dmabuf_band(void* ptr, int dmabuf_fd, size_t dmabuf_len, uint32_t offset,
+                                       uint32_t active_w, uint32_t src_w, uint32_t src_h,
+                                       uint32_t src_pitch, uint32_t transform, uint32_t is_rgb,
+                                       uint32_t invert_y, uint32_t slot,
+                                       uint32_t dirty_y0, uint32_t dirty_y1) noexcept {
     try {
         if (!ptr || dmabuf_fd < 0 || slot > 1 || dmabuf_len == 0 || offset >= dmabuf_len) return -1;
         const size_t min_len = static_cast<size_t>(offset) + static_cast<size_t>(src_pitch) * src_h;
@@ -592,7 +878,7 @@ int pico_nvenc_ada_convert_dmabuf(void* ptr, int dmabuf_fd, size_t dmabuf_len, u
         const size_t avail = dmabuf_len - offset;
         const int rc = d->encoder.WithDesktopCuda([&](void* lib, DevicePtr dst, uint32_t w, uint32_t h, uint32_t pitch) {
             return d->ada.convert(lib, dst, w, h, pitch, pixels, avail, active_w, src_w, src_h,
-                                  src_pitch, transform, is_rgb, invert_y, slot);
+                                  src_pitch, transform, is_rgb, invert_y, slot, true, dirty_y0, dirty_y1);
         }, slot == 1);
 #if __has_include(<linux/dma-buf.h>)
         struct dma_buf_sync sync_end{};
@@ -604,6 +890,22 @@ int pico_nvenc_ada_convert_dmabuf(void* ptr, int dmabuf_fd, size_t dmabuf_len, u
         }
         return rc;
     } catch (...) { return -1; }
+}
+int pico_nvenc_ada_convert_dmabuf(void* ptr, int dmabuf_fd, size_t dmabuf_len, uint32_t offset,
+                                  uint32_t active_w, uint32_t src_w, uint32_t src_h,
+                                  uint32_t src_pitch, uint32_t transform, uint32_t is_rgb,
+                                  uint32_t invert_y, uint32_t slot) noexcept {
+    return pico_nvenc_ada_convert_dmabuf_band(ptr, dmabuf_fd, dmabuf_len, offset, active_w, src_w,
+                                              src_h, src_pitch, transform, is_rgb, invert_y, slot, 0, 0);
+}
+int pico_nvenc_ada_sync_slot(void* ptr, uint32_t slot) noexcept {
+    try {
+        if (!ptr || slot > 1) return 0;
+        return static_cast<DesktopEncoder*>(ptr)->wait_ada_slot(slot) ? 1 : 0;
+    } catch (...) { return 0; }
+}
+void pico_nvenc_wc_memcpy(void* dst, const void* src, size_t len) noexcept {
+    if (dst && src && len) wc_memcpy(dst, src, len);
 }
 int pico_nvenc_bitrate(void* ptr, uint32_t kbps) noexcept {
     try { return static_cast<DesktopEncoder*>(ptr)->encoder.ReconfigureBitrate(kbps); }
@@ -627,7 +929,9 @@ int pico_nvenc_io_streams_bound(void* ptr) noexcept {
 }
 int pico_nvenc_frame(void* ptr, int idr, const uint8_t** data, size_t* len) noexcept {
     try {
+        if (!ptr) return 0;
         auto* d = static_cast<DesktopEncoder*>(ptr);
+        if (!d->wait_ada_slot(0)) return 0;
         bool keyframe = false;
         if (!d->encoder.EncodeEye(0, idr != 0, d->au, keyframe)) return 0;
         *data = d->au.data();
@@ -656,15 +960,21 @@ int pico_nvenc_enable_snapshot(void* ptr) noexcept {
     try{return static_cast<DesktopEncoder*>(ptr)->encoder.EnableDesktopSnapshot();}catch(...){return 0;}
 }
 int pico_nvenc_copy_snapshot(void* ptr) noexcept {
-    try{return static_cast<DesktopEncoder*>(ptr)->encoder.CopyDesktopSnapshot();}catch(...){return 0;}
+    try {
+        if (!ptr) return 0;
+        auto* d = static_cast<DesktopEncoder*>(ptr);
+        if (!d->wait_ada_slot(0)) return 0;
+        return d->encoder.CopyDesktopSnapshot();
+    } catch (...) { return 0; }
 }
 using PicoNvencBitstreamCb = void (*)(const uint8_t* data, size_t len, int keyframe, void* user);
 
 int pico_nvenc_encode_cb(void* ptr, uint32_t slot, int idr,
                          PicoNvencBitstreamCb cb, void* user) noexcept {
     try {
-        if (slot > 1 || !cb) return 0;
+        if (!ptr || slot > 1 || !cb) return 0;
         auto* d = static_cast<DesktopEncoder*>(ptr);
+        if (!d->wait_ada_slot(slot)) return 0;
         return d->encoder.WithDesktopBitstream(idr != 0, slot == 1,
             [&](const pico_nvenc::DirectStereoNvenc::BitstreamView& view) {
                 cb(view.data, view.size, view.idr ? 1 : 0, user);
@@ -678,6 +988,7 @@ int pico_nvenc_encode_cb_timeline(void* ptr, uint32_t slot, int idr,
     try {
         if (!ptr || slot > 1 || !cb) return 0;
         auto* d = static_cast<DesktopEncoder*>(ptr);
+        if (!d->wait_ada_slot(slot)) return 0;
         return d->encoder.WithDesktopBitstreamTimeline(idr != 0, slot == 1, wait_val, signal_val,
             [&](const pico_nvenc::DirectStereoNvenc::BitstreamView& view) {
                 cb(view.data, view.size, view.idr ? 1 : 0, user);
@@ -687,8 +998,9 @@ int pico_nvenc_encode_cb_timeline(void* ptr, uint32_t slot, int idr,
 
 int pico_nvenc_slot_frame(void* ptr,uint32_t slot,int idr,const uint8_t** data,size_t* len) noexcept {
     try{
-        if(slot>1)return 0;
+        if(!ptr || slot>1)return 0;
         auto* d=static_cast<DesktopEncoder*>(ptr);
+        if(!d->wait_ada_slot(slot))return 0;
         bool keyframe=false;
         if(!d->encoder.EncodeEye(0,idr!=0,d->au,keyframe,slot==1))return 0;
         *data=d->au.data();*len=d->au.size();return 1;
