@@ -563,57 +563,50 @@ static int encode_direct_dmabuf(PicoVkVideo *s, unsigned num_planes,
     uint64_t wait_sem_val[2] = {vkf->sem_value[0], multiplane ? 0 : vkf->sem_value[1]};
     uint64_t sig_sem_val[2] = {vkf->sem_value[0] + 1, multiplane ? 0 : (vkf->sem_value[1] + 1)};
 
-    VkImageMemoryBarrier barriers[3] = {0};
-    uint32_t nb = 0;
-    barriers[nb++] = (VkImageMemoryBarrier){
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .srcAccessMask = 0,
-        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
-        .oldLayout = src->layout,
-        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
-        .dstQueueFamilyIndex = dc->queue_family,
-        .image = src->image,
-        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-    };
-    barriers[nb++] = (VkImageMemoryBarrier){
-        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-        .srcAccessMask = 0,
-        .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-        .oldLayout = vkf->layout[0],
-        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-        .srcQueueFamilyIndex = vkf->queue_family[0],
-        .dstQueueFamilyIndex = dc->queue_family,
-        .image = vkf->img[0],
-        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-    };
-    if (!multiplane) {
-        barriers[nb++] = (VkImageMemoryBarrier){
-            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
-            .srcAccessMask = 0,
-            .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
-            .oldLayout = vkf->layout[1],
-            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-            .srcQueueFamilyIndex = vkf->queue_family[1],
-            .dstQueueFamilyIndex = dc->queue_family,
-            .image = vkf->img[1],
-            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
-        };
-    }
     if (dc->cmd_barrier2) {
-        VkImageMemoryBarrier2 b2[3] = {0};
-        for (uint32_t i = 0; i < nb; i++) {
-            b2[i].sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
-            b2[i].srcStageMask = VK_PIPELINE_STAGE_2_NONE;
-            b2[i].srcAccessMask = 0;
-            b2[i].dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
-            b2[i].dstAccessMask = i == 0 ? VK_ACCESS_2_SHADER_READ_BIT : VK_ACCESS_2_SHADER_WRITE_BIT;
-            b2[i].oldLayout = barriers[i].oldLayout;
-            b2[i].newLayout = barriers[i].newLayout;
-            b2[i].srcQueueFamilyIndex = barriers[i].srcQueueFamilyIndex;
-            b2[i].dstQueueFamilyIndex = barriers[i].dstQueueFamilyIndex;
-            b2[i].image = barriers[i].image;
-            b2[i].subresourceRange = barriers[i].subresourceRange;
+        VkImageMemoryBarrier2 b2[3] = {
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
+                .srcAccessMask = 0,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+                .oldLayout = src->layout,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+                .dstQueueFamilyIndex = dc->queue_family,
+                .image = src->image,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
+                .srcAccessMask = 0,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+                .oldLayout = vkf->layout[0],
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = vkf->queue_family[0],
+                .dstQueueFamilyIndex = dc->queue_family,
+                .image = vkf->img[0],
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            },
+        };
+        uint32_t nb = 2;
+        if (!multiplane) {
+            b2[nb++] = (VkImageMemoryBarrier2){
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+                .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
+                .srcAccessMask = 0,
+                .dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+                .dstAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT,
+                .oldLayout = vkf->layout[1],
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = vkf->queue_family[1],
+                .dstQueueFamilyIndex = dc->queue_family,
+                .image = vkf->img[1],
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            };
         }
         VkDependencyInfo dep = {
             .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
@@ -622,6 +615,44 @@ static int encode_direct_dmabuf(PicoVkVideo *s, unsigned num_planes,
         };
         dc->cmd_barrier2(cb, &dep);
     } else {
+        VkImageMemoryBarrier barriers[3] = {
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = 0,
+                .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+                .oldLayout = src->layout,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_FOREIGN_EXT,
+                .dstQueueFamilyIndex = dc->queue_family,
+                .image = src->image,
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            },
+            {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = 0,
+                .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                .oldLayout = vkf->layout[0],
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = vkf->queue_family[0],
+                .dstQueueFamilyIndex = dc->queue_family,
+                .image = vkf->img[0],
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            },
+        };
+        uint32_t nb = 2;
+        if (!multiplane) {
+            barriers[nb++] = (VkImageMemoryBarrier){
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = 0,
+                .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                .oldLayout = vkf->layout[1],
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = vkf->queue_family[1],
+                .dstQueueFamilyIndex = dc->queue_family,
+                .image = vkf->img[1],
+                .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1},
+            };
+        }
         dc->cmd_barrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                         0, 0, NULL, 0, NULL, nb, barriers);
     }
