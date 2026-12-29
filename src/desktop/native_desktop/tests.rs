@@ -147,14 +147,17 @@ mod slot_tests{
 
     #[test]
     fn nvenc_quality_tier_selects_speed_or_quality() {
-        assert_eq!(super::nvenc_quality_tier(60, 1920, 1080, 1, false, false), 1);
-        assert_eq!(super::nvenc_quality_tier(60, 2560, 1600, 1, false, false), 1);
-        assert_eq!(super::nvenc_quality_tier(61, 1920, 1080, 1, false, false), 0);
-        assert_eq!(super::nvenc_quality_tier(165, 2560, 1600, 1, false, false), 0);
-        assert_eq!(super::nvenc_quality_tier(60, 1920, 1080, 2, false, false), 0);
-        assert_eq!(super::nvenc_quality_tier(60, 1920, 1080, 1, true, false), 0);
-        assert_eq!(super::nvenc_quality_tier(60, 1920, 1080, 1, false, true), 0);
-        assert_eq!(super::nvenc_quality_tier(60, 3840, 2160, 1, false, false), 0);
+        use crate::media::encoder::NvencQualityMode;
+        assert_eq!(super::nvenc_quality_tier(NvencQualityMode::Auto, 60, 1920, 1080, 1, false, false), 1);
+        assert_eq!(super::nvenc_quality_tier(NvencQualityMode::Auto, 60, 2560, 1600, 1, false, false), 1);
+        assert_eq!(super::nvenc_quality_tier(NvencQualityMode::Auto, 61, 1920, 1080, 1, false, false), 0);
+        assert_eq!(super::nvenc_quality_tier(NvencQualityMode::Auto, 165, 2560, 1600, 1, false, false), 0);
+        assert_eq!(super::nvenc_quality_tier(NvencQualityMode::Auto, 60, 1920, 1080, 2, false, false), 0);
+        assert_eq!(super::nvenc_quality_tier(NvencQualityMode::Auto, 60, 1920, 1080, 1, true, false), 0);
+        assert_eq!(super::nvenc_quality_tier(NvencQualityMode::Auto, 60, 1920, 1080, 1, false, true), 0);
+        assert_eq!(super::nvenc_quality_tier(NvencQualityMode::Auto, 60, 3840, 2160, 1, false, false), 0);
+        assert_eq!(super::nvenc_quality_tier(NvencQualityMode::Speed, 60, 1920, 1080, 1, false, false), 0);
+        assert_eq!(super::nvenc_quality_tier(NvencQualityMode::Quality, 165, 3840, 2160, 3, true, true), 1);
     }
 
     #[test]
@@ -241,6 +244,7 @@ mod live_bench_tests {
                 0,
                 0,
                 0,
+                -1,
                 -1,
                 -1,
                 error.as_mut_ptr(),
@@ -457,6 +461,7 @@ mod live_bench_tests {
                 0,
                 -1,
                 -1,
+                -1,
                 error.as_mut_ptr(),
                 error.len(),
             )
@@ -518,6 +523,7 @@ mod live_bench_tests {
                 1,
                 -1,
                 -1,
+                -1,
                 error.as_mut_ptr(),
                 error.len(),
             )
@@ -571,6 +577,7 @@ mod live_bench_tests {
                 0,
                 0,
                 0,
+                -1,
                 -1,
                 -1,
                 error.as_mut_ptr(),
@@ -644,6 +651,7 @@ mod live_bench_tests {
                 0,
                 0,
                 0,
+                -1,
                 -1,
                 -1,
                 error.as_mut_ptr(),
@@ -758,6 +766,7 @@ mod live_bench_tests {
                     u32::from(ctx.color_shader),
                     u32::from(bit_depth_10),
                     tier,
+                    -1,
                     -1,
                     -1,
                     error.as_mut_ptr(),
@@ -894,5 +903,108 @@ mod live_bench_tests {
         cache.insert(key(4, 0), 2);
         assert_eq!(cache.len(), 2);
         assert_eq!(cache.get(key(4, 0)), None);
+    }
+
+    #[test]
+    #[ignore = "verifies and benchmarks NVENC intra_refresh, quality_tier, and cuda_sched tuning matrix on RTX 4070m"]
+    fn live_nvenc_tuning_matrix() -> Result<()> {
+        use crate::desktop::gbm::{DRM_FORMAT_XRGB8888, GbmDevice};
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let ctx = VulkanNv12Context::shared_nvidia(None)?;
+        let (width, height, fps) = (1920u32, 1080u32, 60u32);
+        let pad = (32 - (width % 32)) % 32;
+        let node = crate::media::gpu::encoder_gpus()
+            .into_iter()
+            .find(|g| g.supports(crate::media::encoder::EncoderBackend::Nvenc))
+            .map(|g| g.node)
+            .context("missing NVIDIA render node")?;
+        let gbm = GbmDevice::open_path(&node)?;
+        let bo = gbm.alloc_linear(width, height, DRM_FORMAT_XRGB8888)?;
+        let (fmt, swap) = drm_fourcc_to_vk(DRM_FORMAT_XRGB8888).context("fmt")?;
+        let pkg = crate::media::dynamic_packet::VideoPacketFormat {
+            kind: crate::proto::ps_rpc::package_config::PackageType::KRaw,
+            legacy_dynamic: false,
+        };
+
+        for (label, quality_tier, cuda_sched, intra_refresh, expect_gdr, expect_taq) in [
+            ("tier0+blocking+gdr", 0u32, 4i32, 1i32, true, false),
+            ("tier0+blocking+no-gdr", 0u32, 4i32, 0i32, false, false),
+            ("tier1+blocking+gdr", 1u32, 4i32, 1i32, true, true),
+            ("tier0+auto+gdr", 0u32, 0i32, 1i32, true, false),
+        ] {
+            let (mut vk, fd) = VulkanNv12Stream::new_with_format(ctx.clone(), width, height, pad, false)?;
+            let mut error = [0 as std::ffi::c_char; 512];
+            let enc = Encoder(unsafe {
+                pico_nvenc_open(
+                    ctx.device_uuid.as_ptr(),
+                    fd.into_raw_fd(),
+                    vk.mem_alloc_size,
+                    vk.buf_size,
+                    vk.padded_w,
+                    vk.dst_h,
+                    vk.y_stride,
+                    fps,
+                    2,
+                    20_000,
+                    0,
+                    0,
+                    quality_tier,
+                    cuda_sched,
+                    1,
+                    intra_refresh,
+                    error.as_mut_ptr(),
+                    error.len(),
+                )
+            });
+            anyhow::ensure!(
+                !enc.0.is_null(),
+                "{label} pico_nvenc_open failed: {:?}",
+                unsafe { std::ffi::CStr::from_ptr(error.as_ptr()) }
+            );
+            let ir = unsafe { pico_nvenc_intra_refresh_active(enc.0) != 0 };
+            let taq = unsafe { pico_nvenc_temporal_aq_active(enc.0) != 0 };
+            if std::env::var_os("PICO_INTRA_REFRESH").is_none() {
+                anyhow::ensure!(ir == expect_gdr, "{label}: intra_refresh={ir}, expected {expect_gdr}");
+            }
+            if std::env::var_os("PICO_DESKTOP_NVENC_TEMPORAL_AQ").is_none() {
+                anyhow::ensure!(taq == expect_taq, "{label}: temporal_aq={taq}, expected {expect_taq}");
+            }
+            let ds = vk.add_dmabuf_slot(bo.fd.as_fd(), width, height, bo.stride, bo.offset, bo.modifier, fmt)?;
+            vk.convert_dmabuf(ds, 0, false, swap, None)?;
+            // Warmup frame outside timing window.
+            let (warm, kf) = encode_nvenc_slot(enc.0, 0, true, pkg, 0, VideoCodecType::KH265)?;
+            anyhow::ensure!(kf && !warm.is_empty(), "{label}: warmup failed");
+            let mut bitstream = warm.to_vec();
+            let frames = 60u32;
+            let t0 = Instant::now();
+            for i in 1..=frames {
+                let (pkt, _) = encode_nvenc_slot(enc.0, 0, false, pkg, i, VideoCodecType::KH265)?;
+                anyhow::ensure!(!pkt.is_empty(), "{label}: empty AU at frame {i}");
+                if i < 16 {
+                    bitstream.extend_from_slice(&pkt);
+                }
+            }
+            let elapsed = t0.elapsed();
+            let fps_out = f64::from(frames) / elapsed.as_secs_f64();
+            eprintln!(
+                "NVENC {label}: {fps_out:.1} FPS (avg {:.0} us) gdr={ir} taq={taq}",
+                elapsed.as_secs_f64() * 1_000_000.0 / f64::from(frames)
+            );
+            let mut child = Command::new("ffmpeg")
+                .args(["-v", "error", "-f", "hevc", "-i", "pipe:0", "-f", "null", "-"])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            child.stdin.take().context("missing ffmpeg stdin")?.write_all(&bitstream)?;
+            let out = child.wait_with_output()?;
+            anyhow::ensure!(
+                out.status.success() && out.stderr.is_empty(),
+                "{label}: ffmpeg decode failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Ok(())
     }
 }

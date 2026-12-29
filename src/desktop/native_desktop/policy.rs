@@ -2,7 +2,7 @@
 use std::time::{Duration, Instant};
 use anyhow::{Result, bail};
 use crate::desktop::vulkan_nv12::VulkanNv12Stream;
-use crate::media::encoder::VideoEncoderConfig;
+use crate::media::encoder::{NvencQualityMode, VideoEncoderConfig};
 use crate::proto::ps_rpc::video_codec_config::VideoCodecType;
 use super::ffi::{Capture, PwFrame, pico_pw_input_color, pico_pw_next, pico_pw_release};
 
@@ -72,6 +72,7 @@ pub(super) fn gdr_suppresses_periodic_idr(intra_refresh_active: bool, healthy_li
 ///       VR-active, benchmark, or >2560x1600 streams.
 /// `1` = quality (P2, quarter-res two-pass, Spatial AQ) for single <=60 Hz desktops.
 pub(super) fn nvenc_quality_tier(
+    mode: NvencQualityMode,
     fps: u32,
     width: u32,
     height: u32,
@@ -79,15 +80,21 @@ pub(super) fn nvenc_quality_tier(
     vr_active: bool,
     measuring: bool,
 ) -> u32 {
-    if measuring
-        || vr_active
-        || fps > 60
-        || active_streams > 1
-        || u64::from(width) * u64::from(height) > 2560 * 1600
-    {
-        0
-    } else {
-        1
+    match mode {
+        NvencQualityMode::Speed => 0,
+        NvencQualityMode::Quality => 1,
+        NvencQualityMode::Auto => {
+            if measuring
+                || vr_active
+                || fps > 60
+                || active_streams > 1
+                || u64::from(width) * u64::from(height) > 2560 * 1600
+            {
+                0
+            } else {
+                1
+            }
+        }
     }
 }
 

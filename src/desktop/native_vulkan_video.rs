@@ -85,6 +85,7 @@ unsafe extern "C" {
         kbps: i32,
         p010: i32,
         async_mode: i32,
+        intra_refresh: i32,
         error: *mut c_char,
     ) -> *mut c_void;
     #[cfg(native_vk_raw)]
@@ -217,6 +218,7 @@ impl VkVideoEncoder {
                     kbps as i32,
                     i32::from(cfg.bit_depth_10),
                     i32::from(cfg.tuning.effective_vkraw_async()),
+                    i32::from(cfg.tuning.effective_intra_refresh()),
                     raw_err.as_mut_ptr(),
                 )
             };
@@ -666,7 +668,7 @@ mod tests {
         let bo = gbm.alloc_linear(1920, 1080, DRM_FORMAT_XRGB8888)?;
         let mut error = [0 as c_char; 256];
         let ptr = unsafe {
-            pico_vkraw_open(cdev.as_ptr(), 1920, 1080, 0, 0, 1, 60, 20_000, 0, -1, error.as_mut_ptr())
+            pico_vkraw_open(cdev.as_ptr(), 1920, 1080, 0, 0, 1, 60, 20_000, 0, -1, -1, error.as_mut_ptr())
         };
         ensure!(
             !ptr.is_null(),
@@ -757,7 +759,7 @@ mod tests {
         for (label, p010) in [("HEVC 8-bit", 0i32), ("HEVC 10-bit P010", 1i32)] {
             let mut error = [0 as c_char; 256];
             let ptr = unsafe {
-                pico_vkraw_open(cdev.as_ptr(), 1920, 1080, 0, 0, 2, 60, 20_000, p010, -1, error.as_mut_ptr())
+                pico_vkraw_open(cdev.as_ptr(), 1920, 1080, 0, 0, 2, 60, 20_000, p010, -1, -1, error.as_mut_ptr())
             };
             ensure!(
                 !ptr.is_null(),
@@ -858,6 +860,86 @@ mod tests {
             eprintln!("native Vulkan Video {codec:?} 10bit={ten_bit} direct_compute={direct}: {produced}/30 frames ({fps:.1} FPS)");
             ensure!(direct, "expected direct Vulkan compute path for {codec:?} 10bit={ten_bit}");
             ensure!(produced == 30, "expected 30/30 frames without EAGAIN buffering, got {produced}");
+        }
+        Ok(())
+    }
+
+    #[cfg(native_vk_raw)]
+    #[test]
+    #[ignore = "benchmarks raw VK_KHR_video_encode async and intra_refresh tuning toggles on RTX 4070m"]
+    fn live_native_vk_raw_tuning_toggles() -> Result<()> {
+        use super::super::gbm::{DRM_FORMAT_XRGB8888, GbmDevice};
+
+        let node = "/dev/dri/renderD129";
+        let cdev = CString::new(node)?;
+        let gbm = GbmDevice::open_path(node)?;
+        let bo = gbm.alloc_linear(1920, 1080, DRM_FORMAT_XRGB8888)?;
+        let mut frame = PwFrame::empty();
+        frame.width = 1920;
+        frame.height = 1080;
+        frame.stride = bo.stride;
+        frame.fourcc = DRM_FORMAT_XRGB8888;
+        frame.modifier = bo.modifier;
+        frame.fd = bo.fd.as_raw_fd();
+        frame.num_planes = 1;
+        frame.plane_fds[0] = frame.fd;
+        frame.plane_strides[0] = bo.stride;
+
+        for (label, async_mode, intra_refresh) in [
+            ("sync+gdr", 0i32, 1i32),
+            ("async+gdr", 1i32, 1i32),
+            ("sync+no-gdr", 0i32, 0i32),
+        ] {
+            let mut error = [0 as c_char; 256];
+            let ptr = unsafe {
+                pico_vkraw_open(
+                    cdev.as_ptr(),
+                    1920,
+                    1080,
+                    0,
+                    0,
+                    2,
+                    60,
+                    20_000,
+                    0,
+                    async_mode,
+                    intra_refresh,
+                    error.as_mut_ptr(),
+                )
+            };
+            ensure!(
+                !ptr.is_null(),
+                "pico_vkraw_open({label}) failed: {}",
+                unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
+            );
+            let mut enc = VkVideoEncoder {
+                inner: VkVideoEncoderInner::Raw(ptr),
+                dev_node: node.to_owned(),
+            };
+            let ir = unsafe { pico_vkraw_intra_refresh_active(ptr) != 0 };
+            let async_on = unsafe { pico_vkraw_async_active(ptr) != 0 };
+            if std::env::var_os("PICO_VKRAW_ASYNC").is_none() {
+                ensure!(async_on == (async_mode == 1), "{label}: async_on={async_on}");
+            }
+            if std::env::var_os("PICO_INTRA_REFRESH").is_none() {
+                ensure!(ir == (intra_refresh == 1), "{label}: ir={ir}");
+            }
+            let mut produced = 0u32;
+            let t0 = Instant::now();
+            for i in 0..30u32 {
+                if let Some((_, au)) = enc.encode_frame(&frame, 20_000, i == 0)? {
+                    if produced == 0 {
+                        ensure!(is_desktop_keyframe_au(VideoCodecType::KH265, au), "{label}: frame 0 not IDR");
+                    }
+                    produced += 1;
+                }
+            }
+            if let Some((_, _au)) = enc.flush()? {
+                produced += 1;
+            }
+            let fps = f64::from(produced) / t0.elapsed().as_secs_f64();
+            eprintln!("vkraw {label}: {produced}/30 frames ({fps:.1} FPS) async={async_on} gdr={ir}");
+            ensure!(produced == 30, "{label}: expected 30/30 frames, got {produced}");
         }
         Ok(())
     }

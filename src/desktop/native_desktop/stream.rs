@@ -48,6 +48,7 @@ impl Worker {
         let want_pipeline = rgb.is_none() && !matches!(mode.as_str(), "0" | "off" | "serial" | "false");
         let measuring = self.sender.benchmark_origin.is_some();
         let quality_tier = nvenc_quality_tier(
+            self.cfg.tuning.nvenc_quality,
             self.cfg.fps,
             self.cfg.width,
             self.cfg.height,
@@ -83,6 +84,7 @@ impl Worker {
                 u32::from(self.cfg.bit_depth_10), quality_tier,
                 self.cfg.tuning.effective_cuda_sched().as_ctx_flag(),
                 i32::from(self.cfg.tuning.effective_nvenc_io_streams()),
+                i32::from(self.cfg.tuning.effective_intra_refresh()),
                 error.as_mut_ptr(), error.len()) });
             if enc.0.is_null() {
                 std::mem::forget(enc);
@@ -194,7 +196,7 @@ impl Worker {
         let mut encoded = 0u64;
         let mut cached_rgb_logged = false;
         let mut encode_us = 0u128;
-        let damage_enabled = !measuring && std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0");
+        let damage_enabled = !measuring && self.cfg.tuning.effective_damage_tracking();
         let use_sync_file = std::env::var_os("PICO_DESKTOP_SYNC_FILE").is_none_or(|v| v != "0");
         let prefer_ada_dmabuf = self.cfg.tuning.effective_ada_dmabuf(same_gpu_capture);
         let abr_enabled = std::env::var_os("PICO_DESKTOP_ABR").is_none_or(|v| v != "0");

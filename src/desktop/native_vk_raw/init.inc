@@ -1,7 +1,7 @@
 // Included by native_vk_raw.c.
 PicoVkRaw *pico_vkraw_open(const char *drm_node, unsigned w, unsigned h, unsigned pad,
                            unsigned rotation, int codec_id, int fps, int kbps, int p010,
-                           int async_mode, char *error) {
+                           int async_mode, int intra_refresh, char *error) {
     if ((codec_id != 1 && codec_id != 2) || (p010 && codec_id != 2)) {
         snprintf(error, 256, "unsupported raw Vulkan Video codec=%d p010=%d", codec_id, p010);
         return NULL;
@@ -99,7 +99,9 @@ PicoVkRaw *pico_vkraw_open(const char *drm_node, unsigned w, unsigned h, unsigne
 
     int use_ir = 0;
     const char *ir_env = getenv("PICO_INTRA_REFRESH");
-    int want_ir = (!ir_env || strcmp(ir_env, "0") != 0);
+    int want_ir = ir_env
+        ? (strcmp(ir_env, "0") != 0)
+        : ((intra_refresh == 0 || intra_refresh == 1) ? (intra_refresh != 0) : 1);
     VkVideoEncodeIntraRefreshModeFlagBitsKHR ir_mode = VK_VIDEO_ENCODE_INTRA_REFRESH_MODE_NONE_KHR;
 
     for (uint32_t i = 0; i < pd_count; i++) {

@@ -115,7 +115,7 @@ impl Worker {
                         debug!(%output, "same-GPU NVENC screencopy; tiled modifiers enabled");
                     }
                 }
-                if measuring { w.set_damage(false); }
+                if measuring || !self.cfg.tuning.effective_damage_tracking() { w.set_damage(false); }
                 if !prefer_packed_rgb { w.enable_ring(); }
                 ActiveCapture::Wayland(w)
             }
@@ -153,7 +153,7 @@ impl Worker {
                         if first.0.is_none() && let Source::Wayland(name) = &self.source {
                             let mut w = super::native_screencopy::Capture::open(
                                 name, self.cfg.fps, false, false)?;
-                            if measuring { w.set_damage(false); }
+                            if measuring || !self.cfg.tuning.effective_damage_tracking() { w.set_damage(false); }
                             cap = ActiveCapture::Wayland(w);
                         }
                     } else {

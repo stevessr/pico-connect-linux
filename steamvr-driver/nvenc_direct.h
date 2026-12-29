@@ -98,7 +98,8 @@ public:
               std::string* err_out = nullptr, uint32_t desktop_pitch = 0, bool desktop_limited = false, uint32_t stereo_nv12_pitch = 0,
               NV_ENC_BUFFER_FORMAT packed = NV_ENC_BUFFER_FORMAT_UNDEFINED,
               bool desktop_10bit = false, uint32_t desktop_quality_tier = 0,
-              int desktop_cuda_sched = -1, int desktop_io_streams = -1);
+              int desktop_cuda_sched = -1, int desktop_io_streams = -1,
+              int desktop_intra_refresh = -1);
 
     // Zero-stall live bitrate adjustment via nvEncReconfigureEncoder (used by TCP Wi-Fi ABR).
     bool ReconfigureBitrate(uint32_t new_per_eye_bitrate_kbps);
@@ -277,6 +278,7 @@ private:
     bool desktop_10bit_ = false;
     uint32_t desktop_quality_tier_ = 0;
     int desktop_io_streams_ = -1;
+    int desktop_intra_refresh_ = -1;
     bool intra_refresh_active_ = false;
     bool temporal_aq_active_ = false;
     uint32_t active_slices_ = 1;

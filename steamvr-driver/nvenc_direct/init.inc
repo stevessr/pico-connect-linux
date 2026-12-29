@@ -9,7 +9,8 @@ inline bool DirectStereoNvenc::Init(
     std::string* err_out, uint32_t desktop_pitch, bool desktop_limited, uint32_t stereo_nv12_pitch,
     NV_ENC_BUFFER_FORMAT packed,
     bool desktop_10bit, uint32_t desktop_quality_tier,
-    int desktop_cuda_sched, int desktop_io_streams) {
+    int desktop_cuda_sched, int desktop_io_streams,
+    int desktop_intra_refresh) {
     Shutdown();
     desktop_rgb_ = packed;
     if (packed && ((packed != NV_ENC_BUFFER_FORMAT_ARGB && packed != NV_ENC_BUFFER_FORMAT_ABGR) ||
@@ -23,6 +24,7 @@ inline bool DirectStereoNvenc::Init(
                      (codec == kCodecH265 || codec == kCodecAv1);
     desktop_quality_tier_ = desktop_pitch_ ? desktop_quality_tier : 0u;
     desktop_io_streams_ = desktop_pitch_ ? desktop_io_streams : -1;
+    desktop_intra_refresh_ = desktop_pitch_ ? desktop_intra_refresh : -1;
     stereo_nv12_pitch_ = desktop_pitch ? 0u : stereo_nv12_pitch;
     if (stereo_nv12_pitch_ && ((eye_w | eye_h | stereo_nv12_pitch_) & 1u || stereo_nv12_pitch_ < eye_w)) return false;
 
@@ -265,6 +267,7 @@ inline void DirectStereoNvenc::Shutdown() {
     bitrate_kbps_ = 0;
     desktop_10bit_ = false;
     desktop_quality_tier_ = 0;
+    desktop_intra_refresh_ = -1;
     intra_refresh_active_ = false;
     temporal_aq_active_ = false;
     active_slices_ = 1;
@@ -396,6 +399,8 @@ inline bool DirectStereoNvenc::InitEyeSession(
     bool want_gdr = true;
     if (const char* gdr_env = std::getenv("PICO_INTRA_REFRESH")) {
         want_gdr = std::strcmp(gdr_env, "0") != 0;
+    } else if (desktop_pitch_ && (desktop_intra_refresh_ == 0 || desktop_intra_refresh_ == 1)) {
+        want_gdr = desktop_intra_refresh_ != 0;
     }
     uint32_t refresh_cnt = std::max(16u, std::min(60u, safe_fps / 2u));
     if (const char* cnt_env = std::getenv("PICO_INTRA_REFRESH_FRAMES")) {

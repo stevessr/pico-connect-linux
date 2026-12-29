@@ -528,7 +528,7 @@ void* pico_nvenc_open(const uint8_t* uuid, int fd, uint64_t allocation, uint64_t
                       uint32_t width, uint32_t height, uint32_t pitch, uint32_t fps,
                       uint32_t codec, uint32_t kbps, uint32_t limited,
                       uint32_t bit_depth_10, uint32_t quality_tier,
-                      int cuda_sched, int io_streams,
+                      int cuda_sched, int io_streams, int intra_refresh,
                       char* error_out, size_t error_len) noexcept {
     // The bridge always consumes the passed descriptor, including on failure.
     DesktopEncoder* d = nullptr;
@@ -538,7 +538,7 @@ void* pico_nvenc_open(const uint8_t* uuid, int fd, uint64_t allocation, uint64_t
         if (d->encoder.Init(uuid, true, fd, allocation, size, width, height, fps,
                             codec, kbps, &error, pitch, limited != 0, 0,
                             NV_ENC_BUFFER_FORMAT_UNDEFINED, bit_depth_10 != 0, quality_tier,
-                            cuda_sched, io_streams)) return d;
+                            cuda_sched, io_streams, intra_refresh)) return d;
         if (error_out && error_len) std::snprintf(error_out, error_len, "%s", error.c_str());
     } catch (...) {
         if (error_out && error_len) std::snprintf(error_out, error_len, "%s", "native encoder exception");
