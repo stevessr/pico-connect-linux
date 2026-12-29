@@ -169,7 +169,48 @@ impl PeerSession {
                                     rel.y = 0.0;
                                 }
                                 if is_droppable_relative_mouse_move(&ev) {
+                                    // Coalesce consecutive relative mouse deltas in the same burst
+                                    // while preserving exact order around clicks, scrolls, and keys.
+                                    let mut queued_other: Option<InputDeviceEvent> = None;
+                                    const MAX_COALESCE: usize = 64;
+                                    for _ in 0..MAX_COALESCE {
+                                        let Some(rx) = pch_input_rx.as_mut() else { break; };
+                                        match rx.try_recv() {
+                                            Ok(next) if is_droppable_relative_mouse_move(&next) => {
+                                                if let (Some(dst), Some(src)) = (ev.relative.as_mut(), next.relative.as_ref()) {
+                                                    dst.x += src.x;
+                                                    dst.y += src.y;
+                                                }
+                                            }
+                                            Ok(other) => {
+                                                queued_other = Some(other);
+                                                break;
+                                            }
+                                            Err(broadcast::error::TryRecvError::Lagged(n)) => {
+                                                trace!(skipped = n, "{}", crate::i18n::tr("PCH input broadcast lagged", "PCH 输入广播接收滞后"));
+                                                break;
+                                            }
+                                            Err(broadcast::error::TryRecvError::Empty) => break,
+                                            Err(broadcast::error::TryRecvError::Closed) => {
+                                                pch_input_rx = None;
+                                                break;
+                                            }
+                                        }
+                                    }
                                     let _ = self.send_switch_notify_droppable(event_types::INPUT_DEVICE_EVENT, &ev).await;
+                                    if let Some(mut other) = queued_other {
+                                        if self.uses_legacy_protocol()
+                                            && other.r#type == InputDeviceType::KInputDeviceMouse as i32
+                                            && other.keycode == 101
+                                            && let Some(ref mut rel) = other.relative
+                                            && rel.x == 0.0
+                                            && rel.y != 0.0
+                                        {
+                                            rel.x = rel.y;
+                                            rel.y = 0.0;
+                                        }
+                                        let _ = self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &other).await;
+                                    }
                                 } else {
                                     let _ = self.send_switch_notify(event_types::INPUT_DEVICE_EVENT, &ev).await;
                                 }

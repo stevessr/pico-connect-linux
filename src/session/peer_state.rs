@@ -145,17 +145,34 @@ impl PeerSession {
             Some(crate::runtime::DesktopEncoderStatus { output, device })
         }).collect::<Vec<_>>();
         desktop_encoders.sort_by(|a, b| a.output.cmp(&b.output));
-        self.record_desktop_telemetry(|st| st.host_desktop_encoders.clone_from(&desktop_encoders));
         if !self.app_connected || (self.active_vr.is_none() && self.active_desktop.is_empty()) {
             self.video_sample = None;
             self.video_sample_scratch.clear();
             self.session_gpu_monitor = None;
             self.modern_panel_wire_sent_at = None;
-            self.record_telemetry(|st| {
-                st.host_stream_telemetry = None;
-                st.host_gpu_telemetry = None;
-                st.host_tcp_link = None;
-            });
+            if let Some(st) = &self.status
+                && let Ok(mut guard) = st.write()
+            {
+                let mut changed = false;
+                if guard
+                    .desktop_peer()
+                    .or(guard.connected_peer.as_ref())
+                    .map(|p| p.session_id)
+                    == Some(self.session_id)
+                {
+                    guard.host_desktop_encoders.clone_from(&desktop_encoders);
+                    changed = true;
+                }
+                if guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id) {
+                    guard.host_stream_telemetry = None;
+                    guard.host_gpu_telemetry = None;
+                    guard.host_tcp_link = None;
+                    changed = true;
+                }
+                if changed {
+                    guard.mark_changed();
+                }
+            }
             return Ok(());
         }
         if self.active_vr.is_none() {
@@ -182,10 +199,6 @@ impl PeerSession {
                     )
                 })
         };
-        self.record_telemetry(|st| {
-            st.host_gpu_telemetry = gpu.clone();
-            st.host_tcp_link = tcp_link;
-        });
         let mut current = std::mem::take(&mut self.video_sample_scratch);
         current.clear();
         for (id, (ch, _)) in &self.video_tx_channels {
@@ -245,11 +258,9 @@ impl PeerSession {
             && self.active_vr.is_some()
             && self.modern_panel_wire_sent_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(2))
             && self.remote_switch_channel.is_some();
-        if reports.is_empty() && !send_modern_wire {
-            return Ok(());
-        }
-        let wired = self.is_wired_cached();
-        let ac_power = host_ac_power_connected();
+        let mut host_payload_opt = None;
+        let wired = (!reports.is_empty() || send_modern_wire).then(|| self.is_wired_cached()).unwrap_or(false);
+        let ac_power = (!reports.is_empty() || send_modern_wire).then(host_ac_power_connected).unwrap_or(false);
         if !reports.is_empty() {
             let mut devices = desktop_encoders.iter().filter_map(|e| e.device.label.as_deref()).collect::<Vec<_>>();
             devices.sort_unstable();
@@ -272,13 +283,42 @@ impl PeerSession {
                 },
                 ..Default::default()
             };
-            self.record_telemetry(|st| st.host_stream_telemetry = Some((now, host_payload.clone())));
+            host_payload_opt = Some(host_payload);
+        }
+        // Single status write lock per statistics tick.
+        if let Some(st) = &self.status
+            && let Ok(mut guard) = st.write()
+        {
+            let mut changed = false;
+            if guard
+                .desktop_peer()
+                .or(guard.connected_peer.as_ref())
+                .map(|p| p.session_id)
+                == Some(self.session_id)
+            {
+                guard.host_desktop_encoders.clone_from(&desktop_encoders);
+                changed = true;
+            }
+            if guard.connected_peer.as_ref().map(|p| p.session_id) == Some(self.session_id) {
+                guard.host_gpu_telemetry = gpu.clone();
+                guard.host_tcp_link = tcp_link;
+                if let Some(ref payload) = host_payload_opt {
+                    guard.host_stream_telemetry = Some((now, payload.clone()));
+                }
+                changed = true;
+            }
+            if changed {
+                guard.mark_changed();
+            }
+        }
+        if let Some(host_payload) = host_payload_opt
+            && legacy
+            && let Some(ch) = self.remote_switch_channel
+        {
             // APK ProcessPeerUpdateStreamingStatisticsEvent is the verified network handler.
             // UpdatePerformancePanelDataEvent is handled by a local client interface instead.
-            if legacy && let Some(ch) = self.remote_switch_channel {
-                let em = make_event_message(event_types::UPDATE_STREAMING_STATISTICS, &host_payload);
-                let _ = self.sender.try_send_ctrl(ch, Bytes::from(em.encode_to_vec()))?;
-            }
+            let em = make_event_message(event_types::UPDATE_STREAMING_STATISTICS, &host_payload);
+            let _ = self.sender.try_send_ctrl(ch, Bytes::from(em.encode_to_vec()))?;
         }
         // Official PICO Connect 20.6.7.8 only sends UpdateStreamingStatisticsEvent every 2 s
         // while SteamVR is streaming, with GPU, power and network fields (empty video_stream_stats).

@@ -36,9 +36,16 @@ fn poll_interval_ms(s: &Gui) -> u64 {
         && (s.vr.left_controller_pose.active || s.vr.right_controller_pose.active
             || s.vr.left_controller.active || s.vr.right_controller.active);
     if live_preview {
-        let vr_streaming = s.st.connected_peer.as_ref().is_some_and(|p| p.vr_streaming)
-            || s.st.connected_peers.values().any(|p| p.vr_streaming);
-        return if s.core.handle.is_some() && vr_streaming {
+        let streaming = s
+            .st
+            .connected_peer
+            .as_ref()
+            .is_some_and(|p| p.vr_streaming || p.desktop_streaming)
+            || s.st
+                .connected_peers
+                .values()
+                .any(|p| p.vr_streaming || p.desktop_streaming);
+        return if s.core.handle.is_some() && streaming {
             100
         } else {
             33

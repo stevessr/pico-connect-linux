@@ -139,9 +139,7 @@ impl Gui {
             }
             let live_vr_page = matches!(
                 self.page,
-                crate::state::Page::Overview
-                    | crate::state::Page::Tracking
-                    | crate::state::Page::Desktop
+                crate::state::Page::Overview | crate::state::Page::Tracking
             );
             if live_vr_page {
                 let vr_rev = self.core.hub.revision();
