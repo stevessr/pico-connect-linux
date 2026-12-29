@@ -59,6 +59,9 @@ tempfile = "3"
 [build-dependencies]
 prost-build = "0.13"
 
+[profile.release]
+lto = "thin"
+
 # Rune ships patched copies of these crates; Cargo does not inherit [patch] from a git dependency,
 # so every Rune app repeats this block at the same rev as the `rune` dependency above.
 [patch.crates-io]

@@ -59,6 +59,30 @@ fn extra_flags(var: &str) -> Vec<String> {
         .collect()
 }
 
+fn native_opt_flags() -> &'static [&'static str] {
+    println!("cargo:rerun-if-env-changed=OPT_LEVEL");
+    if std::env::var("OPT_LEVEL").as_deref() != Ok("0") {
+        &[
+            "-O3",
+            "-fPIC",
+            "-fvisibility=hidden",
+            "-fno-semantic-interposition",
+            "-fno-math-errno",
+        ]
+    } else {
+        &["-O2", "-fPIC"]
+    }
+}
+
+fn has_spirv_opt() -> bool {
+    std::process::Command::new("spirv-opt")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
 // Independent of capture: the picker is useful even without PipeWire headers.
 fn build_encoder_probe() -> Result<(), Box<dyn std::error::Error>> {
     use std::process::Command;
@@ -74,7 +98,8 @@ fn build_encoder_probe() -> Result<(), Box<dyn std::error::Error>> {
             compile.args(String::from_utf8(flags.stdout)?.split_whitespace());
         }
     }
-    let result = compile.args(["-std=c++17", "-O2", "-fPIC"])
+    let result = compile.arg("-std=c++17")
+        .args(native_opt_flags())
         .args(extra_flags("PICO_NATIVE_CXXFLAGS"))
         .args(["-c", "src/media/native_probe.cpp", "-o"])
         .arg(&obj).status();
@@ -137,18 +162,19 @@ fn build_native_desktop() -> Result<(), Box<dyn std::error::Error>> {
     let hdr = Command::new(&cc).args(cflags.split_whitespace()).arg("-fsyntax-only").arg(&probe).output()?.status.success();
     let extra_c = extra_flags("PICO_NATIVE_CFLAGS");
     let extra_cxx = extra_flags("PICO_NATIVE_CXXFLAGS");
+    let opt_flags = native_opt_flags();
     let mut compile_c = Command::new(&cc);
-    compile_c.args(["-std=gnu11", "-O2", "-fPIC"]).args(&extra_c)
+    compile_c.arg("-std=gnu11").args(opt_flags).args(&extra_c)
         .args(["-c", "src/desktop/native_pipewire.c", "-o"])
         .arg(&c).args(cflags.split_whitespace());
     if hdr { compile_c.arg("-DPICO_SPA_HDR_TRANSFER=1"); }
     if !compile_c.status()?.success() { return Err("native PipeWire build failed".into()); }
-    if !Command::new(&cc).args(["-std=gnu11", "-O2", "-fPIC"]).args(&extra_c)
+    if !Command::new(&cc).arg("-std=gnu11").args(opt_flags).args(&extra_c)
         .args(["-c", "src/media/native_audio.c", "-o"])
         .arg(&audio_c).args(cflags.split_whitespace()).status()?.success() {
         return Err("native PipeWire audio build failed".into());
     }
-    if !Command::new(cxx).args(["-std=c++17", "-O2", "-fPIC"]).args(&extra_cxx)
+    if !Command::new(cxx).arg("-std=c++17").args(opt_flags).args(&extra_cxx)
         .args(["-c", "src/desktop/native_nvenc.cpp", "-o"])
         .arg(&cpp).status()?.success() { return Err("native NVENC build failed".into()); }
     if !Command::new(ar).arg("crs").arg(&lib).arg(&c).arg(&audio_c).arg(&cpp).status()?.success() { return Err("native archive failed".into()); }
@@ -184,7 +210,11 @@ fn build_desktop_shader() -> Result<(), Box<dyn std::error::Error>> {
     let out = out_dir.join("bgra_to_nv12_opt.spv");
     let out_fp16 = out_dir.join("bgra_to_nv12_fp16.spv");
     let compiler = std::env::var_os("GLSLANG_VALIDATOR").unwrap_or_else(|| "glslangValidator".into());
+    let use_spirv_opt = has_spirv_opt();
     let run_spirv_opt = |path: &std::path::Path| {
+        if !use_spirv_opt {
+            return;
+        }
         if let Ok(st) = Command::new("spirv-opt")
             .args(["-O", "--target-env=vulkan1.2"])
             .arg(path)
@@ -196,14 +226,23 @@ fn build_desktop_shader() -> Result<(), Box<dyn std::error::Error>> {
             println!("cargo:warning=spirv-opt failed on {}; keeping glslangValidator output", path.display());
         }
     };
-    match Command::new(&compiler).args(["-V", "--target-env", "vulkan1.2", "-Os", "-o"])
-        .arg(&out).arg(source).status() {
+    let mut cmd = Command::new(&compiler);
+    cmd.args(["-V", "--target-env", "vulkan1.2"]);
+    if !use_spirv_opt {
+        cmd.arg("-Os");
+    }
+    match cmd.arg("-o").arg(&out).arg(source).status() {
         Ok(status) if status.success() => {
             run_spirv_opt(&out);
             println!("cargo:rustc-cfg=desktop_color_shader");
             if let Ok(status) = Command::new("spirv-val").args(["--target-env", "vulkan1.2"]).arg(&out).status()
                 && !status.success() { return Err("optimized desktop shader validation failed".into()); }
-            if Command::new(&compiler).args(["-V", "--target-env", "vulkan1.2", "-Os", "-DUSE_FP16=1", "-o"])
+            let mut fp16_cmd = Command::new(&compiler);
+            fp16_cmd.args(["-V", "--target-env", "vulkan1.2"]);
+            if !use_spirv_opt {
+                fp16_cmd.arg("-Os");
+            }
+            if fp16_cmd.args(["-DUSE_FP16=1", "-o"])
                 .arg(&out_fp16).arg(source).status().is_ok_and(|s| s.success())
             {
                 run_spirv_opt(&out_fp16);
@@ -316,7 +355,8 @@ fn build_optional_c_backend(
     let flags = String::from_utf8(flags.stdout)?;
     let obj = out.join(obj_name);
     if !Command::new(cc)
-        .args(["-std=gnu11", "-O2", "-fPIC"])
+        .arg("-std=gnu11")
+        .args(native_opt_flags())
         .args(extra_flags("PICO_NATIVE_CFLAGS"))
         .args(["-c", source, "-o"])
         .arg(&obj)
@@ -382,7 +422,8 @@ fn build_vpl(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::
     );
     let obj = out.join("native_vpl.o");
     if !Command::new(cc)
-        .args(["-std=gnu11", "-O2", "-fPIC"])
+        .arg("-std=gnu11")
+        .args(native_opt_flags())
         .args(extra_flags("PICO_NATIVE_CFLAGS"))
         .args(["-c", "src/desktop/native_vpl.c", "-o"])
         .arg(&obj)
@@ -441,29 +482,32 @@ fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std
     println!("cargo:rerun-if-changed={}", prebuilt_p010.display());
     if std::path::Path::new(img_src).exists() {
         let compiler = std::env::var_os("GLSLANG_VALIDATOR").unwrap_or_else(|| "glslangValidator".into());
+        let use_spirv_opt = has_spirv_opt();
         let nv12_spv = out.join("bgra_to_nv12_img.spv");
         let p010_spv = out.join("bgra_to_p010_img.spv");
-        let ok_nv12 = Command::new(&compiler)
-            .args(["-V", "--target-env", "vulkan1.2", "-Os", "-DP010=0", "-o"])
-            .arg(&nv12_spv)
-            .arg(img_src)
-            .status()
-            .is_ok_and(|s| s.success());
-        let ok_p010 = ok_nv12
-            && Command::new(&compiler)
-                .args(["-V", "--target-env", "vulkan1.2", "-Os", "-DP010=1", "-o"])
-                .arg(&p010_spv)
+        let compile_img = |define: &str, dst: &std::path::Path| {
+            let mut c = Command::new(&compiler);
+            c.args(["-V", "--target-env", "vulkan1.2"]);
+            if !use_spirv_opt {
+                c.arg("-Os");
+            }
+            c.args([define, "-o"])
+                .arg(dst)
                 .arg(img_src)
                 .status()
-                .is_ok_and(|s| s.success());
+                .is_ok_and(|s| s.success())
+        };
+        let ok_nv12 = compile_img("-DP010=0", &nv12_spv);
+        let ok_p010 = ok_nv12 && compile_img("-DP010=1", &p010_spv);
         let (nv12_bytes, p010_bytes) = if ok_nv12 && ok_p010 {
             for spv in [&nv12_spv, &p010_spv] {
-                if let Ok(st) = Command::new("spirv-opt")
-                    .args(["-O", "--target-env=vulkan1.2"])
-                    .arg(spv)
-                    .arg("-o")
-                    .arg(spv)
-                    .status()
+                if use_spirv_opt
+                    && let Ok(st) = Command::new("spirv-opt")
+                        .args(["-O", "--target-env=vulkan1.2"])
+                        .arg(spv)
+                        .arg("-o")
+                        .arg(spv)
+                        .status()
                     && !st.success()
                 {
                     println!("cargo:warning=spirv-opt failed on {}; keeping glslangValidator output", spv.display());
@@ -508,8 +552,9 @@ fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std
 
     let obj = out.join("native_vulkan_video.o");
     let extra_c = extra_flags("PICO_NATIVE_CFLAGS");
+    let opt_flags = native_opt_flags();
     let mut cmd = Command::new(cc);
-    cmd.args(["-std=gnu11", "-O2", "-fPIC"]).args(&extra_c)
+    cmd.arg("-std=gnu11").args(opt_flags).args(&extra_c)
         .args(["-c", "src/desktop/native_vulkan_video.c", "-o"])
         .arg(&obj);
     if direct_spv {
@@ -527,7 +572,7 @@ fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std
     if direct_spv && std::path::Path::new("src/desktop/native_vk_raw.c").exists() {
         let raw_obj = out.join("native_vk_raw.o");
         let ok = Command::new(cc)
-            .args(["-std=gnu11", "-O2", "-fPIC"]).args(&extra_c)
+            .arg("-std=gnu11").args(opt_flags).args(&extra_c)
             .args(["-c", "src/desktop/native_vk_raw.c", "-o"])
             .arg(&raw_obj)
             .arg(format!("-I{}", out.display()))
@@ -565,7 +610,8 @@ fn build_svt_hevc() -> Result<(), Box<dyn std::error::Error>> {
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
     let cflags = String::from_utf8(flags.stdout)?;
     if !Command::new(&cc)
-        .args(["-std=gnu11", "-O2", "-fPIC"])
+        .arg("-std=gnu11")
+        .args(native_opt_flags())
         .args(extra_flags("PICO_NATIVE_CFLAGS"))
         .args(["-c", "src/desktop/native_svt_hevc.c", "-o"])
         .arg(&obj)
