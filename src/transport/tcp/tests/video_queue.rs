@@ -434,3 +434,28 @@ fn byte_limit_only_expands_for_large_keyframe_head() {
         false,
     ));
 }
+
+#[test]
+fn stereo_byte_limit_only_expands_for_large_keyframe_head() {
+    let large = MAX_PER_CHANNEL_VIDEO_BYTES / 2 + 1;
+    let followup = MAX_PER_CHANNEL_VIDEO_BYTES / 2;
+    let pair = |ch_l, ch_r, len, fill| {
+        [
+            OutboundPacket::new(ch_l, Bytes::from(vec![fill; len])),
+            OutboundPacket::new(ch_r, Bytes::from(vec![fill; len])),
+        ]
+    };
+
+    // Pop the initial IDR so a large P-frame sits at the front of the queue;
+    // byte_limit must remain MAX_PER_CHANNEL_VIDEO_BYTES.
+    let q = QueuedVideoQueue::new();
+    assert!(q.push_stereo_pair(pair(1, 2, 16, 0), true, 90));
+    assert!(q.try_pop().unwrap().is_keyframe);
+    assert!(q.push_stereo_pair(pair(1, 2, large, 1), false, 90));
+    assert!(!q.push_stereo_pair(pair(1, 2, followup, 2), false, 90));
+
+    // A large queued stereo keyframe expands per-eye byte_limit to MAX_KEYFRAME_BYTES.
+    let q = QueuedVideoQueue::new();
+    assert!(q.push_stereo_pair(pair(1, 2, large, 1), true, 90));
+    assert!(q.push_stereo_pair(pair(1, 2, followup, 2), false, 90));
+}

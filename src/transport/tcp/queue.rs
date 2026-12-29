@@ -107,6 +107,7 @@ fn stereo_fits_per_eye(state: &ChannelVideoState, incoming: [usize; 2]) -> bool 
     let sizes = |item: &QueuedVideoPacket| {
         [item.pkt.total_len(), item.mate.as_ref().map_or(0, OutboundPacket::total_len)]
     };
+    let head_is_keyframe = state.items.front().is_some_and(|q| q.is_keyframe);
     let head = state.items.front().map_or([0; 2], sizes);
     let mut totals = incoming;
     for item in &state.items {
@@ -115,7 +116,7 @@ fn stereo_fits_per_eye(state: &ChannelVideoState, incoming: [usize; 2]) -> bool 
         totals[1] += right;
     }
     (0..2).all(|eye| {
-        let limit = if head[eye] > MAX_PER_CHANNEL_VIDEO_BYTES / 2 {
+        let limit = if head_is_keyframe && head[eye] > MAX_PER_CHANNEL_VIDEO_BYTES / 2 {
             MAX_KEYFRAME_BYTES
         } else {
             MAX_PER_CHANNEL_VIDEO_BYTES
