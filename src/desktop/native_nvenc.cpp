@@ -138,7 +138,8 @@ struct AdaConverter {
         graph_destroy=reinterpret_cast<decltype(graph_destroy)>(::dlsym(lib,"cuGraphDestroy"));
         exec_destroy=reinterpret_cast<decltype(exec_destroy)>(::dlsym(lib,"cuGraphExecDestroy"));
         if (!host_alloc || !host_free || !upload_async) return;
-        if (host_alloc(&pinned,bytes,0)!=0) return;
+        // Write-combined pinned host memory (0x04 = CU_MEMHOSTALLOC_WRITECOMBINED) for CPU write-only staging.
+        if (host_alloc(&pinned, bytes, 0x04u) != 0 && host_alloc(&pinned, bytes, 0) != 0) return;
         pinned_bytes=bytes;
         if (begin_capture && end_capture && instantiate && graph_launch && graph_destroy && exec_destroy) {
             graph_enabled=true;

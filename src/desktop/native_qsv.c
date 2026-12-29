@@ -484,8 +484,12 @@ static int upload_rgb0(PicoQsv *s, int slot, const uint8_t *src, size_t len, cha
     CHECK_VA(vaMapBuffer(s->display, img.buf, &mapped));
     REQUIRE(mapped);
     uint8_t *dst = (uint8_t *)mapped + img.offsets[0];
-    for (unsigned y = 0; y < s->height; y++)
-        memcpy(dst + (size_t)y * img.pitches[0], src + (size_t)y * row, row);
+    if (img.pitches[0] == row) {
+        memcpy(dst, src, row * s->height);
+    } else {
+        for (unsigned y = 0; y < s->height; y++)
+            memcpy(dst + (size_t)y * img.pitches[0], src + (size_t)y * row, row);
+    }
     CHECK_VA(vaUnmapBuffer(s->display, img.buf));
     derived = 0;
     CHECK_VA(vaDestroyImage(s->display, img.image_id));
