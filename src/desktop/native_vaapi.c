@@ -267,32 +267,41 @@ fail:
     return -1;
 }
 
+int pico_vaapi_vpp_slot(PicoVaapi *s, int slot, char *error) {
+    REQUIRE(s && slot >= 0 && slot < PICO_VA_SLOTS && s->pipelines[slot] != VA_INVALID_ID);
+    if (s->slot_fence_dst[slot] != VA_INVALID_ID && pico_vaapi_sync_slot(s, slot, error) < 0) {
+        goto fail;
+    }
+    av_frame_unref(s->work);
+    CHECK_AV(av_hwframe_get_buffer(s->pool, s->work, 0));
+    VASurfaceID dst = (VASurfaceID)(uintptr_t)s->work->data[3];
+    CHECK_VA(vaBeginPicture(s->display, s->context, dst));
+    CHECK_VA(vaRenderPicture(s->display, s->context, &s->pipelines[slot], 1));
+    CHECK_VA(vaEndPicture(s->display, s->context));
+    s->work->width = s->codec->width;
+    s->work->height = s->codec->height;
+    s->work->colorspace = s->codec->colorspace;
+    s->work->color_range = s->codec->color_range;
+    s->work->color_primaries = s->codec->color_primaries;
+    s->work->color_trc = s->codec->color_trc;
+    av_frame_unref(s->slot_fence_frame[slot]);
+    CHECK_AV(av_frame_ref(s->slot_fence_frame[slot], s->work));
+    s->slot_fence_dst[slot] = dst;
+    AVFrame *prev = s->cached;
+    s->cached = s->work;
+    s->work = prev;
+    av_frame_unref(s->work);
+    return 0;
+fail:
+    av_frame_unref(s->work);
+    return -1;
+}
+
 int pico_vaapi_encode_slot(PicoVaapi *s, int slot, int idr,
                            const uint8_t **data, int64_t *pts, char *error) {
+    REQUIRE(s);
     if (slot >= 0) {
-        REQUIRE(slot < PICO_VA_SLOTS && s->pipelines[slot] != VA_INVALID_ID);
-        if (s->slot_fence_dst[slot] != VA_INVALID_ID && pico_vaapi_sync_slot(s, slot, error) < 0) {
-            goto fail;
-        }
-        av_frame_unref(s->work);
-        CHECK_AV(av_hwframe_get_buffer(s->pool, s->work, 0));
-        VASurfaceID dst = (VASurfaceID)(uintptr_t)s->work->data[3];
-        CHECK_VA(vaBeginPicture(s->display, s->context, dst));
-        CHECK_VA(vaRenderPicture(s->display, s->context, &s->pipelines[slot], 1));
-        CHECK_VA(vaEndPicture(s->display, s->context));
-        s->work->width = s->codec->width;
-        s->work->height = s->codec->height;
-        s->work->colorspace = s->codec->colorspace;
-        s->work->color_range = s->codec->color_range;
-        s->work->color_primaries = s->codec->color_primaries;
-        s->work->color_trc = s->codec->color_trc;
-        av_frame_unref(s->slot_fence_frame[slot]);
-        CHECK_AV(av_frame_ref(s->slot_fence_frame[slot], s->work));
-        s->slot_fence_dst[slot] = dst;
-        AVFrame *prev = s->cached;
-        s->cached = s->work;
-        s->work = prev;
-        av_frame_unref(s->work);
+        if (pico_vaapi_vpp_slot(s, slot, error) < 0) return -1;
     } else {
         REQUIRE(s->cached && s->cached->hw_frames_ctx);
     }

@@ -58,6 +58,7 @@ unsafe extern "C" {
         error: *mut c_char,
     ) -> i32;
     fn pico_vaapi_sync_slot(s: *mut c_void, slot: i32, error: *mut c_char) -> i32;
+    fn pico_vaapi_vpp_slot(s: *mut c_void, slot: i32, error: *mut c_char) -> i32;
     fn pico_vaapi_encode_slot(
         s: *mut c_void,
         slot: i32,
@@ -77,8 +78,9 @@ unsafe extern "C" {
         rgba: *const u64,
         rgba_count: usize,
     ) -> *mut c_void;
-    fn pico_pw_next(p: *mut c_void, timeout: i32, frame: *mut PwFrame) -> i32;
-    fn pico_pw_release(p: *mut c_void);
+    fn pico_pw_pool_buffers(p: *mut c_void) -> u32;
+    fn pico_pw_next_slot(p: *mut c_void, timeout: i32, slot: i32, frame: *mut PwFrame) -> i32;
+    fn pico_pw_release_slot(p: *mut c_void, slot: i32);
     fn pico_pw_close(p: *mut c_void);
 }
 
@@ -189,6 +191,17 @@ impl VaapiEncoder {
         Ok(())
     }
 
+    fn vpp_slot(&mut self, slot: usize) -> Result<()> {
+        let mut error = [0 as c_char; 256];
+        let rc = unsafe { pico_vaapi_vpp_slot(self.0, slot as i32, error.as_mut_ptr()) };
+        ensure!(
+            rc == 0,
+            "{}",
+            unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
+        );
+        Ok(())
+    }
+
     fn encode_slot(&mut self, slot: Option<usize>, idr: bool) -> Result<Option<(i64, &[u8])>> {
         let mut error = [0 as c_char; 256];
         let mut data = std::ptr::null();
@@ -260,7 +273,6 @@ pub(super) fn run(
         Err(err) => return Err(err),
     };
     info!(%output, %node, codec = ?cfg.codec, bit_depth_10 = cfg.bit_depth_10, low_power, "native in-process VA-API DMA-BUF active");
-    let mut abr = super::desktop_adaptation::DesktopAbrState::new(cfg.bitrate_kbps);
     let mut bound = DmabufSlotCache::<8>::new();
     let mut next_slot = 0usize;
     let mut ring_to_va: [Option<usize>; 2] = [None; 2];
@@ -268,6 +280,7 @@ pub(super) fn run(
     let mut started = false;
     let mut need_idr = true;
     let mut last_ch = 0u8;
+    let mut last_dropped = 0u64;
     let mut last_encode = Instant::now();
     let heartbeat = Duration::from_secs(1);
     let mut pkt_slab = bytes::BytesMut::with_capacity(DESKTOP_AU_SLAB_BYTES);
@@ -281,21 +294,25 @@ pub(super) fn run(
                 last_ch = 0;
                 started = false;
                 need_idr = true;
+                last_dropped = 0;
             }
             continue;
         }
         if ch != last_ch {
             last_ch = ch;
             need_idr = true;
-            abr.reset_channel();
+            last_dropped = 0;
         }
         while keyframe.try_recv().is_ok() {
             need_idr = true;
         }
-        let (_, _, congested) = abr.poll(&sender, "vaapi", output, ch, &mut need_idr);
-        if congested {
-            abr.wait_for_writer(&sender, ch);
-            continue;
+        if let Some(f) = sender.desktop_feedback(ch, false) {
+            need_idr |= f.needs_idr || f.dropped > last_dropped;
+            last_dropped = f.dropped;
+            if f.pending_frames > 0 {
+                sender.wait_desktop_drain(ch, Duration::from_millis(5));
+                continue;
+            }
         }
         if started && !need_idr && cap.idle_fd().is_some() {
             let remaining = heartbeat.saturating_sub(last_encode.elapsed());
@@ -434,103 +451,176 @@ pub(super) fn run_pipewire(
         Err(err) => return Err(err),
     };
     info!(node = pw.node_id, codec = ?cfg.codec, "native PipeWire DMA-BUF -> VA-API active");
-    let mut abr = super::desktop_adaptation::DesktopAbrState::new(cfg.bitrate_kbps);
-    let node_label = format!("pw-{}", pw.node_id);
     let mut bound = DmabufSlotCache::<8>::new();
     let mut next_slot = 0usize;
+    let mut held_pw = [false; 2];
+    let mut held_va_slot: [Option<usize>; 2] = [None; 2];
+    let mut next_pw_slot = 0usize;
     let mut frame = PwFrame::empty();
     let mut started = false;
     let mut need_idr = true;
     let mut last_ch = 0u8;
+    let mut last_dropped = 0u64;
     let mut last_encode = Instant::now();
     let heartbeat = Duration::from_secs(1);
     let mut pkt_slab = bytes::BytesMut::with_capacity(DESKTOP_AU_SLAB_BYTES);
 
-    while !*stop.borrow() && stop.has_changed().is_ok() {
-        let ch = channel.load(Ordering::Acquire);
-        if sender.defer_unbound_desktop(ch) {
-            if last_ch != 0 {
-                last_ch = 0;
-                started = false;
-                need_idr = true;
-            }
-            continue;
-        }
-        if ch != last_ch {
-            last_ch = ch;
-            need_idr = true;
-            abr.reset_channel();
-        }
-        while keyframe.try_recv().is_ok() {
-            need_idr = true;
-        }
-        let (_, _, congested) = abr.poll(&sender, "vaapi", &node_label, ch, &mut need_idr);
-        if congested {
-            abr.wait_for_writer(&sender, ch);
-            continue;
-        }
-        let rc = unsafe { pico_pw_next(cap.0, 15, &mut frame) };
-        ensure!(rc >= 0, "native PipeWire capture failed");
-        let (encoded, encode_us) = if rc > 0 {
-            if frame.fd < 0 {
-                unsafe { pico_pw_release(cap.0) };
-                anyhow::bail!("PipeWire did not negotiate DMA-BUF");
-            }
-            let key = DmabufPlaneKey::from_frame(&frame)?;
-            let slot = if let Some(s) = bound.get(key) {
-                s
-            } else {
-                ensure!(next_slot < 8, "VA-API PipeWire DMA-BUF pool exceeded");
-                let s = next_slot;
-                next_slot += 1;
-                enc.bind_frame(s, &frame)?;
-                bound.insert(key, s);
-                s
-            };
-            let t0 = Instant::now();
-            let res = enc.encode_slot(Some(slot), need_idr);
-            let us = t0.elapsed().as_micros().max(1) as u64;
-            let packaged = match res {
-                Ok(Some((_, au))) => {
-                    let is_key = is_desktop_keyframe_au(cfg.codec, au);
-                    let pkt = package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, us);
-                    Ok(Some((pkt, is_key)))
+    let res = (|| -> Result<()> {
+        while !*stop.borrow() && stop.has_changed().is_ok() {
+            let ch = channel.load(Ordering::Acquire);
+            if ch == 0 && sender.benchmark_origin.is_none() {
+                for pw_s in 0..2 {
+                    if let Some(old) = held_va_slot[pw_s].take() {
+                        enc.sync_slot(old)?;
+                    }
+                    if held_pw[pw_s] {
+                        unsafe { pico_pw_release_slot(cap.0, pw_s as i32) };
+                        held_pw[pw_s] = false;
+                    }
                 }
-                Ok(None) => Ok(None),
-                Err(e) => Err(e),
-            };
-            let sync_res = enc.sync_slot(slot);
-            unsafe { pico_pw_release(cap.0) };
-            let encoded = packaged?;
-            sync_res?;
-            (encoded, us)
-        } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
-            let t0 = Instant::now();
-            let res = enc.encode_slot(None, need_idr)?;
-            let us = t0.elapsed().as_micros().max(1) as u64;
-            let packaged = res.map(|(_, au)| {
-                let is_key = is_desktop_keyframe_au(cfg.codec, au);
-                let pkt = package_desktop_au_slice_timed_into(&mut pkt_slab, package, *index, au, us);
-                (pkt, is_key)
-            });
-            (packaged, us)
-        } else {
-            (None, 0)
-        };
-        if let Some((pkt, is_key)) = encoded {
-            *index = index.wrapping_add(1);
-            sender.record_desktop_encode_us(ch, encode_us);
-            let ok = sender.try_send_native_desktop_frame(ch, pkt, is_key, cfg.fps);
-            if ok {
-                started = true;
-                need_idr = false;
-                last_encode = Instant::now();
-            } else {
+                if sender.defer_unbound_desktop(ch) {
+                    if last_ch != 0 {
+                        last_ch = 0;
+                        started = false;
+                        need_idr = true;
+                        last_dropped = 0;
+                    }
+                    continue;
+                }
+            }
+            if ch != last_ch {
+                last_ch = ch;
+                need_idr = true;
+                last_dropped = 0;
+            }
+            while keyframe.try_recv().is_ok() {
                 need_idr = true;
             }
+            if let Some(f) = sender.desktop_feedback(ch, false) {
+                need_idr |= f.needs_idr || f.dropped > last_dropped;
+                last_dropped = f.dropped;
+                if f.pending_frames > 0 {
+                    sender.wait_desktop_drain(ch, Duration::from_millis(5));
+                    continue;
+                }
+            }
+            let use_deferred = unsafe { pico_pw_pool_buffers(cap.0) } >= 3;
+            if !use_deferred && held_pw[1] {
+                if let Some(old) = held_va_slot[1].take() {
+                    enc.sync_slot(old)?;
+                }
+                unsafe { pico_pw_release_slot(cap.0, 1) };
+                held_pw[1] = false;
+            }
+            let pw_slot = if use_deferred { next_pw_slot } else { 0 };
+            if let Some(old) = held_va_slot[pw_slot].take() {
+                enc.sync_slot(old)?;
+            }
+            held_pw[pw_slot] = false;
+            let rc = unsafe { pico_pw_next_slot(cap.0, 15, pw_slot as i32, &mut frame) };
+            ensure!(rc >= 0, "native PipeWire capture failed");
+            let (encoded, encode_us) = if rc > 0 {
+                held_pw[pw_slot] = true;
+                if frame.fd < 0 {
+                    unsafe { pico_pw_release_slot(cap.0, pw_slot as i32) };
+                    held_pw[pw_slot] = false;
+                    anyhow::bail!("PipeWire did not negotiate DMA-BUF");
+                }
+                let key = DmabufPlaneKey::from_frame(&frame)?;
+                let protected = if use_deferred {
+                    held_va_slot[1 - pw_slot]
+                } else {
+                    None
+                };
+                let va_slot = if let Some(s) = bound.get(key) {
+                    s
+                } else {
+                    let mut s = next_slot % 8;
+                    if protected == Some(s) {
+                        next_slot = next_slot.wrapping_add(1);
+                        s = next_slot % 8;
+                    }
+                    next_slot = next_slot.wrapping_add(1);
+                    if let Err(err) = enc.bind_frame(s, &frame) {
+                        if !use_deferred {
+                            unsafe { pico_pw_release_slot(cap.0, 0) };
+                            held_pw[0] = false;
+                        }
+                        return Err(err);
+                    }
+                    bound.insert(key, s);
+                    s
+                };
+                let t0 = Instant::now();
+                if let Err(err) = enc.vpp_slot(va_slot) {
+                    if !use_deferred {
+                        unsafe { pico_pw_release_slot(cap.0, 0) };
+                        held_pw[0] = false;
+                    }
+                    return Err(err);
+                }
+                if !use_deferred {
+                    let sync_res = enc.sync_slot(va_slot);
+                    unsafe { pico_pw_release_slot(cap.0, 0) };
+                    held_pw[0] = false;
+                    held_va_slot[0] = None;
+                    sync_res?;
+                } else {
+                    held_va_slot[pw_slot] = Some(va_slot);
+                }
+                let res = enc.encode_slot(None, need_idr)?;
+                let us = t0.elapsed().as_micros().max(1) as u64;
+                let packaged = res.map(|(_, au)| {
+                    let is_key = is_desktop_keyframe_au(cfg.codec, au);
+                    let pkt = package_desktop_au_slice_timed_into(
+                        &mut pkt_slab, package, *index, au, us,
+                    );
+                    (pkt, is_key)
+                });
+                if use_deferred {
+                    next_pw_slot ^= 1;
+                }
+                (packaged, us)
+            } else if started && (need_idr || last_encode.elapsed() >= heartbeat) {
+                let t0 = Instant::now();
+                let res = enc.encode_slot(None, need_idr)?;
+                let us = t0.elapsed().as_micros().max(1) as u64;
+                let packaged = res.map(|(_, au)| {
+                    let is_key = is_desktop_keyframe_au(cfg.codec, au);
+                    let pkt = package_desktop_au_slice_timed_into(
+                        &mut pkt_slab, package, *index, au, us,
+                    );
+                    (pkt, is_key)
+                });
+                (packaged, us)
+            } else {
+                (None, 0)
+            };
+            if let Some((pkt, is_key)) = encoded {
+                *index = index.wrapping_add(1);
+                sender.record_desktop_encode_us(ch, encode_us);
+                let ok = sender.try_send_native_desktop_frame(ch, pkt, is_key, cfg.fps);
+                if ok {
+                    started = true;
+                    need_idr = false;
+                    last_encode = Instant::now();
+                } else {
+                    need_idr = true;
+                }
+            }
+        }
+        Ok(())
+    })();
+    for pw_s in 0..2 {
+        if let Some(old) = held_va_slot[pw_s].take() {
+            let _ = enc.sync_slot(old);
+        }
+        if held_pw[pw_s] {
+            unsafe { pico_pw_release_slot(cap.0, pw_s as i32) };
+            held_pw[pw_s] = false;
         }
     }
-    Ok(())
+    res
 }
 
 #[cfg(test)]
