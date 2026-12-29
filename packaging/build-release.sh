@@ -21,7 +21,7 @@ cd "$ROOT"
 
 VERSION="${1:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}"
 VERSION="${VERSION#v}"
-ARCH="x86_64"
+ARCH="${ARCH:-x86_64}"
 NAME="pico-connect-linux-${VERSION}-${ARCH}"
 DIST="$ROOT/dist"
 STAGE="$DIST/$NAME"

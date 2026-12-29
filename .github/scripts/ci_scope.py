@@ -99,7 +99,11 @@ def affected(path):
         return {"niri", "desktop::"}
     if path.startswith("examples/"):
         return {"examples"}
-    if path in {".github/workflows/ada-ptx.yml", ".github/workflows/release-linux.yml"}:
+    if path in {
+        ".github/workflows/ada-ptx.yml",
+        ".github/workflows/release-linux.yml",
+        ".github/workflows/build-lto.yml",
+    }:
         return set()  # independent workflows; fast syntax lint still applies
     if path.startswith(".github/"):
         return FULL

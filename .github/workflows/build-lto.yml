@@ -1,0 +1,104 @@
+name: Build LTO (x86_64 v1/v2/v3)
+
+# Optional LTO release tarballs targeting x86-64-v1, x86-64-v2 and x86-64-v3.
+# Separate from build.yml so the standard PR/release packaging pipeline stays unchanged.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      lto:
+        description: "Rust LTO mode (fat uses codegen-units=1)"
+        type: choice
+        options: ["thin", "fat"]
+        default: "thin"
+      variants:
+        description: "Microarchitecture variants to build"
+        type: choice
+        options: ["all", "v1", "v2", "v3"]
+        default: "all"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-lto-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  tarball:
+    name: LTO tarball (x86_64-${{ matrix.variant }}, glibc 2.35)
+    if: github.event_name != 'workflow_dispatch' || inputs.variants == 'all' || inputs.variants == matrix.variant
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    container: ubuntu:22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { variant: "v1", target_cpu: "x86-64", march: "x86-64" }
+          - { variant: "v2", target_cpu: "x86-64-v2", march: "x86-64-v2" }
+          - { variant: "v3", target_cpu: "x86-64-v3", march: "x86-64-v3" }
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install build dependencies
+        run: bash packaging/ci/ubuntu-build-deps.sh
+      - name: Resolve version and LTO settings
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            lto="fat"
+          else
+            version="${cargo_version}-dev.${GITHUB_RUN_NUMBER}+g${GITHUB_SHA::7}"
+            lto="${{ inputs.lto || 'thin' }}"
+          fi
+          if [ "$lto" = "fat" ]; then
+            cgu="1"
+          else
+            cgu="16"
+          fi
+          arch="x86_64-${{ matrix.variant }}-lto"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "lto=$lto" >> "$GITHUB_OUTPUT"
+          echo "codegen_units=$cgu" >> "$GITHUB_OUTPUT"
+          echo "arch=$arch" >> "$GITHUB_OUTPUT"
+          echo "name=pico-connect-linux-${version}-${arch}" >> "$GITHUB_OUTPUT"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "lto-${{ matrix.variant }}-${{ steps.meta.outputs.lto }}"
+      - name: Build and assemble
+        env:
+          ARCH: ${{ steps.meta.outputs.arch }}
+          CARGO_PROFILE_RELEASE_LTO: ${{ steps.meta.outputs.lto }}
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ steps.meta.outputs.codegen_units }}
+          RUSTFLAGS: -C target-cpu=${{ matrix.target_cpu }}
+          PICO_NATIVE_CFLAGS: -march=${{ matrix.march }}
+          PICO_NATIVE_CXXFLAGS: -march=${{ matrix.march }}
+          EXTRA_CXXFLAGS: -march=${{ matrix.march }} -flto
+        run: |
+          set -euo pipefail
+          bash packaging/build-release.sh "${{ steps.meta.outputs.version }}"
+          {
+            echo "### Build settings"
+            echo "- Variant: \`x86_64-${{ matrix.variant }}\` (\`${{ matrix.target_cpu }}\`)"
+            echo "- Rust LTO: \`${{ steps.meta.outputs.lto }}\` (\`codegen-units=${{ steps.meta.outputs.codegen_units }}\`)"
+            echo "- Native C/C++ flags: \`-march=${{ matrix.march }}\` (SteamVR driver adds \`-flto\`)"
+            echo "- Tarball: \`${{ steps.meta.outputs.name }}.tar.gz\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Check binaries (glibc baseline, RUNPATH, NEEDED)
+        run: bash packaging/ci/check-binaries.sh "dist/${{ steps.meta.outputs.name }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pico-connect-linux-tarball-${{ matrix.variant }}-lto-${{ steps.meta.outputs.lto }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error

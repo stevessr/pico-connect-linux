@@ -50,6 +50,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn extra_flags(var: &str) -> Vec<String> {
+    println!("cargo:rerun-if-env-changed={var}");
+    std::env::var(var)
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
 // Independent of capture: the picker is useful even without PipeWire headers.
 fn build_encoder_probe() -> Result<(), Box<dyn std::error::Error>> {
     use std::process::Command;
@@ -65,7 +74,9 @@ fn build_encoder_probe() -> Result<(), Box<dyn std::error::Error>> {
             compile.args(String::from_utf8(flags.stdout)?.split_whitespace());
         }
     }
-    let result = compile.args(["-std=c++17", "-O2", "-fPIC", "-c", "src/media/native_probe.cpp", "-o"])
+    let result = compile.args(["-std=c++17", "-O2", "-fPIC"])
+        .args(extra_flags("PICO_NATIVE_CXXFLAGS"))
+        .args(["-c", "src/media/native_probe.cpp", "-o"])
         .arg(&obj).status();
     if matches!(&result, Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
         println!("cargo:warning=native encoder detection disabled: install a C++17 compiler");
@@ -124,16 +135,21 @@ fn build_native_desktop() -> Result<(), Box<dyn std::error::Error>> {
     let probe = out.join("spa_hdr_probe.c");
     std::fs::write(&probe, "#include <spa/param/video/color.h>\nint a = SPA_VIDEO_TRANSFER_SMPTE2084;\nint b = SPA_VIDEO_TRANSFER_ARIB_STD_B67;\n")?;
     let hdr = Command::new(&cc).args(cflags.split_whitespace()).arg("-fsyntax-only").arg(&probe).output()?.status.success();
+    let extra_c = extra_flags("PICO_NATIVE_CFLAGS");
+    let extra_cxx = extra_flags("PICO_NATIVE_CXXFLAGS");
     let mut compile_c = Command::new(&cc);
-    compile_c.args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/desktop/native_pipewire.c", "-o"])
+    compile_c.args(["-std=gnu11", "-O2", "-fPIC"]).args(&extra_c)
+        .args(["-c", "src/desktop/native_pipewire.c", "-o"])
         .arg(&c).args(cflags.split_whitespace());
     if hdr { compile_c.arg("-DPICO_SPA_HDR_TRANSFER=1"); }
     if !compile_c.status()?.success() { return Err("native PipeWire build failed".into()); }
-    if !Command::new(&cc).args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/media/native_audio.c", "-o"])
+    if !Command::new(&cc).args(["-std=gnu11", "-O2", "-fPIC"]).args(&extra_c)
+        .args(["-c", "src/media/native_audio.c", "-o"])
         .arg(&audio_c).args(cflags.split_whitespace()).status()?.success() {
         return Err("native PipeWire audio build failed".into());
     }
-    if !Command::new(cxx).args(["-std=c++17", "-O2", "-fPIC", "-c", "src/desktop/native_nvenc.cpp", "-o"])
+    if !Command::new(cxx).args(["-std=c++17", "-O2", "-fPIC"]).args(&extra_cxx)
+        .args(["-c", "src/desktop/native_nvenc.cpp", "-o"])
         .arg(&cpp).status()?.success() { return Err("native NVENC build failed".into()); }
     if !Command::new(ar).arg("crs").arg(&lib).arg(&c).arg(&audio_c).arg(&cpp).status()?.success() { return Err("native archive failed".into()); }
     let libs = Command::new("pkg-config").args(["--libs", "libpipewire-0.3"]).output()?;
@@ -300,7 +316,9 @@ fn build_optional_c_backend(
     let flags = String::from_utf8(flags.stdout)?;
     let obj = out.join(obj_name);
     if !Command::new(cc)
-        .args(["-std=gnu11", "-O2", "-fPIC", "-c", source, "-o"])
+        .args(["-std=gnu11", "-O2", "-fPIC"])
+        .args(extra_flags("PICO_NATIVE_CFLAGS"))
+        .args(["-c", source, "-o"])
         .arg(&obj)
         .args(flags.split_whitespace().filter(|f| !f.starts_with("-l") && !f.starts_with("-L")))
         .status()?
@@ -364,7 +382,9 @@ fn build_vpl(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::
     );
     let obj = out.join("native_vpl.o");
     if !Command::new(cc)
-        .args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/desktop/native_vpl.c", "-o"])
+        .args(["-std=gnu11", "-O2", "-fPIC"])
+        .args(extra_flags("PICO_NATIVE_CFLAGS"))
+        .args(["-c", "src/desktop/native_vpl.c", "-o"])
         .arg(&obj)
         .args(&cflags)
         .status()?
@@ -477,8 +497,10 @@ fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std
     }
 
     let obj = out.join("native_vulkan_video.o");
+    let extra_c = extra_flags("PICO_NATIVE_CFLAGS");
     let mut cmd = Command::new(cc);
-    cmd.args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/desktop/native_vulkan_video.c", "-o"])
+    cmd.args(["-std=gnu11", "-O2", "-fPIC"]).args(&extra_c)
+        .args(["-c", "src/desktop/native_vulkan_video.c", "-o"])
         .arg(&obj);
     if direct_spv {
         cmd.arg(format!("-I{}", out.display()))
@@ -495,7 +517,8 @@ fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std
     if direct_spv && std::path::Path::new("src/desktop/native_vk_raw.c").exists() {
         let raw_obj = out.join("native_vk_raw.o");
         let ok = Command::new(cc)
-            .args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/desktop/native_vk_raw.c", "-o"])
+            .args(["-std=gnu11", "-O2", "-fPIC"]).args(&extra_c)
+            .args(["-c", "src/desktop/native_vk_raw.c", "-o"])
             .arg(&raw_obj)
             .arg(format!("-I{}", out.display()))
             .status()?
@@ -532,7 +555,9 @@ fn build_svt_hevc() -> Result<(), Box<dyn std::error::Error>> {
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
     let cflags = String::from_utf8(flags.stdout)?;
     if !Command::new(&cc)
-        .args(["-std=gnu11", "-O2", "-fPIC", "-c", "src/desktop/native_svt_hevc.c", "-o"])
+        .args(["-std=gnu11", "-O2", "-fPIC"])
+        .args(extra_flags("PICO_NATIVE_CFLAGS"))
+        .args(["-c", "src/desktop/native_svt_hevc.c", "-o"])
         .arg(&obj)
         .args(cflags.split_whitespace())
         .status()?

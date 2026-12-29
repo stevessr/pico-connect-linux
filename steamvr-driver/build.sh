@@ -81,8 +81,10 @@ if [ ! -f "$VULKAN_INC/vulkan/vulkan.h" ] || [ -z "$VULKAN_INC" ]; then
 fi
 echo "OpenVR IPC interface: $(grep -m1 'IVRIPCResourceManagerClient_Version =' "$OPENVR_INC/openvr_driver.h" || true)"
 
+read -r -a EXTRA_CXX_ARR <<< "${EXTRA_CXXFLAGS:-}"
+
 echo "Building driver_pico_linux.so (OPENVR_INC=${OPENVR_INC}, VULKAN_INC=${VULKAN_INC})..."
-g++ -O2 -std=c++20 -fPIC -shared -fvisibility=hidden \
+g++ -O2 -std=c++20 -fPIC -shared -fvisibility=hidden "${EXTRA_CXX_ARR[@]}" \
   -I"${OUT_DIR}" \
   -I"${OPENVR_INC}" \
   -I"${VULKAN_INC}" \
@@ -91,7 +93,7 @@ g++ -O2 -std=c++20 -fPIC -shared -fvisibility=hidden \
   -o "${OUT_DIR}/driver_pico_linux.so"
 
 echo "Building libpico_vulkan_layer.so (VULKAN_INC=${VULKAN_INC})..."
-g++ -O2 -std=c++20 -fPIC -shared -fvisibility=hidden \
+g++ -O2 -std=c++20 -fPIC -shared -fvisibility=hidden "${EXTRA_CXX_ARR[@]}" \
   -I"${VULKAN_INC}" \
   "${SCRIPT_DIR}/vk_capture_layer.cpp" \
   -lpthread \
