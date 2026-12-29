@@ -458,6 +458,16 @@ fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std
                 .is_ok_and(|s| s.success());
         let (nv12_bytes, p010_bytes) = if ok_nv12 && ok_p010 {
             for spv in [&nv12_spv, &p010_spv] {
+                if let Ok(st) = Command::new("spirv-opt")
+                    .args(["-O", "--target-env=vulkan1.2"])
+                    .arg(spv)
+                    .arg("-o")
+                    .arg(spv)
+                    .status()
+                    && !st.success()
+                {
+                    println!("cargo:warning=spirv-opt failed on {}; keeping glslangValidator output", spv.display());
+                }
                 if let Ok(st) = Command::new("spirv-val").args(["--target-env", "vulkan1.2"]).arg(spv).status()
                     && !st.success()
                 {

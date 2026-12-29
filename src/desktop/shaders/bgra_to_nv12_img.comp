@@ -24,9 +24,9 @@ layout(push_constant) uniform Params {
     uint limited;   // 1 for BT.709 limited range (16..235 / 16..240)
 } p;
 
-vec2 map_uv(uint x, uint y) {
-    float u = (float(x) + 0.5) / float(p.dst_w);
-    float v = (float(y) + 0.5) / float(p.dst_h);
+vec2 map_uv(uint x, uint y, vec2 inv_size) {
+    float u = (float(x) + 0.5) * inv_size.x;
+    float v = (float(y) + 0.5) * inv_size.y;
     uint rot = p.rotation & 3u;
     if (rot == 1u) return vec2(v, 1.0 - u);
     if (rot == 2u) return vec2(1.0 - u, 1.0 - v);
@@ -43,43 +43,12 @@ ivec2 map_texel(ivec2 q, ivec2 size) {
     return q;
 }
 
-vec3 sample_rgb(uint x, uint y, ivec2 size, bool exact, bool swap_rb) {
+vec3 sample_rgb(uint x, uint y, ivec2 size, vec2 inv_size, bool exact, bool swap_rb) {
     if (x >= p.dst_w || y >= p.dst_h) return vec3(0.0);
     vec4 c = exact
         ? texelFetch(srcTex, map_texel(ivec2(x, y), size), 0)
-        : textureLod(srcTex, map_uv(x, y), 0.0);
+        : textureLod(srcTex, map_uv(x, y, inv_size), 0.0);
     return swap_rb ? c.bgr : c.rgb;
-}
-
-float encode_y(vec3 rgb, bool limited) {
-    float y = dot(rgb, vec3(0.2126, 0.7152, 0.0722));
-#if P010
-    float v10 = clamp(round(limited ? 64.0 + 876.0 * y : 1023.0 * y),
-                      limited ? 64.0 : 0.0, limited ? 940.0 : 1023.0);
-    return (v10 * 64.0) / 65535.0;
-#else
-    float v8 = clamp(round(limited ? 16.0 + 219.0 * y : 255.0 * y),
-                     limited ? 16.0 : 0.0, limited ? 235.0 : 255.0);
-    return v8 / 255.0;
-#endif
-}
-
-vec2 encode_uv(vec3 rgb, bool limited) {
-#if P010
-    float scale = limited ? 896.0 : 1023.0;
-    float cb = 512.0 + dot(rgb, vec3(-0.114572, -0.385428, 0.5)) * scale;
-    float cr = 512.0 + dot(rgb, vec3(0.5, -0.454153, -0.045847)) * scale;
-    float u10 = clamp(round(cb), limited ? 64.0 : 0.0, limited ? 960.0 : 1023.0);
-    float v10 = clamp(round(cr), limited ? 64.0 : 0.0, limited ? 960.0 : 1023.0);
-    return vec2((u10 * 64.0) / 65535.0, (v10 * 64.0) / 65535.0);
-#else
-    float scale = limited ? 224.0 : 255.0;
-    float cb = 128.0 + dot(rgb, vec3(-0.114572, -0.385428, 0.5)) * scale;
-    float cr = 128.0 + dot(rgb, vec3(0.5, -0.454153, -0.045847)) * scale;
-    float u8 = clamp(round(cb), limited ? 16.0 : 0.0, limited ? 240.0 : 255.0);
-    float v8 = clamp(round(cr), limited ? 16.0 : 0.0, limited ? 240.0 : 255.0);
-    return vec2(u8 / 255.0, v8 / 255.0);
-#endif
 }
 
 void main() {
@@ -97,16 +66,69 @@ void main() {
     if ((p.rotation & 1u) != 0u) active_size = active_size.yx;
     bool exact = all(equal(uvec2(size), active_size));
 
-    vec3 c00 = sample_rgb(x0, y0, size, exact, swap_rb);
-    vec3 c10 = sample_rgb(x0 + 1u, y0, size, exact, swap_rb);
-    vec3 c01 = sample_rgb(x0, y0 + 1u, size, exact, swap_rb);
-    vec3 c11 = sample_rgb(x0 + 1u, y0 + 1u, size, exact, swap_rb);
+    vec3 c00, c10, c01, c11;
+    if (exact && (p.rotation & 3u) == 0u && x0 + 1u < p.dst_w && y0 + 1u < p.dst_h) {
+        vec4 s00 = texelFetch(srcTex, ivec2(x0, y0), 0);
+        vec4 s10 = texelFetch(srcTex, ivec2(x0 + 1u, y0), 0);
+        vec4 s01 = texelFetch(srcTex, ivec2(x0, y0 + 1u), 0);
+        vec4 s11 = texelFetch(srcTex, ivec2(x0 + 1u, y0 + 1u), 0);
+        if (swap_rb) {
+            c00 = s00.bgr; c10 = s10.bgr; c01 = s01.bgr; c11 = s11.bgr;
+        } else {
+            c00 = s00.rgb; c10 = s10.rgb; c01 = s01.rgb; c11 = s11.rgb;
+        }
+    } else {
+        vec2 inv_size = exact ? vec2(0.0) : vec2(1.0 / float(p.dst_w), 1.0 / float(p.dst_h));
+        c00 = sample_rgb(x0, y0, size, inv_size, exact, swap_rb);
+        c10 = sample_rgb(x0 + 1u, y0, size, inv_size, exact, swap_rb);
+        c01 = sample_rgb(x0, y0 + 1u, size, inv_size, exact, swap_rb);
+        c11 = sample_rgb(x0 + 1u, y0 + 1u, size, inv_size, exact, swap_rb);
+    }
 
-    imageStore(dstY, ivec2(int(x0), int(y0)), vec4(encode_y(c00, limited), 0.0, 0.0, 0.0));
-    imageStore(dstY, ivec2(int(x0 + 1u), int(y0)), vec4(encode_y(c10, limited), 0.0, 0.0, 0.0));
-    imageStore(dstY, ivec2(int(x0), int(y0 + 1u)), vec4(encode_y(c01, limited), 0.0, 0.0, 0.0));
-    imageStore(dstY, ivec2(int(x0 + 1u), int(y0 + 1u)), vec4(encode_y(c11, limited), 0.0, 0.0, 0.0));
+    const vec3 kY = vec3(0.2126, 0.7152, 0.0722);
+    const vec3 kCb = vec3(-0.114572, -0.385428, 0.5);
+    const vec3 kCr = vec3(0.5, -0.454153, -0.045847);
+#if P010
+    const float kP010Norm = 64.0 / 65535.0;
+    float y_bias = limited ? 64.0 : 0.0;
+    float y_scale = limited ? 876.0 : 1023.0;
+    float y_min = limited ? 64.0 : 0.0;
+    float y_max = limited ? 940.0 : 1023.0;
+    float uv_scale = limited ? 896.0 : 1023.0;
+    float uv_min = limited ? 64.0 : 0.0;
+    float uv_max = limited ? 960.0 : 1023.0;
+
+    float y00 = clamp(round(y_bias + y_scale * dot(c00, kY)), y_min, y_max) * kP010Norm;
+    float y10 = clamp(round(y_bias + y_scale * dot(c10, kY)), y_min, y_max) * kP010Norm;
+    float y01 = clamp(round(y_bias + y_scale * dot(c01, kY)), y_min, y_max) * kP010Norm;
+    float y11 = clamp(round(y_bias + y_scale * dot(c11, kY)), y_min, y_max) * kP010Norm;
 
     vec3 avg = (c00 + c10 + c01 + c11) * 0.25;
-    imageStore(dstUV, ivec2(int(gx), int(gy)), vec4(encode_uv(avg, limited), 0.0, 0.0));
+    float u = clamp(round(512.0 + dot(avg, kCb) * uv_scale), uv_min, uv_max) * kP010Norm;
+    float v = clamp(round(512.0 + dot(avg, kCr) * uv_scale), uv_min, uv_max) * kP010Norm;
+#else
+    const float kUnorm8 = 1.0 / 255.0;
+    float y_bias = limited ? 16.0 : 0.0;
+    float y_scale = limited ? 219.0 : 255.0;
+    float y_min = limited ? 16.0 : 0.0;
+    float y_max = limited ? 235.0 : 255.0;
+    float uv_scale = limited ? 224.0 : 255.0;
+    float uv_min = limited ? 16.0 : 0.0;
+    float uv_max = limited ? 240.0 : 255.0;
+
+    float y00 = clamp(round(y_bias + y_scale * dot(c00, kY)), y_min, y_max) * kUnorm8;
+    float y10 = clamp(round(y_bias + y_scale * dot(c10, kY)), y_min, y_max) * kUnorm8;
+    float y01 = clamp(round(y_bias + y_scale * dot(c01, kY)), y_min, y_max) * kUnorm8;
+    float y11 = clamp(round(y_bias + y_scale * dot(c11, kY)), y_min, y_max) * kUnorm8;
+
+    vec3 avg = (c00 + c10 + c01 + c11) * 0.25;
+    float u = clamp(round(128.0 + dot(avg, kCb) * uv_scale), uv_min, uv_max) * kUnorm8;
+    float v = clamp(round(128.0 + dot(avg, kCr) * uv_scale), uv_min, uv_max) * kUnorm8;
+#endif
+
+    imageStore(dstY, ivec2(int(x0), int(y0)), vec4(y00, 0.0, 0.0, 0.0));
+    imageStore(dstY, ivec2(int(x0 + 1u), int(y0)), vec4(y10, 0.0, 0.0, 0.0));
+    imageStore(dstY, ivec2(int(x0), int(y0 + 1u)), vec4(y01, 0.0, 0.0, 0.0));
+    imageStore(dstY, ivec2(int(x0 + 1u), int(y0 + 1u)), vec4(y11, 0.0, 0.0, 0.0));
+    imageStore(dstUV, ivec2(int(gx), int(gy)), vec4(u, v, 0.0, 0.0));
 }
