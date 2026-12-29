@@ -127,6 +127,15 @@ public:
 
     bool WaitSwapTextureReadsLocked() {
         if (!RetireCaptureFenceLocked(UINT64_MAX)) return false;
+        for (uint32_t s = 0; s < kDmabufSlots; ++s) {
+            if (dmabuf_fence_inflight_[s]) {
+                if (!device_ || !dmabuf_fences_[s] || !pfn_wait_fences_) return false;
+                if (pfn_wait_fences_(device_, 1, &dmabuf_fences_[s], VK_TRUE, 200'000'000ULL) != VK_SUCCESS) {
+                    return false;
+                }
+                dmabuf_fence_inflight_[s] = false;
+            }
+        }
         if (dp_out_.WaitAsyncRendersIdle(std::chrono::steady_clock::now() + std::chrono::milliseconds(500))) {
             return true;
         }
@@ -304,7 +313,8 @@ private:
 
     void EncodeWorkerLoop();
 
-    bool ProcessEncodeJobLocked(const EncodeJob& job, int64_t* out_aadt_us, int64_t* out_nvenc_us);
+    bool ProcessEncodeJobLocked(const EncodeJob& job, int64_t* out_aadt_us, int64_t* out_nvenc_us,
+                                const VulkanWriterTimelineBatch* writer_waits = nullptr);
     bool InitLocked();
 
     void ShutdownLocked();

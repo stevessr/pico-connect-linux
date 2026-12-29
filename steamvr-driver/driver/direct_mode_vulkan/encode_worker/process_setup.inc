@@ -1,7 +1,8 @@
 // ProcessEncodeJobLocked() setup: layers, sizing, gaze, backend & DMA-BUF selection (part 2/4 of encode_worker.inc).
 // Continues in process_record.inc; included in order by ../encode_worker.inc.
 
-bool LinuxDirectModeVulkan::ProcessEncodeJobLocked(const EncodeJob& job, int64_t* out_aadt_us, int64_t* out_nvenc_us) {
+bool LinuxDirectModeVulkan::ProcessEncodeJobLocked(const EncodeJob& job, int64_t* out_aadt_us, int64_t* out_nvenc_us,
+                                                   const VulkanWriterTimelineBatch* writer_waits) {
     struct ResolvedLayer {
         ImportedTex tl{};
         ImportedTex tr{};

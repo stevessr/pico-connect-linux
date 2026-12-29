@@ -79,34 +79,62 @@ void LinuxDirectModeVulkan::EncodeWorkerLoop() {
         int64_t tl_wait_us = 0;
         bool used_timeline = false;
         bool needs_writer_guard = false;
+        VulkanWriterTimelineBatch writer_waits{};
+        const VulkanWriterTimelineBatch* gpu_writer_waits = nullptr;
         if (job.writer_timelines.count > 0 && has_timeline_sem_) {
             // Exact SteamVR per-texture Vulkan timeline semaphore wait (ALVR PR #3425):
-            // Wait for both eyes together, but never block the worker for a frame
-            // that will already exceed its age limit by the time it is sampled.
+            // import handles once, wait complete base-scene targets on the GPU queue,
+            // and fall back to a bounded CPU wait when any target is unresolved.
             const auto t_tl0 = std::chrono::steady_clock::now();
-            const auto res = WaitWriterTimelinesLocked(job.writer_timelines, age_deadline);
-            const bool confirmed=res==TimelineWaitResult::Reached;
-            if(!confirmed && tl_fail_log_count_<8) {
-                ++tl_fail_log_count_;
-                if(auto* log=vr::VRDriverLog()){
-                    char msg[192];
-                    std::snprintf(msg,sizeof(msg),"[pico_linux] Batched writer timeline wait failed (#%u): count=%u res=%d\n",
-                        tl_fail_log_count_,job.writer_timelines.count,static_cast<int>(res));
-                    log->Log(msg);
+            writer_waits = ImportWriterTimelineTargetsLocked(job.writer_timelines);
+            if (writer_waits.missing != job.writer_timelines.missing) {
+                if (tl_fail_log_count_ < 8) {
+                    ++tl_fail_log_count_;
+                    if (auto* log = vr::VRDriverLog()) {
+                        char msg[192];
+                        std::snprintf(msg, sizeof(msg),
+                                      "[pico_linux] Batched writer timeline import failed (#%u): count=%u missing=%u/%u\n",
+                                      tl_fail_log_count_, job.writer_timelines.count,
+                                      writer_waits.missing, job.writer_timelines.missing);
+                        log->Log(msg);
+                    }
                 }
-            }
-            tl_wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now() - t_tl0).count();
-            CloseWaitFds(job.wait_fds);
-            if (!confirmed) {
+                CloseWaitFds(job.wait_fds);
                 MarkRead(job.frame);
                 ++stat_skip_tl;
                 continue;
             }
-            used_timeline = true;
-            // Waiting on all *known* targets does not cover textures whose
-            // writer timeline or value could not be resolved at Present.
-            needs_writer_guard = job.writer_timelines.missing != 0;
+            if (writer_waits.Complete()) {
+                CloseWaitFds(job.wait_fds);
+                used_timeline = true;
+                needs_writer_guard = false;
+                gpu_writer_waits = &writer_waits;
+            } else {
+                const auto res = WaitImportedWritersLocked(writer_waits, age_deadline);
+                const bool confirmed = res == TimelineWaitResult::Reached;
+                if (!confirmed && tl_fail_log_count_ < 8) {
+                    ++tl_fail_log_count_;
+                    if (auto* log = vr::VRDriverLog()) {
+                        char msg[192];
+                        std::snprintf(msg, sizeof(msg),
+                                      "[pico_linux] Batched writer timeline wait failed (#%u): count=%u res=%d\n",
+                                      tl_fail_log_count_, job.writer_timelines.count, static_cast<int>(res));
+                        log->Log(msg);
+                    }
+                }
+                CloseWaitFds(job.wait_fds);
+                if (!confirmed) {
+                    MarkRead(job.frame);
+                    ++stat_skip_tl;
+                    continue;
+                }
+                used_timeline = true;
+                // Waiting on all *known* targets does not cover textures whose
+                // writer timeline or value could not be resolved at Present.
+                needs_writer_guard = job.writer_timelines.missing != 0;
+            }
+            tl_wait_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t_tl0).count();
             if (job.layer_count > 1) {
                 // Slow overlays may consume only a small part of the scene's remaining budget.
                 const auto now = std::chrono::steady_clock::now();
@@ -177,7 +205,7 @@ void LinuxDirectModeVulkan::EncodeWorkerLoop() {
         }
         int64_t aadt_us = 0;
         int64_t nvenc_us = 0;
-        if (ProcessEncodeJobLocked(job, &aadt_us, &nvenc_us)) {
+        if (ProcessEncodeJobLocked(job, &aadt_us, &nvenc_us, gpu_writer_waits)) {
             ++stat_enc;
             const uint32_t e01_m = static_cast<uint32_t>(std::min<double>(
                 std::max(0.0, static_cast<double>(job.eye01_diff)) * 1000000.0, double(UINT32_MAX)));

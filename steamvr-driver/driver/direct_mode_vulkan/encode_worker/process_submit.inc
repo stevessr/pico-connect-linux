@@ -37,18 +37,51 @@
     auto& timeline_state=encode_timeline_state_[encode_slot];
     const uint64_t ready_value=timeline?timeline_state.NextReady():0;
     const uint64_t returned_value=timeline?timeline_state.WaitBeforeWrite():0;
-    VkTimelineSemaphoreSubmitInfo timeline_info{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
-    const VkPipelineStageFlags wait_stage=VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-    if(timeline) {
-        timeline_info.signalSemaphoreValueCount=1;timeline_info.pSignalSemaphoreValues=&ready_value;
-        si.pNext=&timeline_info;si.signalSemaphoreCount=1;si.pSignalSemaphores=&timeline;
-        if(returned_value) {
-            timeline_info.waitSemaphoreValueCount=1;timeline_info.pWaitSemaphoreValues=&returned_value;
-            si.waitSemaphoreCount=1;si.pWaitSemaphores=&timeline;si.pWaitDstStageMask=&wait_stage;
+    VkSemaphore wait_sems[kMaxWriterTimelines + 1]{};
+    uint64_t wait_vals[kMaxWriterTimelines + 1]{};
+    VkPipelineStageFlags wait_stages[kMaxWriterTimelines + 1]{};
+    uint32_t wait_count = 0;
+    if (writer_waits && writer_waits->Complete()) {
+        const uint32_t n = std::min<uint32_t>(writer_waits->count, kMaxWriterTimelines);
+        for (uint32_t i = 0; i < n; ++i) {
+            wait_sems[wait_count] = writer_waits->handles[i];
+            wait_vals[wait_count] = writer_waits->values[i];
+            // Protect fragment/transfer/layout-transition and timestamp_pool_[0].
+            wait_stages[wait_count] = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+            ++wait_count;
         }
+    }
+    if (timeline && returned_value) {
+        wait_sems[wait_count] = timeline;
+        wait_vals[wait_count] = returned_value;
+        wait_stages[wait_count] = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        ++wait_count;
+    }
+    VkTimelineSemaphoreSubmitInfo timeline_info{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+    const uint64_t bin_sig_val = 0;
+    const bool need_timeline_info = (wait_count > 0) || (timeline != VK_NULL_HANDLE);
+    if (wait_count > 0) {
+        si.waitSemaphoreCount = wait_count;
+        si.pWaitSemaphores = wait_sems;
+        si.pWaitDstStageMask = wait_stages;
+        timeline_info.waitSemaphoreValueCount = wait_count;
+        timeline_info.pWaitSemaphoreValues = wait_vals;
+    }
+    if (timeline) {
+        si.signalSemaphoreCount = 1;
+        si.pSignalSemaphores = &timeline;
+        timeline_info.signalSemaphoreValueCount = 1;
+        timeline_info.pSignalSemaphoreValues = &ready_value;
     } else if (use_dmabuf_sync) {
         si.signalSemaphoreCount = 1;
         si.pSignalSemaphores = &dmabuf_sync_sems_[dmabuf_slot];
+        if (need_timeline_info) {
+            timeline_info.signalSemaphoreValueCount = 1;
+            timeline_info.pSignalSemaphoreValues = &bin_sig_val;
+        }
+    }
+    if (need_timeline_info) {
+        si.pNext = &timeline_info;
     }
     auto t_submit = std::chrono::steady_clock::now();
     if (pfn_queue_submit_(queue_, 1, &si, active_fence) != VK_SUCCESS) return false;
