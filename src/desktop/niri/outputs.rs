@@ -171,7 +171,7 @@ pub(in crate::desktop) fn set_output_resolution(
         let custom_action = serde_json::json!({
             "CustomMode": { "mode": { "width": width, "height": height, "refresh": f64::from(fps) } }
         });
-        if try_ipc_output_action(name, custom_action) || try_ipc_output_action(name, mode_action) {
+        if try_ipc_output_action(name, custom_action) {
             return Ok(());
         }
         let custom = format!("{width}x{height}@{fps}.000");
@@ -180,6 +180,12 @@ pub(in crate::desktop) fn set_output_resolution(
             .output()
             .with_context(|| format!("running niri msg output {name} custom-mode {custom}"))?;
         if custom_out.status.success() {
+            return Ok(());
+        }
+        // Only fall back to resolution-only Mode if CustomMode failed via both IPC and CLI,
+        // because niri replies Applied while falling back to the preferred mode (e.g. 1024x768)
+        // when the requested resolution is not in the built-in mode list.
+        if try_ipc_output_action(name, mode_action) {
             return Ok(());
         }
         let fb_out = Command::new("niri")

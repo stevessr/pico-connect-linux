@@ -188,7 +188,7 @@ impl PeerSession {
                 .map(Some)
         } else if let Some(d) = self.displays.iter().find(|d| d.display_id == req.display_id) {
             let output_name = d.display_name.clone();
-            let fps = (d.refresh_rate_khz.max(60_000) / 1000) as u32;
+            let fps = ((d.refresh_rate_khz.max(60_000) + 500) / 1000) as u32;
             match tokio::task::spawn_blocking(move || {
                 crate::desktop::display::set_os_display_resolution(
                     &output_name,

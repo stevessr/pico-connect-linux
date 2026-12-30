@@ -5,6 +5,10 @@ mod portal;
 pub(in crate::desktop::virtual_display) mod vkms;
 mod wayfire;
 
+pub(in crate::desktop::virtual_display) fn rounded_refresh_hz(refresh_rate_khz: i32) -> u32 {
+    ((refresh_rate_khz.max(60_000) + 500) / 1000) as u32
+}
+
 pub(in crate::desktop::virtual_display) fn mode_matches_or_transposed(
     r: &Resolution,
     width: u32,
@@ -272,7 +276,7 @@ impl VirtualDisplayManager {
             let v = guard
                 .get(display_id)
                 .with_context(|| format!("unknown virtual display: {display_id}"))?;
-            let fps = requested_fps.unwrap_or((v.info.refresh_rate_khz.max(60_000) / 1000) as u32);
+            let fps = requested_fps.unwrap_or_else(|| rounded_refresh_hz(v.info.refresh_rate_khz));
             match &v.backend {
                 Some(ActiveVirtualBackend::NiriDrmVirtual { output_name }) => {
                     (output_name.clone(), fps)
@@ -298,7 +302,15 @@ impl VirtualDisplayManager {
         let (width,height,fps) = validate_virtual_mode(width,height,fps)?;
         let out_c = output_name.clone();
         let actual = tokio::task::spawn_blocking(move || -> Result<DisplayInfo> {
-            crate::desktop::niri::set_output_resolution(&out_c, width, height, fps)?;
+            // niri returns Applied without enabling a disabled output when sent CustomMode alone.
+            let disabled = crate::desktop::niri::list_virtual_outputs()
+                .into_iter()
+                .any(|(name, enabled)| name == out_c && !enabled);
+            if disabled {
+                crate::desktop::niri::set_virtual_output_enabled(&out_c, true, width, height, fps, None)?;
+            } else {
+                crate::desktop::niri::set_output_resolution(&out_c, width, height, fps)?;
+            }
             // niri custom-mode can fall back to a resolution-only mode. Verify the result.
             for attempt in 0..5 {
                 if let Ok(layout) = crate::desktop::niri::Layout::query()

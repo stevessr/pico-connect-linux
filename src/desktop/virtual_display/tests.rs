@@ -176,6 +176,15 @@ fn mode_matches_or_transposed_accepts_rotated_niri_outputs() {
     assert!(!manager::mode_matches_or_transposed(&invalid, 3840, 1600));
 }
 
+#[test]
+fn rounded_refresh_hz_avoids_cvt_truncation_drift() {
+    assert_eq!(manager::rounded_refresh_hz(89_950), 90);
+    assert_eq!(manager::rounded_refresh_hz(88_974), 89);
+    assert_eq!(manager::rounded_refresh_hz(59_960), 60);
+    assert_eq!(manager::rounded_refresh_hz(119_998), 120);
+    assert_eq!(manager::rounded_refresh_hz(0), 60);
+}
+
 mod vkms_tests {
     use super::manager::vkms;
 
