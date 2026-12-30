@@ -84,6 +84,7 @@ const ZH_CN_ARG_HELP: &[(&str, &str)] = &[
     ("with_vk_layer", "与 --install-steamvr 联用时，同时安装可选的传统 Vulkan 隐式捕获层"),
     ("unregister_steamvr", "注销 SteamVR Linux OpenVR 驱动后退出"),
     ("max_virtual_displays", "允许的最大虚拟显示器数量（默认 3，最高可设为 31）"),
+    ("virtual_display_fps", "新建虚拟显示器的默认刷新率 Hz（默认 90，范围 60–165）"),
     ("completions", "生成指定 Shell 的自动补全脚本（bash、zsh、fish、nushell/nsh、powershell、elvish）后退出"),
 ];
 

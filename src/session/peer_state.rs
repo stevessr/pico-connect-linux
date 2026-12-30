@@ -81,6 +81,8 @@ impl PeerSession {
                     } else {
                         crate::headset::PeerProtocol::Modern
                     },
+                    mod_clipboard: self.mod_caps.clipboard,
+                    mod_pch: self.mod_caps.pch,
                     hmd_name,
                     hmd_model,
                     hmd_os,

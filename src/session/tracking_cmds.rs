@@ -143,8 +143,19 @@ impl PeerSession {
                 }
             }
             TrackingControlCmd::SetPchEnabled(enable) => {
+                self.user_pch_enabled = enable;
+                if self.uses_legacy_protocol() {
+                    if self.mod_caps.pch {
+                        self.cfg.pch_enabled = enable;
+                        let cmd = mod_bridge::encode_pch_enable(enable);
+                        self.send_switch_notify(event_types::DYNAMIC_COMMAND, &cmd)
+                            .await?;
+                    } else {
+                        self.cfg.pch_enabled = false;
+                    }
+                    return Ok(());
+                }
                 self.cfg.pch_enabled = enable;
-                if self.uses_legacy_protocol() { return Ok(()); }
                 let ev = PchEnableEvent { enable };
                 self.send_switch_notify(event_types::PCH_ENABLE, &ev)
                     .await?;
@@ -155,7 +166,7 @@ impl PeerSession {
                 );
             }
             TrackingControlCmd::SetPchActive { active, .. } => {
-                if active && !self.uses_legacy_protocol() {
+                if active && self.pch_supported() {
                     self.pch_keyboard_pending.clear();
                     self.pch_keyboard_releasing = false;
                     self.input.trace_seam_boundary("pch_takeover");
@@ -181,7 +192,7 @@ impl PeerSession {
                 pos_x,
                 pos_y,
             } => {
-                if active && !self.uses_legacy_protocol() {
+                if active && self.pch_supported() {
                     self.pch_keyboard_pending.clear();
                     self.pch_keyboard_releasing = false;
                     self.input.trace_seam_boundary("pch_takeover");
@@ -207,7 +218,7 @@ impl PeerSession {
             }
             TrackingControlCmd::ReleasePchCapture { .. } => {}
             TrackingControlCmd::SendPchInput(ev) => {
-                if self.uses_legacy_protocol() { return Ok(()); }
+                if !self.pch_supported() { return Ok(()); }
                 if is_droppable_relative_mouse_move(&ev) {
                     self.send_switch_notify_droppable(event_types::INPUT_DEVICE_EVENT, &ev)
                         .await?;

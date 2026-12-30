@@ -305,6 +305,8 @@ pub struct PeerSession {
     stop_rx: Option<watch::Receiver<bool>>,
     clipboard_rx: Option<watch::Receiver<bool>>,
     clipboard: Option<crate::clipboard::Bridge>,
+    mod_caps: ModCapabilities,
+    user_pch_enabled: bool,
     input: VirtualInputDevice,
     next_req_id: AtomicU32,
     next_channel: u8,
@@ -403,6 +405,7 @@ mod config;
 mod dpvr;
 mod dpvr_control;
 mod event_loop;
+pub mod mod_bridge;
 mod pch_input;
 mod peer_state;
 mod setup;
@@ -418,6 +421,8 @@ mod vr_stream;
 mod tracking_cmds;
 #[cfg(test)]
 mod tests;
+
+pub use mod_bridge::ModCapabilities;
 
 
 pub use config::{DEFAULT_APP_VERSION, ProtocolProfile, ServerConfig, default_device_name};

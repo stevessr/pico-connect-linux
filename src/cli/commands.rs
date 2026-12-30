@@ -110,6 +110,7 @@ fn handle_unregister_steamvr(locale: Locale) -> anyhow::Result<()> {
 async fn handle_virtual_display(
     action: &VirtualDisplayCmd,
     max_virtual_displays: usize,
+    virtual_display_fps: u32,
     locale: Locale,
 ) -> anyhow::Result<()> {
     match action {
@@ -138,19 +139,20 @@ async fn handle_virtual_display(
         }
         VirtualDisplayCmd::Create { resolution } => {
             let (w, h) = parse_resolution_arg(resolution, locale)?;
+            let fps = virtual_display_fps.clamp(60, 165);
             let info = VirtualDisplayManager::create_niri_virtual_display_standalone(
                 w,
                 h,
-                60,
+                fps,
                 max_virtual_displays,
             )
             .await?;
             match locale {
                 Locale::En => {
-                    println!("Created virtual display: {} ({w}x{h})", info.display_name)
+                    println!("Created virtual display: {} ({w}x{h}@{fps}Hz)", info.display_name)
                 }
                 Locale::ZhCn => {
-                    println!("已创建虚拟显示器: {} ({w}x{h})", info.display_name)
+                    println!("已创建虚拟显示器: {} ({w}x{h}@{fps}Hz)", info.display_name)
                 }
             }
         }
@@ -211,7 +213,13 @@ pub(super) async fn handle_oneshot_command(args: &Args, locale: Locale) -> anyho
     }
 
     if let Some(Commands::VirtualDisplay { action }) = &args.command {
-        handle_virtual_display(action, args.max_virtual_displays, locale).await?;
+        handle_virtual_display(
+            action,
+            args.max_virtual_displays,
+            args.virtual_display_fps.clamp(60, 165),
+            locale,
+        )
+        .await?;
         return Ok(true);
     }
 

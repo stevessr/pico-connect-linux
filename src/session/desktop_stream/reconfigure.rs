@@ -1,6 +1,23 @@
 use super::super::*;
 
 impl PeerSession {
+    pub(in crate::session) fn target_fps_after_mode_change(
+        &self,
+        display_id: &str,
+        current_fps: u32,
+    ) -> u32 {
+        let refresh_khz = self
+            .displays
+            .iter()
+            .find(|d| d.display_id == display_id)
+            .map_or(0, |d| d.refresh_rate_khz);
+        let fps_limit = crate::refresh_rate::effective_desktop_fps_limit(
+            self.cfg.desktop_fps,
+            self.desktop_video_streams.len().max(1),
+        );
+        desktop_stream_fps(refresh_khz, current_fps as i32, fps_limit)
+    }
+
     pub(in crate::session) fn restart_active_desktop_stream(
         &mut self,
         display_id: &str,
@@ -272,8 +289,7 @@ impl PeerSession {
             .and_then(|vs| vs.video_codec_config.as_ref())
             .map(|vcc| (vcc.fps.max(15) as u32, vcc.bitrate_kbps.max(4_000) as u32))
         {
-            let actual_hz = self.displays.iter().find(|d| d.display_id == req.display_id).map_or(fps, |d| ((d.refresh_rate_khz + 500)/1000).max(15) as u32);
-            let stream_fps = fps.min(actual_hz);
+            let stream_fps = self.target_fps_after_mode_change(&req.display_id, fps);
             self.restart_active_desktop_stream(&req.display_id, target_w, target_h, stream_fps, bitrate);
             self.adaptive_resolutions.insert(req.display_id.clone(),crate::desktop::dynamic_resolution::AdaptiveResolution::new((target_w,target_h),Instant::now()));
         }

@@ -507,6 +507,8 @@ async fn decode_scratch_reuses_buffers_across_high_rate_events() {
             hmd_model: crate::headset::HeadsetModel::from_device_name("PICO 4 Pro"),
             protocol_version: "20.6.7".into(),
             protocol: crate::headset::PeerProtocol::Modern,
+            mod_clipboard: false,
+            mod_pch: false,
             hmd_os: "Android".into(),
             peer_addr: "127.0.0.1:0".into(),
             is_usb: false,

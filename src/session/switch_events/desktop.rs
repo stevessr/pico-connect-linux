@@ -120,7 +120,18 @@ impl PeerSession {
         event_types::ADD_VIRTUAL_DISPLAY_REQ => {
             let req = AddVirtualDisplayRequest::decode(contents)?;
             super::require_control!(self, reply_req_id, channel, Desktop, req, ADD_VIRTUAL_DISPLAY_RESP, AddVirtualDisplayResponse);
-            let fps = req.frame_rate.max(60) as u32;
+            let requested_fps = if req.frame_rate > 1000 {
+                ((req.frame_rate as u32) + 500) / 1000
+            } else if req.frame_rate > 0 {
+                req.frame_rate as u32
+            } else {
+                0
+            };
+            let fps = if requested_fps > 0 {
+                requested_fps.clamp(60, 165)
+            } else {
+                self.cfg.virtual_display_fps.clamp(60, 165)
+            };
             let needs_dialog = self.vdisp_mgr.needs_dialog();
             if needs_dialog {
                 self.force_release_pch_to_pc().await;

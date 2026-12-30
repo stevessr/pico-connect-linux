@@ -460,3 +460,146 @@ async fn connect10_releases_pch_instead_of_awaiting_confirmation() {
         TrackingControlCmd::ReleasePchCapture { .. }
     ));
 }
+
+#[tokio::test]
+async fn stock_legacy_peer_stays_restricted_without_mod_caps() {
+    let mut cfg = everything_on();
+    cfg.app_version_name = Some("10.6.6".into());
+    let mut s = wifi_session("PICO 4 Ultra", cfg);
+    s.peer_connected = true;
+    s.app_connected = true;
+    s.remote_switch_channel = Some(7);
+    s.sync_controller_model();
+    assert!(s.uses_legacy_protocol());
+    assert!(!s.clipboard_supported());
+    assert!(!s.pch_supported());
+    assert!(!s.clipboard_connected());
+    assert!(!s.cfg.desktop_clipboard);
+    assert!(!s.cfg.pch_enabled);
+}
+
+#[tokio::test]
+async fn modded_legacy_peer_unlocks_clipboard_and_pch_via_dynamic_command() {
+    let mut cfg = everything_on();
+    cfg.app_version_name = Some("10.6.6".into());
+    let (ctrl, mut packets) = mpsc::channel(16);
+    let (video, _frames) = mpsc::channel(1);
+    let tx = PeerSender::new(ctrl, video, "test".into(), false);
+    let status = Arc::new(RwLock::new(RuntimeState::default()));
+    let (clip_tx, clip_rx) = watch::channel(true);
+    let mut s = PeerSession::with_runtime(
+        cfg,
+        tx,
+        crate::vr::session::VrTrackingHub::new(),
+        Some(Arc::clone(&status)),
+        None,
+        None,
+        None,
+    )
+    .with_clipboard(clip_rx);
+    s.hmd_device_info = Some(DeviceInfo {
+        device_name: "PICO 4 Ultra".into(),
+        ..Default::default()
+    });
+    s.peer_connected = true;
+    s.app_connected = true;
+    s.remote_switch_channel = Some(7);
+    s.sync_controller_model();
+    assert!(!s.clipboard_connected());
+    assert!(!s.pch_supported());
+
+    let display = DisplayInfo {
+        display_id: "1".into(),
+        ..Default::default()
+    };
+    let map = PeerSession::pch_window_map(&display);
+    s.displays = vec![display];
+    s.pch_window_maps.insert(map.display_id.clone(), map);
+
+    // Headset announces mod bridge capabilities.
+    let caps_ev = DynamicCommandEvent {
+        command: r#"{"mod":"caps","v":1,"clipboard":true,"pch":true,"kbd":true,"maxDisplays":9}"#
+            .into(),
+    };
+    s.dispatch_switch_event(
+        event_types::DYNAMIC_COMMAND,
+        &make_event_message(event_types::DYNAMIC_COMMAND, &caps_ev),
+        None,
+        1,
+    )
+    .await
+    .unwrap();
+
+    assert!(s.uses_legacy_protocol());
+    assert!(s.clipboard_supported());
+    assert!(s.pch_supported());
+    assert!(s.clipboard_connected());
+    assert!(s.cfg.desktop_clipboard);
+    assert!(s.cfg.pch_enabled);
+    {
+        let st = status.read().unwrap();
+        let peer = st.connected_peer.as_ref().unwrap();
+        assert!(peer.mod_clipboard && peer.mod_pch);
+        assert!(peer.supports_pch());
+        assert!(peer.supports_clipboard());
+    }
+
+    // Should have sent mod pch_enable=true over DynamicCommandEvent.
+    let pkt = packets.try_recv().unwrap();
+    let msg = EventMessage::decode(pkt.payload.as_ref()).unwrap();
+    assert_eq!(msg.event_type, event_types::DYNAMIC_COMMAND.as_bytes());
+    let dc = DynamicCommandEvent::decode(msg.contents.as_slice()).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&dc.command).unwrap();
+    assert_eq!(v["mod"], "pch_enable");
+    assert_eq!(v["enable"], true);
+
+    // Incoming clipboard event via DynamicCommandEvent queues onto bridge.
+    let clip_cmd = DynamicCommandEvent {
+        command: r#"{"mod":"clip","idx":1,"mime":"text/plain","text":"hello from hmd"}"#.into(),
+    };
+    s.dispatch_switch_event(
+        event_types::DYNAMIC_COMMAND,
+        &make_event_message(event_types::DYNAMIC_COMMAND, &clip_cmd),
+        None,
+        1,
+    )
+    .await
+    .unwrap();
+    assert!(s.clipboard.as_ref().unwrap().has_pending());
+
+    // PCH handover sends mod pch_req and confirms on mod pch_ack without bouncing PCH_ACTIVE.
+    s.apply_tracking_cmd(TrackingControlCmd::SetPchRequest {
+        active: true,
+        display_id: 1,
+        pos_x: 0.99,
+        pos_y: 0.5,
+    })
+    .await
+    .unwrap();
+    let pkt = packets.try_recv().unwrap();
+    let msg = EventMessage::decode(pkt.payload.as_ref()).unwrap();
+    assert_eq!(msg.event_type, event_types::DYNAMIC_COMMAND.as_bytes());
+    let dc = DynamicCommandEvent::decode(msg.contents.as_slice()).unwrap();
+    let v: serde_json::Value = serde_json::from_str(&dc.command).unwrap();
+    assert_eq!(v["mod"], "pch_req");
+    assert_eq!(v["active"], true);
+
+    let ack_cmd = DynamicCommandEvent {
+        command: r#"{"mod":"pch_ack","active":true}"#.into(),
+    };
+    s.dispatch_switch_event(
+        event_types::DYNAMIC_COMMAND,
+        &make_event_message(event_types::DYNAMIC_COMMAND, &ack_cmd),
+        None,
+        1,
+    )
+    .await
+    .unwrap();
+    assert!(s.pending_pch_activation.is_none());
+    assert!(s.pch_activated_at.is_some());
+    assert!(status.read().unwrap().pch_active);
+    assert!(packets.try_recv().is_err(), "must not bounce PCH_ACTIVE on modded 10.6.6");
+
+    // Cleanly keep clip_tx alive until end of test.
+    let _ = clip_tx;
+}

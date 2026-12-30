@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use pico_connect_linux::desktop::input::{CursorPolicy, parse_back_button_key};
-use pico_connect_linux::desktop::virtual_display::DEFAULT_MAX_VIRTUAL_DISPLAYS;
+use pico_connect_linux::desktop::virtual_display::{
+    DEFAULT_MAX_VIRTUAL_DISPLAYS, DEFAULT_VIRTUAL_DISPLAY_FPS,
+};
 use pico_connect_linux::media::encoder::EncoderBackend;
 use pico_connect_linux::media::gpu::EncoderSelection;
 
@@ -471,6 +473,10 @@ pub(super) struct Args {
     /// Maximum number of virtual displays allowed (default 3; can be raised up to 31)
     #[arg(long, global = true, default_value_t = DEFAULT_MAX_VIRTUAL_DISPLAYS)]
     pub(super) max_virtual_displays: usize,
+
+    /// Default refresh rate in Hz for newly created virtual displays (default 90; clamped 60..=165)
+    #[arg(long, global = true, default_value_t = DEFAULT_VIRTUAL_DISPLAY_FPS)]
+    pub(super) virtual_display_fps: u32,
 
     /// Generate shell completions (bash, zsh, fish, nushell/nsh, powershell, elvish) and exit
     #[arg(long, value_enum, value_name = "SHELL")]

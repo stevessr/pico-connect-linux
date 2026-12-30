@@ -108,3 +108,38 @@ mod wayfire_monitor_tests {
         assert!(manager.merge_detected_displays(Vec::new()).await.is_empty());
     }
 }
+
+mod vkms_tests {
+    use super::VirtualDisplayManager;
+
+    #[test]
+    fn vkms_setup_script_connects_at_most_one_connector_and_chowns_status() {
+        let script = VirtualDisplayManager::vkms_setup_script(5);
+        assert!(script.contains("activated=0"));
+        assert!(script.contains("st=2"));
+        assert!(script.contains("st=1"));
+        assert!(script.contains("activated=1"));
+        assert!(script.contains(r#"chown "$PKEXEC_UID" "$DEV"/connectors/conn*/status"#));
+        assert!(script.contains(r#"[ "$i" -le 4 ]"#));
+    }
+
+    #[test]
+    fn next_disconnected_vkms_connector_picks_smallest_numeric_index_with_status_2() {
+        let base = std::env::temp_dir().join(format!(
+            "pico-vkms-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        for (name, val) in [("conn0", "1\n"), ("conn1", "1"), ("conn2", "2\n"), ("conn10", "2")] {
+            let dir = base.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("status"), val).unwrap();
+        }
+        let picked = VirtualDisplayManager::next_disconnected_vkms_connector(&base);
+        assert_eq!(picked, Some(base.join("conn2").join("status")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

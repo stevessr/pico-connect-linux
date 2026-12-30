@@ -44,7 +44,8 @@ impl VirtualDisplayManager {
         is_non_root
             && crate::desktop::niri::find_available_virtual_output(managed_outputs).is_none()
             && (!std::path::Path::new("/sys/module/vkms").exists()
-                || !std::path::Path::new("/sys/kernel/config/vkms/pico").exists())
+                || !std::path::Path::new("/sys/kernel/config/vkms/pico").exists()
+                || Self::next_disconnected_vkms_connector_needs_privilege())
     }
 
     /// Create a virtual monitor.

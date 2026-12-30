@@ -245,10 +245,10 @@ impl Gui {
         }
     }
 
-    fn apply_edge_capture(&mut self) {
+    pub(crate) fn apply_edge_capture(&mut self) {
         let Some(h) = &self.core.handle else { return };
         let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-        let on = self.modern_protocol() && self.cfg.pch_edge_capture && self.cfg.pch_enabled && wayland;
+        let on = self.supports_pch() && self.cfg.pch_edge_capture && self.cfg.pch_enabled && wayland;
         h.set_edge_capture(on.then_some(self.cfg.pch_edge));
         self.edge_armed = on;
     }
@@ -294,7 +294,7 @@ impl Gui {
     }
 
     pub fn set_pad_active(&mut self, active: bool) {
-        if active && !self.modern_protocol() { return; }
+        if active && !self.supports_pch() { return; }
         self.pad_active = active;
         self.pad_last = (0.0, 0.0);
         self.send(TrackingControlCmd::SetPchActive {

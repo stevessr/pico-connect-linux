@@ -189,7 +189,57 @@ impl PeerSession {
         }
         event_types::DYNAMIC_COMMAND => {
             if let Ok(ev) = DynamicCommandEvent::decode(contents) {
-                debug!(cmd = %ev.command, "{}", crate::i18n::tr("HMD DynamicCommandEvent", "收到头显 DynamicCommandEvent"));
+                match mod_bridge::parse_command(&ev.command) {
+                    Some(mod_bridge::ModCommand::Caps(caps)) => {
+                        if self.uses_legacy_protocol() {
+                            self.mod_caps = caps;
+                            if caps.clipboard {
+                                self.cfg.desktop_clipboard = self
+                                    .clipboard_rx
+                                    .as_ref()
+                                    .is_some_and(|rx| *rx.borrow());
+                            }
+                            if caps.pch {
+                                self.cfg.pch_enabled = self.user_pch_enabled;
+                            }
+                            self.update_connected_status();
+                            self.sync_clipboard();
+                            push_runtime_log(
+                                &self.status,
+                                format!(
+                                    "PICO Connect 10.6 mod bridge enabled (clipboard={}, pch={}, kbd={}, maxDisplays={})",
+                                    caps.clipboard, caps.pch, caps.kbd, caps.max_displays
+                                ),
+                            );
+                            if caps.pch {
+                                let enable_ev = mod_bridge::encode_pch_enable(self.cfg.pch_enabled);
+                                let _ = self
+                                    .send_switch_notify(event_types::DYNAMIC_COMMAND, &enable_ev)
+                                    .await;
+                            }
+                        }
+                    }
+                    Some(mod_bridge::ModCommand::Clip(clip_ev)) => {
+                        if self.uses_legacy_protocol()
+                            && self.mod_caps.clipboard
+                            && self.cfg.desktop_clipboard
+                            && self.clipboard_connected()
+                        {
+                            self.sync_clipboard();
+                            if let Some(bridge) = &mut self.clipboard {
+                                bridge.receive_event(clip_ev);
+                            }
+                        }
+                    }
+                    Some(mod_bridge::ModCommand::PchAck { active }) => {
+                        if self.uses_legacy_protocol() && self.mod_caps.pch {
+                            self.handle_pch_active(active, false).await?;
+                        }
+                    }
+                    None => {
+                        debug!(cmd = %ev.command, "{}", crate::i18n::tr("HMD DynamicCommandEvent", "收到头显 DynamicCommandEvent"));
+                    }
+                }
             }
         }
         event_types::UPDATE_BODY_TRACKER_STATE => {

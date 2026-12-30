@@ -8,7 +8,7 @@ impl PeerSession {
         info!(peer = %self.sender.peer_addr(), initiate = initiate_handshake, "{}", crate::i18n::tr("starting PICO peer session", "正在启动 PICO 对等会话"));
 
         // The peer may request our config before providing its device info.
-        self.cfg.desktop_clipboard &= !self.uses_legacy_protocol();
+        self.cfg.desktop_clipboard &= self.clipboard_supported();
 
         let outbound_tcp = initiate_handshake && !self.sender.is_usb();
         if outbound_tcp {
@@ -70,7 +70,7 @@ impl PeerSession {
                     // Even off -> on coalesced by watch is a new authorization epoch.
                     self.clipboard = None;
                     self.cfg.desktop_clipboard = change.is_ok()
-                        && !self.uses_legacy_protocol()
+                        && self.clipboard_supported()
                         && *self.clipboard_rx.as_mut().unwrap().borrow_and_update();
                     if change.is_err() {
                         self.clipboard_rx = None;

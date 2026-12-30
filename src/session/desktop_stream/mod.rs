@@ -67,6 +67,7 @@ impl PeerSession {
             !displays.iter().any(|new| new.connected && new.display_id == old.display_id
                 && budget::output_key(old) == budget::output_key(new))
         }).map(|d| d.display_id.clone()).collect();
+        if removed.is_empty() { return; }
         self.stop_desktop_video_only(Some(&removed));
     }
 
@@ -86,7 +87,30 @@ impl PeerSession {
     }
 
     pub(super) fn stop_desktop_video_only(&mut self, display_ids: Option<&[String]>) {
-        self.cancel_desktop_plan("Desktop topology or mode changed");
+        match display_ids {
+            Some(ids) => {
+                if ids.is_empty() {
+                    return;
+                }
+                let affects_pending = self.pending_desktop.as_ref().is_some_and(|plan| {
+                    ids.iter().any(|id| {
+                        plan.demands.contains_key(id)
+                            || plan.videos.iter().any(|v| v.display_id == *id)
+                            || plan.changes.iter().any(|c| c.0 == *id)
+                            || plan.queued.iter().any(|q| {
+                                q.req.streaming_params.iter().any(|p| p.display_id == *id)
+                            })
+                    })
+                });
+                let affects_active = ids.iter().any(|id| {
+                    self.active_desktop.contains_key(id) || self.desktop_demands.contains_key(id)
+                });
+                if affects_pending || affects_active {
+                    self.cancel_desktop_plan("Desktop topology or mode changed");
+                }
+            }
+            None => self.cancel_desktop_plan("Desktop topology or mode changed"),
+        }
         let mut stopped_any = false;
         match display_ids {
             Some(ids) => {

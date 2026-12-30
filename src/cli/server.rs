@@ -184,6 +184,7 @@ fn build_server_config(args: Args) -> ServerConfig {
         audio_keep_pc_mic: args.keep_pc_mic,
         primary_display: args.primary_display,
         max_virtual_displays: args.max_virtual_displays.clamp(1, 31),
+        virtual_display_fps: args.virtual_display_fps.clamp(60, 165),
         touch_enabled: if args.no_touch {
             Some(false)
         } else if args.touch || args.touch_output.is_some() {

@@ -162,6 +162,9 @@ struct PhysicalPortalState {
 /// Default maximum number of virtual displays allowed per session / CLI invocation.
 pub const DEFAULT_MAX_VIRTUAL_DISPLAYS: usize = 3;
 
+/// Default refresh rate (Hz) used when creating virtual displays without an explicit override.
+pub const DEFAULT_VIRTUAL_DISPLAY_FPS: u32 = 90;
+
 #[derive(Clone)]
 pub struct VirtualDisplayManager {
     inner: Arc<Mutex<HashMap<String, ActiveVirtualDisplay>>>,

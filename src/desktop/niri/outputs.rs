@@ -64,8 +64,31 @@ pub(in crate::desktop) fn virtual_output_summaries()
         .collect())
 }
 
+fn drm_virtual_output_connected_in(drm_dir: &std::path::Path, name: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(drm_dir) else {
+        return true;
+    };
+    let suffix = format!("-{name}");
+    entries.flatten().any(|entry| {
+        let fname = entry.file_name();
+        let Some(fname) = fname.to_str() else {
+            return false;
+        };
+        if !fname.ends_with(&suffix) {
+            return false;
+        }
+        std::fs::read_to_string(entry.path().join("status"))
+            .is_ok_and(|s| s.trim() == "connected")
+    })
+}
+
+fn drm_virtual_output_connected(name: &str) -> bool {
+    drm_virtual_output_connected_in(std::path::Path::new("/sys/class/drm"), name)
+}
+
 /// Find an available `Virtual-*` output in niri (e.g. from `vkms`), preferring inactive ones
 /// first and falling back to an unmanaged enabled `Virtual-*` output.
+/// Ignores orphaned outputs that have no connected `/sys/class/drm/card*-Virtual-*` connector.
 pub(in crate::desktop) fn find_available_virtual_output(exclude: &[String]) -> Option<String> {
     let layout = Layout::query().ok()?;
     layout
@@ -75,19 +98,41 @@ pub(in crate::desktop) fn find_available_virtual_output(exclude: &[String]) -> O
             name.starts_with("Virtual-")
                 && o.logical.is_none()
                 && !exclude.iter().any(|e| e == *name)
+                && drm_virtual_output_connected(name)
         })
         .or_else(|| {
-            layout
-                .outputs
-                .iter()
-                .find(|(name, _)| name.starts_with("Virtual-") && !exclude.iter().any(|e| e == *name))
+            layout.outputs.iter().find(|(name, _)| {
+                name.starts_with("Virtual-")
+                    && !exclude.iter().any(|e| e == *name)
+                    && drm_virtual_output_connected(name)
+            })
         })
         .map(|(name, _)| name.clone())
 }
 
+fn matching_standard_mode_refresh(
+    modes: &[super::layout::Mode],
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> Option<f64> {
+    let target_mhz = i32::try_from(fps).ok()?.saturating_mul(1000);
+    modes
+        .iter()
+        .filter(|m| {
+            m.width == width
+                && m.height == height
+                && m.refresh_rate > 0
+                && (m.refresh_rate - target_mhz).abs() <= 500
+        })
+        .min_by_key(|m| (m.refresh_rate - target_mhz).abs())
+        .map(|m| f64::from(m.refresh_rate) / 1000.0)
+}
+
 /// Set the mode/resolution of a niri output via `NIRI_SOCKET` IPC (falling back to `niri msg`).
-/// For `Virtual-*` outputs, tries `custom-mode` first so arbitrary resolutions work, then
-/// falls back to `mode`. For physical outputs, uses `mode` directly.
+/// For `Virtual-*` outputs, prefers a matching built-in mode first (e.g. `1920x1080@60.000`)
+/// and falls back to `custom-mode` for arbitrary resolutions/rates, then `mode`. For physical
+/// outputs, uses `mode` directly.
 pub(in crate::desktop) fn set_output_resolution(
     name: &str,
     width: u32,
@@ -104,6 +149,25 @@ pub(in crate::desktop) fn set_output_resolution(
     });
     if name.starts_with("Virtual-") {
         let fps = fps.max(60);
+        let standard_refresh = Layout::query().ok().and_then(|l| {
+            matching_standard_mode_refresh(&l.outputs.get(name)?.modes, width, height, fps)
+        });
+        if let Some(exact_hz) = standard_refresh {
+            let exact_action = serde_json::json!({
+                "Mode": { "mode": { "Specific": { "width": width, "height": height, "refresh": exact_hz } } }
+            });
+            if try_ipc_output_action(name, exact_action) {
+                return Ok(());
+            }
+            let exact_arg = format!("{width}x{height}@{exact_hz:.3}");
+            if let Ok(exact_out) = Command::new("niri")
+                .args(["msg", "output", name, "mode", &exact_arg])
+                .output()
+                && exact_out.status.success()
+            {
+                return Ok(());
+            }
+        }
         let custom_action = serde_json::json!({
             "CustomMode": { "mode": { "width": width, "height": height, "refresh": f64::from(fps) } }
         });
@@ -247,5 +311,53 @@ mod tests {
     #[test]
     fn set_output_resolution_rejects_too_small_dimensions() {
         assert!(set_output_resolution("Virtual-1", 100, 100, 60).is_err());
+    }
+
+    #[test]
+    fn matching_standard_mode_refresh_prefers_exact_builtin_mode() {
+        let modes = vec![
+            super::super::layout::Mode {
+                width: 1024,
+                height: 768,
+                refresh_rate: 60004,
+            },
+            super::super::layout::Mode {
+                width: 1920,
+                height: 1080,
+                refresh_rate: 60000,
+            },
+            super::super::layout::Mode {
+                width: 1920,
+                height: 1080,
+                refresh_rate: 59940,
+            },
+        ];
+        assert_eq!(matching_standard_mode_refresh(&modes, 1920, 1080, 60), Some(60.0));
+        assert_eq!(matching_standard_mode_refresh(&modes, 2560, 1440, 60), None);
+        assert_eq!(matching_standard_mode_refresh(&modes, 1920, 1080, 90), None);
+    }
+
+    #[test]
+    fn drm_virtual_output_connected_checks_sysfs_status() {
+        let base = std::env::temp_dir().join(format!(
+            "pico-drm-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let v1 = base.join("card2-Virtual-1");
+        let v2 = base.join("card2-Virtual-2");
+        std::fs::create_dir_all(&v1).unwrap();
+        std::fs::create_dir_all(&v2).unwrap();
+        std::fs::write(v1.join("status"), "connected\n").unwrap();
+        std::fs::write(v2.join("status"), "disconnected\n").unwrap();
+
+        assert!(drm_virtual_output_connected_in(&base, "Virtual-1"));
+        assert!(!drm_virtual_output_connected_in(&base, "Virtual-2"));
+        assert!(!drm_virtual_output_connected_in(&base, "Virtual-3"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

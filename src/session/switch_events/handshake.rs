@@ -108,6 +108,7 @@ impl PeerSession {
             let req = DisconnectFromPeerDeviceRequest::decode(contents)?;
             info!(reason = ?req.reason, "{}", crate::i18n::tr("DisconnectFromPeerDeviceRequest", "收到 DisconnectFromPeerDeviceRequest 断开连接请求"));
             self.app_connected = false;
+            self.mod_caps = ModCapabilities::default();
             self.release_pch_on_disconnect();
             self.stop_desktop_streaming();
             self.stop_vr_streaming();

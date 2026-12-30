@@ -91,6 +91,7 @@ pub struct Settings {
     pub cursor_policy: Option<CursorPolicy>,
     pub primary_display: Option<String>,
     pub max_virtual_displays: usize,
+    pub virtual_display_fps: u32,
     pub touch_enabled: Option<bool>,
     pub touch_output: Option<String>,
     pub back_button_key: Option<u16>,
@@ -194,6 +195,7 @@ impl Settings {
             cursor_policy: c.cursor_policy,
             primary_display: c.primary_display.clone(),
             max_virtual_displays: c.max_virtual_displays,
+            virtual_display_fps: c.virtual_display_fps,
             touch_enabled: c.touch_enabled,
             touch_output: c.touch_output.clone(),
             back_button_key: c.back_button_key,
@@ -301,6 +303,8 @@ impl Settings {
         c.cursor_policy = self.cursor_policy;
         c.primary_display = self.primary_display.as_ref().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
         c.max_virtual_displays = self.max_virtual_displays.clamp(1, 31);
+        c.virtual_display_fps = self.virtual_display_fps.clamp(60, 165);
+        g.virtual_fps = c.virtual_display_fps;
         c.touch_enabled = self.touch_enabled;
         c.touch_output = self.touch_output.as_ref().map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
         c.back_button_key = self.back_button_key.filter(|v| (1..=248).contains(v));
@@ -398,6 +402,7 @@ mod tests {
             experimental_1067_dynamic_extension: true,
             p4u_tcp_max_bitrate_kbps: 90_000,
             max_virtual_displays: 10,
+            virtual_display_fps: 75,
             touch_enabled: Some(true),
             cursor_policy: Some(CursorPolicy::OnInput),
             touch_output: Some("DP-1".into()),
@@ -448,6 +453,7 @@ mod tests {
         assert!(!s.experimental_1067_dynamic_extension);
         assert_eq!(s.edge, PchEdge::All);
         assert_eq!(s.p4u_tcp_max_bitrate_kbps, 120_000);
+        assert_eq!(s.virtual_display_fps, 90);
         assert_eq!(s.touch_enabled, None);
         assert_eq!(s.cursor_policy, None);
         assert_eq!(s.desktop_input_tuning, None);

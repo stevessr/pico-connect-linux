@@ -15,6 +15,7 @@ impl PeerSession {
         stop_rx: Option<watch::Receiver<bool>>,
     ) -> Self {
         let max_virtual_displays = cfg.max_virtual_displays;
+        let user_pch_enabled = cfg.pch_enabled;
         let (eff_w, eff_h) = cfg.effective_vr_resolution();
         let vr_w = (eff_w.clamp(320, 8192)) & !1;
         let vr_h = (eff_h.clamp(320, 8192)) & !1;
@@ -56,6 +57,8 @@ impl PeerSession {
             stop_rx,
             clipboard_rx: None,
             clipboard: None,
+            mod_caps: ModCapabilities::default(),
+            user_pch_enabled,
             input,
             next_req_id: AtomicU32::new(1),
             next_channel: 1,
@@ -224,8 +227,16 @@ impl PeerSession {
         self
     }
 
+    pub(super) fn clipboard_supported(&self) -> bool {
+        !self.uses_legacy_protocol() || self.mod_caps.clipboard
+    }
+
+    pub(super) fn pch_supported(&self) -> bool {
+        !self.uses_legacy_protocol() || self.mod_caps.pch
+    }
+
     pub(super) fn clipboard_connected(&self) -> bool {
-        self.app_connected && self.peer_connected && !self.closing && !self.uses_legacy_protocol()
+        self.app_connected && self.peer_connected && !self.closing && self.clipboard_supported()
     }
 
     pub(super) fn sync_clipboard(&mut self) {
@@ -243,11 +254,24 @@ impl PeerSession {
     pub(super) fn tick_clipboard(&mut self) -> anyhow::Result<()> {
         self.sync_clipboard();
         let channel = self.remote_switch_channel.or(self.local_switch_channel);
+        let use_mod_bridge = self.uses_legacy_protocol() && self.mod_caps.clipboard;
         if let Some(bridge) = &mut self.clipboard {
-            bridge.flush(|wire| match channel {
+            let send = |wire| match channel {
                 Some(ch) => self.sender.try_send_ctrl(ch, wire),
                 None => Ok(false),
-            })?;
+            };
+            if use_mod_bridge {
+                bridge.flush_with(
+                    |ev| {
+                        make_event_message(event_types::DYNAMIC_COMMAND, &mod_bridge::encode_clip(ev))
+                            .encode_to_vec()
+                            .into()
+                    },
+                    send,
+                )?;
+            } else {
+                bridge.flush(send)?;
+            }
         }
         Ok(())
     }
@@ -443,6 +467,15 @@ impl PeerSession {
             let was_dp = self.cfg.dpvr_mode;
             let profile = self.session_protocol_profile();
             self.cfg.restrict_protocol_features_for(profile);
+            if self.mod_caps.clipboard {
+                self.cfg.desktop_clipboard = self
+                    .clipboard_rx
+                    .as_ref()
+                    .is_some_and(|rx| *rx.borrow());
+            }
+            if self.mod_caps.pch {
+                self.cfg.pch_enabled = self.user_pch_enabled;
+            }
             if was_dp && !self.cfg.dpvr_mode && self.active_vr.is_none() { self.apply_cfg_to_vr_driver(); }
         }
     }

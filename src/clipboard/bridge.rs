@@ -66,6 +66,19 @@ impl Bridge {
     /// Never block session traffic or repeatedly encode a large payload. A full or
     /// not-yet-bound switch queue retains only the latest local change.
     pub(crate) fn flush(&mut self, send: impl FnOnce(Bytes) -> Result<bool>) -> Result<()> {
+        self.flush_with(
+            |ev| make_event_message(event_types::CLIPBOARD_UPDATE, ev).encode_to_vec().into(),
+            send,
+        )
+    }
+
+    /// Like [`Self::flush`], allowing an alternate wire envelope (e.g. `DynamicCommandEvent`
+    /// for modded 10.6.6 headsets).
+    pub(crate) fn flush_with(
+        &mut self,
+        encode: impl FnOnce(&ClipboardUpdateEvent) -> Bytes,
+        send: impl FnOnce(Bytes) -> Result<bool>,
+    ) -> Result<()> {
         if !self.grant.active() {
             self.worker = None;
             self.outgoing = None;
@@ -73,8 +86,7 @@ impl Bridge {
             return Ok(());
         }
         if let Some(ev) = self.poll() {
-            let msg = make_event_message(event_types::CLIPBOARD_UPDATE, &ev);
-            self.outgoing = Some(msg.encode_to_vec().into());
+            self.outgoing = Some(encode(&ev));
         }
         if let Some(wire) = self.outgoing.take() {
             // Linearize queue insertion with revocation; never hold this across I/O.
@@ -98,6 +110,14 @@ impl Bridge {
             tracing::info!("clipboard update ignored: malformed event");
             return;
         };
+        self.receive_event(ev);
+    }
+
+    pub(crate) fn receive_event(&mut self, ev: ClipboardUpdateEvent) {
+        if self.stopped {
+            tracing::info!(stopped = self.stopped, "clipboard update ignored: disabled");
+            return;
+        }
         let index = ev.index;
         let Some(text) = incoming(ev) else {
             tracing::info!(
@@ -118,6 +138,11 @@ impl Bridge {
         } else {
             tracing::info!(index, "clipboard update ignored: unchanged");
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_pending(&self) -> bool {
+        self.pending.is_some()
     }
 
     pub(crate) fn poll(&mut self) -> Option<ClipboardUpdateEvent> {

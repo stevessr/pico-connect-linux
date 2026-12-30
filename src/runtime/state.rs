@@ -119,6 +119,10 @@ pub struct ConnectedPeerInfo {
     pub protocol_version: String,
     /// The PICO Connect protocol used with this headset.
     pub protocol: crate::headset::PeerProtocol,
+    /// True when a modded legacy 10.6.6 headset advertised clipboard bridge support.
+    pub mod_clipboard: bool,
+    /// True when a modded legacy 10.6.6 headset advertised PCH handover bridge support.
+    pub mod_pch: bool,
     pub hmd_os: String,
     pub peer_addr: String,
     pub is_usb: bool,
@@ -131,6 +135,12 @@ pub struct ConnectedPeerInfo {
 impl ConnectedPeerInfo {
     pub fn supports_pch(&self) -> bool {
         crate::session::ProtocolProfile::from_version(&self.protocol_version).modern()
+            || self.mod_pch
+    }
+
+    pub fn supports_clipboard(&self) -> bool {
+        crate::session::ProtocolProfile::from_version(&self.protocol_version).modern()
+            || self.mod_clipboard
     }
 
     pub fn is_lan(&self) -> bool {

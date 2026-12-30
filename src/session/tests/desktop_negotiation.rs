@@ -432,3 +432,106 @@ async fn desktop_burst_unknown_negative_cancel_and_late_ack_never_launch() {
         assert!(s.pending_desktop.is_none() && s.active_desktop.is_empty() && s.desktop_demands.is_empty());
     }
 }
+
+#[tokio::test]
+async fn reconcile_keeps_pending_desktop_when_no_output_removed() {
+    let (mut session, _client, _rx) = loopback_stereo().await;
+    session.cfg.capture_source = crate::media::encoder::CaptureSource::TestPattern;
+    session.remote_switch_channel = Some(1);
+    session.app_connected = true;
+    session.cfg.audio_keep_pc_output = true;
+    session.cfg.audio_keep_pc_mic = true;
+    session.displays = vec![
+        DisplayInfo {
+            display_id: "1".into(),
+            display_name: "eDP-1".into(),
+            connected: true,
+            display_type: DisplayType::KDisplayTypePhysical as i32,
+            ..Default::default()
+        },
+        DisplayInfo {
+            display_id: "1002".into(),
+            display_name: "Virtual-1".into(),
+            connected: true,
+            origin_x: 4609.0,
+            refresh_rate_khz: 60_000,
+            display_type: DisplayType::KDisplayTypePicoVirtual as i32,
+            ..Default::default()
+        },
+    ];
+    let param = |id: &str| DisplayStreamingParam {
+        display_id: id.into(),
+        frame_rate: 60,
+        bitrate_kbps: 20_000,
+        resolution: Some(Resolution {
+            width: 1920.0,
+            height: 1080.0,
+            scale: 1.0,
+        }),
+        ..Default::default()
+    };
+
+    // Start physical "1" first so it is active.
+    session.start_desktop_streaming(&[param("1")]).await.unwrap();
+    let ack1 = desktop_ack(&session);
+    deliver_ack(&mut session, &ack1).await;
+    assert!(session.active_desktop.contains_key("1"));
+
+    // Start newly added virtual "1002" so pending_desktop is in flight.
+    session.start_desktop_streaming(&[param("1002")]).await.unwrap();
+    assert!(session.pending_desktop.is_some());
+
+    // Reconcile with "1" and "1002" still connected (updated origin/refresh) plus unrelated "5".
+    let updated = vec![
+        session.displays[0].clone(),
+        DisplayInfo {
+            display_id: "1002".into(),
+            display_name: "Virtual-1".into(),
+            connected: true,
+            origin_x: 2907.0,
+            refresh_rate_khz: 59_963,
+            display_type: DisplayType::KDisplayTypePicoVirtual as i32,
+            ..Default::default()
+        },
+        DisplayInfo {
+            display_id: "5".into(),
+            display_name: "Virtual-2".into(),
+            connected: true,
+            display_type: DisplayType::KDisplayTypePhysical as i32,
+            ..Default::default()
+        },
+    ];
+    session.reconcile_desktop_outputs(&updated);
+    assert!(session.pending_desktop.is_some());
+
+    // Delivering the ACK now succeeds and activates "1002".
+    let ack2 = desktop_ack(&session);
+    deliver_ack(&mut session, &ack2).await;
+    assert!(session.active_desktop.contains_key("1002"));
+
+    // Removing "1002" while a new pending_desktop for "1002" is in flight cancels it.
+    session.start_desktop_streaming(&[param("1002")]).await.unwrap();
+    assert!(session.pending_desktop.is_some());
+    let without_virtual = vec![session.displays[0].clone()];
+    session.reconcile_desktop_outputs(&without_virtual);
+    assert!(session.pending_desktop.is_none());
+    session.stop_desktop_video_only(None);
+}
+
+#[tokio::test]
+async fn target_fps_after_mode_change_upgrades_and_honors_cap() {
+    let (mut session, _client, _rx) = loopback_stereo().await;
+    session.displays.push(DisplayInfo {
+        display_id: "1002".into(),
+        display_name: "Virtual-1".into(),
+        connected: true,
+        refresh_rate_khz: 90_000,
+        display_type: DisplayType::KDisplayTypePicoVirtual as i32,
+        ..Default::default()
+    });
+    session.cfg.desktop_fps = 0;
+    assert_eq!(session.target_fps_after_mode_change("1002", 60), 90);
+
+    session.cfg.desktop_fps = 75;
+    assert_eq!(session.target_fps_after_mode_change("1002", 60), 75);
+}

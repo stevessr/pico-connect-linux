@@ -1,6 +1,99 @@
 use super::*;
 
 impl PeerSession {
+    pub(super) async fn send_pch_request_wire(&mut self, req: &PchRequestEvent) -> anyhow::Result<()> {
+        if self.uses_legacy_protocol() && self.mod_caps.pch {
+            let cmd = mod_bridge::encode_pch_request(req);
+            self.send_switch_notify(event_types::DYNAMIC_COMMAND, &cmd)
+                .await
+        } else {
+            self.send_switch_notify(event_types::PCH_REQUEST, req).await
+        }
+    }
+
+    pub(super) async fn handle_pch_active(
+        &mut self,
+        active: bool,
+        show_cursor: bool,
+    ) -> anyhow::Result<()> {
+        debug!(
+            active,
+            show_cursor,
+            pch_requested_by_pc = self.pch_requested_by_pc,
+            "{}",
+            crate::i18n::tr("HMD PCHActiveEvent", "收到头显 PCHActiveEvent")
+        );
+        if active {
+            if self.pch_requested_by_pc {
+                let target = self.pending_pch_activation.as_ref().map(|p| p.display_id);
+                let waited_ms = if let Some(pending) = &self.pending_pch_activation {
+                    let now = tokio::time::Instant::now();
+                    if now >= pending.deadline || !self.pch_display_is_visible(pending.display_id) {
+                        self.force_release_pch_to_pc().await;
+                        return Ok(());
+                    }
+                    Some(pch_confirm_wait(pending.deadline, now).as_millis() as u64)
+                } else {
+                    None
+                };
+
+                // Modded 10.6.6 does not expect a PCHActiveEvent bounce.
+                if !(self.uses_legacy_protocol() && self.mod_caps.pch) {
+                    let confirm = PchActiveEvent {
+                        active: true,
+                        show_cursor: false,
+                    };
+                    self.send_switch_notify(event_types::PCH_ACTIVE, &confirm)
+                        .await?;
+                }
+
+                if let Some(waited_ms) = waited_ms {
+                    self.pending_pch_activation = None;
+                    self.pch_active_display = target;
+                    self.pch_activated_at = Some(Instant::now());
+                    if let Some(st) = &self.status
+                        && let Ok(mut guard) = st.write()
+                    {
+                        if !guard.pch_active {
+                            guard.pch_active = true;
+                            guard.mark_changed();
+                        }
+                    }
+                    info!(waited_ms, "confirmed PCH activation");
+                }
+            } else {
+                // Reset unsolicited or late PREPARE messages so the headset
+                // can accept the next PCHRequestEvent(active=true).
+                let main_display_id = self.primary_pch_display().unwrap_or(1);
+                let reset_req = PchRequestEvent {
+                    cursor_screen_object_id: main_display_id,
+                    mouse_position_x: self.input.pad_x(&main_display_id.to_string(), 0.5),
+                    mouse_position_y: 0.5,
+                    active: false,
+                };
+                let _ = self.send_pch_request_wire(&reset_req).await;
+                debug!("{}", crate::i18n::tr("reset unsolicited HMD PCH PREPARE state to INACTIVE", "已将头显主动发起的 PCH PREPARE 状态重置为 INACTIVE"));
+            }
+        } else {
+            // HMD exited reverse control (e.g. cursor moved back onto a PC desktop window!)
+            self.pch_keyboard_releasing |=
+                self.pch_requested_by_pc && self.tracking_cmd_tx.is_some();
+            self.pch_requested_by_pc = false;
+            self.pch_activated_at = None;
+            self.cancel_pending_pch_activation();
+            self.pch_left_pc_window = false;
+            if let Some(st) = &self.status
+                && let Ok(mut guard) = st.write()
+            {
+                guard.pch_active = false;
+            }
+            if let Some(tx) = &self.tracking_cmd_tx {
+                let _ = tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None });
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn cancel_pending_pch_activation(&mut self) {
         if self.pending_pch_activation.take().is_some() {
             // The headset ACK carries no request or display ID. Give it a confirmation
@@ -34,9 +127,7 @@ impl PeerSession {
                 mouse_position_y: 0.5,
                 active: false,
             };
-            let _ = self
-                .send_switch_notify(event_types::PCH_REQUEST, &req_ev)
-                .await;
+            let _ = self.send_pch_request_wire(&req_ev).await;
         }
         if let Some(tx) = &self.tracking_cmd_tx {
             let _ = tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None });
@@ -105,7 +196,7 @@ impl PeerSession {
                 .status
                 .as_ref()
                 .is_some_and(|st| st.read().is_ok_and(|g| g.portal_dialog_active()));
-            if self.uses_legacy_protocol()
+            if !self.pch_supported()
                 || !self.cfg.pch_enabled
                 || portal_active
                 || !target_visible
@@ -132,8 +223,7 @@ impl PeerSession {
         self.pch_requested_by_pc = request.active;
         self.pch_activated_at = None;
         self.pch_left_pc_window = false;
-        self.send_switch_notify(event_types::PCH_REQUEST, &request)
-            .await?;
+        self.send_pch_request_wire(&request).await?;
         if !request.active {
             self.release_hmd_input_device().await;
         }
@@ -177,9 +267,7 @@ impl PeerSession {
             mouse_position_y: request_y,
             active: false,
         };
-        let _ = self
-            .send_switch_notify(event_types::PCH_REQUEST, &req_ev)
-            .await;
+        let _ = self.send_pch_request_wire(&req_ev).await;
         self.release_hmd_input_device().await;
 
         if let Some(st) = &self.status

@@ -1,6 +1,136 @@
 use super::super::*;
 
 impl VirtualDisplayManager {
+    pub(in crate::desktop::virtual_display) fn vkms_setup_script(connector_count: usize) -> String {
+        let max_idx = connector_count.clamp(1, 31) - 1;
+        format!(
+            r#"
+set -e
+if [ ! -d /sys/module/vkms ]; then
+  modprobe vkms create_default_dev=0 2>/dev/null || modprobe vkms
+  i=0
+  while [ ! -d /sys/kernel/config/vkms ] && [ "$i" -lt 20 ]; do
+    sleep 0.05
+    i=$((i + 1))
+  done
+fi
+if [ -d /sys/kernel/config/vkms ] && [ ! -d /sys/kernel/config/vkms/pico ]; then
+  DEV=/sys/kernel/config/vkms/pico
+  mkdir -p "$DEV"
+  activated=0
+  i=0
+  while [ "$i" -le {max_idx} ]; do
+    n=$((i + 1))
+    st=2
+    if [ "$activated" -eq 0 ]; then
+      occupied=0
+      for p in /sys/class/drm/card*-Virtual-"$n"/status; do
+        if [ -e "$p" ]; then occupied=1; break; fi
+      done
+      if [ "$occupied" -eq 0 ]; then
+        st=1
+        activated=1
+      fi
+    fi
+    mkdir -p "$DEV/crtcs/crtc$i"
+    mkdir -p "$DEV/planes/primary$i"
+    echo 1 > "$DEV/planes/primary$i/type"
+    ln -s "$DEV/crtcs/crtc$i" "$DEV/planes/primary$i/possible_crtcs/crtc$i"
+    mkdir -p "$DEV/planes/cursor$i"
+    echo 2 > "$DEV/planes/cursor$i/type"
+    ln -s "$DEV/crtcs/crtc$i" "$DEV/planes/cursor$i/possible_crtcs/crtc$i"
+    mkdir -p "$DEV/encoders/enc$i"
+    ln -s "$DEV/crtcs/crtc$i" "$DEV/encoders/enc$i/possible_crtcs/crtc$i"
+    mkdir -p "$DEV/connectors/conn$i"
+    echo "$st" > "$DEV/connectors/conn$i/status"
+    ln -s "$DEV/encoders/enc$i" "$DEV/connectors/conn$i/possible_encoders/enc$i"
+    i=$((i + 1))
+  done
+  if [ -n "${{PKEXEC_UID:-}}" ]; then
+    chown "$PKEXEC_UID" "$DEV"/connectors/conn*/status 2>/dev/null || true
+  fi
+  echo 1 > "$DEV/enabled"
+fi
+"#
+        )
+    }
+
+    pub(in crate::desktop::virtual_display) fn next_disconnected_vkms_connector(
+        connectors_dir: &std::path::Path,
+    ) -> Option<std::path::PathBuf> {
+        let mut candidates: Vec<(usize, std::path::PathBuf)> = std::fs::read_dir(connectors_dir)
+            .ok()?
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                let idx = name.strip_prefix("conn")?.parse::<usize>().ok()?;
+                Some((idx, entry.path().join("status")))
+            })
+            .collect();
+        candidates.sort_by_key(|(idx, _)| *idx);
+        candidates.into_iter().find_map(|(_, status_path)| {
+            let status = std::fs::read_to_string(&status_path).ok()?;
+            (status.trim() == "2").then_some(status_path)
+        })
+    }
+
+    pub(super) fn next_disconnected_vkms_connector_needs_privilege() -> bool {
+        let Some(path) = Self::next_disconnected_vkms_connector(std::path::Path::new(
+            "/sys/kernel/config/vkms/pico/connectors",
+        )) else {
+            return false;
+        };
+        let Ok(cstr) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
+            return true;
+        };
+        unsafe { libc::access(cstr.as_ptr(), libc::W_OK) != 0 }
+    }
+
+    fn activate_next_vkms_connector_blocking() -> Result<bool> {
+        let Some(path) = Self::next_disconnected_vkms_connector(std::path::Path::new(
+            "/sys/kernel/config/vkms/pico/connectors",
+        )) else {
+            return Ok(false);
+        };
+        if std::fs::write(&path, "1\n").is_ok() {
+            return Ok(true);
+        }
+        let is_root = unsafe { libc::geteuid() } == 0;
+        let script = format!("echo 1 > '{}'", path.display());
+        let status = if is_root {
+            Command::new("sh").args(["-c", &script]).status()
+        } else {
+            Command::new("pkexec").args(["sh", "-c", &script]).status()
+        }
+        .context("activating VKMS virtual display connector")?;
+        Ok(status.success())
+    }
+
+    fn wait_for_virtual_output(exclude: &[String], before_virtuals: &[String]) -> Option<String> {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Some(chosen) = crate::desktop::niri::find_available_virtual_output(exclude) {
+                // Niri may auto-enable newly connected Virtual-* outputs; disable any
+                // extra ones that were not requested so they stay idle until needed.
+                for (vname, is_enabled) in crate::desktop::niri::list_virtual_outputs() {
+                    if is_enabled
+                        && vname != chosen
+                        && !before_virtuals.contains(&vname)
+                        && !exclude.contains(&vname)
+                    {
+                        let _ = crate::desktop::niri::set_virtual_output_enabled(
+                            &vname, false, 0, 0, 0, None,
+                        );
+                    }
+                }
+                return Some(chosen);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        None
+    }
+
     fn ensure_niri_virtual_output_blocking(
         exclude: &[String],
         connector_count: usize,
@@ -16,46 +146,7 @@ impl VirtualDisplayManager {
         let need_vkms_setup = !std::path::Path::new("/sys/module/vkms").exists()
             || !std::path::Path::new("/sys/kernel/config/vkms/pico").exists();
         if need_vkms_setup {
-            let max_idx = connector_count.clamp(1, 31) - 1;
-            let script = format!(
-                r#"
-set -e
-if [ ! -d /sys/module/vkms ]; then
-  modprobe vkms create_default_dev=0 2>/dev/null || modprobe vkms
-  i=0
-  while [ ! -d /sys/kernel/config/vkms ] && [ "$i" -lt 20 ]; do
-    sleep 0.05
-    i=$((i + 1))
-  done
-fi
-if [ -d /sys/kernel/config/vkms ] && [ ! -d /sys/kernel/config/vkms/pico ]; then
-  DEV=/sys/kernel/config/vkms/pico
-  mkdir -p "$DEV"
-  i=0
-  while [ "$i" -le {max_idx} ]; do
-    n=$((i + 1))
-    st=1
-    for p in /sys/class/drm/card*-Virtual-"$n"/status; do
-      if [ -e "$p" ]; then st=2; break; fi
-    done
-    mkdir -p "$DEV/crtcs/crtc$i"
-    mkdir -p "$DEV/planes/primary$i"
-    echo 1 > "$DEV/planes/primary$i/type"
-    ln -s "$DEV/crtcs/crtc$i" "$DEV/planes/primary$i/possible_crtcs/crtc$i"
-    mkdir -p "$DEV/planes/cursor$i"
-    echo 2 > "$DEV/planes/cursor$i/type"
-    ln -s "$DEV/crtcs/crtc$i" "$DEV/planes/cursor$i/possible_crtcs/crtc$i"
-    mkdir -p "$DEV/encoders/enc$i"
-    ln -s "$DEV/crtcs/crtc$i" "$DEV/encoders/enc$i/possible_crtcs/crtc$i"
-    mkdir -p "$DEV/connectors/conn$i"
-    echo "$st" > "$DEV/connectors/conn$i/status"
-    ln -s "$DEV/encoders/enc$i" "$DEV/connectors/conn$i/possible_encoders/enc$i"
-    i=$((i + 1))
-  done
-  echo 1 > "$DEV/enabled"
-fi
-"#
-            );
+            let script = Self::vkms_setup_script(connector_count);
             let is_root = unsafe { libc::geteuid() } == 0;
             let status = if is_root {
                 Command::new("sh").args(["-c", &script]).status()
@@ -64,28 +155,15 @@ fi
             };
             if let Ok(st) = status
                 && st.success()
+                && let Some(chosen) = Self::wait_for_virtual_output(exclude, &before_virtuals)
             {
-                let deadline = Instant::now() + Duration::from_secs(3);
-                while Instant::now() < deadline {
-                    if let Some(chosen) = crate::desktop::niri::find_available_virtual_output(exclude) {
-                        // Niri may auto-enable newly connected Virtual-* outputs; disable any
-                        // extra ones that were not requested so they stay idle until needed.
-                        for (vname, is_enabled) in crate::desktop::niri::list_virtual_outputs() {
-                            if is_enabled
-                                && vname != chosen
-                                && !before_virtuals.contains(&vname)
-                                && !exclude.contains(&vname)
-                            {
-                                let _ = crate::desktop::niri::set_virtual_output_enabled(
-                                    &vname, false, 0, 0, 0, None,
-                                );
-                            }
-                        }
-                        return Ok(chosen);
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
+                return Ok(chosen);
             }
+        } else if std::path::Path::new("/sys/kernel/config/vkms/pico/connectors").exists()
+            && Self::activate_next_vkms_connector_blocking()?
+            && let Some(chosen) = Self::wait_for_virtual_output(exclude, &before_virtuals)
+        {
+            return Ok(chosen);
         }
         crate::desktop::niri::find_available_virtual_output(exclude).ok_or_else(|| {
             anyhow::anyhow!(
@@ -381,21 +459,61 @@ modprobe -r vkms 2>/dev/null || true
         let origin_x =
             Self::enable_niri_virtual_output_right(&output_name, width, height, fps).await?;
 
+        let probe_name = output_name.clone();
+        let actual = tokio::task::spawn_blocking(move || {
+            for attempt in 0..5 {
+                if let Ok(layout) = crate::desktop::niri::Layout::query()
+                    && let Some(d) = layout
+                        .displays()
+                        .into_iter()
+                        .find(|d| d.display_name == probe_name)
+                    && d.current_resolution
+                        .as_ref()
+                        .is_some_and(|r| r.width as u32 == width && r.height as u32 == height)
+                    && (attempt == 4 || (d.refresh_rate_khz - fps as i32 * 1000).abs() <= 1500)
+                {
+                    return Some(d);
+                }
+                if attempt < 4 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            }
+            None
+        })
+        .await
+        .ok()
+        .flatten();
+
+        let (origin_x, origin_y, current_resolution, refresh_rate_khz) = match actual {
+            Some(d) => (
+                d.origin_x,
+                d.origin_y,
+                d.current_resolution,
+                d.refresh_rate_khz,
+            ),
+            None => (
+                origin_x,
+                0.0,
+                Some(Resolution {
+                    width: width as f32,
+                    height: height as f32,
+                    scale: 1.0,
+                }),
+                fps.max(60) as i32 * 1000,
+            ),
+        };
+
         let info = DisplayInfo {
             display_id: display_id.to_string(),
             display_type: DisplayType::KDisplayTypePicoVirtual as i32,
             display_name: output_name.clone(),
-            refresh_rate_khz: fps.max(60) as i32 * 1000,
+            refresh_rate_khz,
             main_display: false,
             connected: true,
             capturable: Some(true),
             origin_x,
-            origin_y: 0.0,
-            current_resolution: Some(Resolution {
-                width: width as f32,
-                height: height as f32,
-                scale: 1.0,
-            }),
+            origin_y,
+            current_resolution,
             resolution_list: crate::desktop::display::standard_resolutions(width as f32, height as f32),
             rotation_clockwise_degree: 0,
         };

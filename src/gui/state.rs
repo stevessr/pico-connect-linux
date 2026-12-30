@@ -327,7 +327,7 @@ impl Gui {
             virtual_options_open: false,
             virtual_width: 1920,
             virtual_height: 1080,
-            virtual_fps: 60,
+            virtual_fps: pico_connect_linux::desktop::virtual_display::DEFAULT_VIRTUAL_DISPLAY_FPS,
             displays_rev: 0,
             origin_fields: Vec::new(),
             edge_armed: false,
@@ -399,6 +399,24 @@ impl Gui {
 
     pub fn modern_protocol(&self) -> bool {
         self.effective_protocol_profile().modern()
+    }
+
+    pub fn supports_clipboard(&self) -> bool {
+        self.modern_protocol()
+            || self
+                .st
+                .connected_peer
+                .as_ref()
+                .is_some_and(|p| p.mod_clipboard)
+    }
+
+    pub fn supports_pch(&self) -> bool {
+        self.modern_protocol()
+            || self
+                .st
+                .connected_peer
+                .as_ref()
+                .is_some_and(|p| p.mod_pch)
     }
 
     pub fn page_visible(&self, page: Page) -> bool {

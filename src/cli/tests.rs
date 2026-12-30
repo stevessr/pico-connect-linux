@@ -20,6 +20,7 @@ fn cli_vr_auto_bitrate_defaults_on_and_accepts_legacy_flag_and_opt_out() {
 fn cli_virtual_display_args_and_default_limit() {
     let def = Args::try_parse_from(["pico-connect-linux"]).unwrap();
     assert_eq!(def.max_virtual_displays, 3);
+    assert_eq!(def.virtual_display_fps, 90);
     assert!(def.command.is_none());
 
     let list = Args::try_parse_from(["pico-connect-linux", "vd", "ls"]).unwrap();
@@ -72,9 +73,12 @@ fn cli_virtual_display_args_and_default_limit() {
         "create",
         "--max-virtual-displays",
         "6",
+        "--virtual-display-fps",
+        "120",
     ])
     .unwrap();
     assert_eq!(create_def.max_virtual_displays, 6);
+    assert_eq!(create_def.virtual_display_fps, 120);
     match create_def.command {
         Some(Commands::VirtualDisplay {
             action: VirtualDisplayCmd::Create { resolution },

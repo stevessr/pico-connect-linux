@@ -115,6 +115,7 @@ impl Gui {
         }
         if !self.demo {
             let mut st_changed = false;
+            let prev_pch = self.supports_pch();
             if let Ok(g) = self.core.status.read()
                 && g.state_revision != self.st_rev
             {
@@ -122,6 +123,9 @@ impl Gui {
                 self.st_rev = g.state_revision;
                 st_changed = true;
                 dirty = true;
+            }
+            if st_changed && self.supports_pch() != prev_pch {
+                self.apply_edge_capture();
             }
             if self.page == crate::state::Page::SteamVr
                 && self.now - self.captured_checked_at >= 0.5

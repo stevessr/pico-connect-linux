@@ -63,6 +63,7 @@ impl Gui {
         }
         if c.primary_display != base.primary_display
             || c.max_virtual_displays != base.max_virtual_displays
+            || c.virtual_display_fps != base.virtual_display_fps
             || c.touch_enabled != base.touch_enabled
             || c.touch_output != base.touch_output
             || c.experimental_niri_pch != base.experimental_niri_pch

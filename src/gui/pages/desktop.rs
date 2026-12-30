@@ -132,7 +132,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
             })),
     ];
     if pico_connect_linux::desktop::backend::primary().name() != "niri" { settings_rows.truncate(1); }
-    else if s.modern_protocol() { settings_rows.push(item(k, s.t("实验性 Niri 反向键鼠共享", "Experimental Niri reverse input"), switch(k, c.experimental_niri_pch, |s| s.cfg.experimental_niri_pch = !s.cfg.experimental_niri_pch))); }
+    else if s.supports_pch() { settings_rows.push(item(k, s.t("实验性 Niri 反向键鼠共享", "Experimental Niri reverse input"), switch(k, c.experimental_niri_pch, |s| s.cfg.experimental_niri_pch = !s.cfg.experimental_niri_pch))); }
     let settings = group(k, s.t("多屏与触控", "Multiple displays & touch"), Some(restart()), settings_rows);
     let keys = [("none", None, s.t("禁用", "Disabled")), ("esc", Some(1), "Esc"), ("backspace", Some(14), "Backspace"), ("enter", Some(28), "Enter"), ("tab", Some(15), "Tab"), ("back", Some(158), "Back")];
     let key_id = keys.iter().find(|v| v.1 == c.back_button_key).map_or("custom", |v| v.0);
@@ -331,7 +331,7 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
         let label = s.t("摇杆与滚动", "Stick & scrolling");
         sections.push(("desktop-stick", label, group(k, label, Some(info(k, s.t("实时生效", "Applies live"))), tuning)));
     }
-    if s.modern_protocol() {
+    if s.supports_pch() {
         sections.push(("desktop-edge", s.t("边缘穿越", "Edge crossing"), edge));
         sections.push(("desktop-pad", s.t("触控板", "Touch pad"), touch));
     }
@@ -402,7 +402,7 @@ fn display_manager(s: &Gui, k: &Kit) -> El {
             }),
         ),
     ];
-    if s.modern_protocol() {
+    if s.supports_clipboard() {
         disp_rows.insert(
             0,
             item(
@@ -418,6 +418,8 @@ fn display_manager(s: &Gui, k: &Kit) -> El {
                 .key("desktop-clipboard-switch"),
             ),
         );
+    }
+    if s.supports_pch() {
         disp_rows.insert(
             0,
             item(
@@ -539,10 +541,7 @@ const VIRTUAL_PRESETS: [(u32, u32); 4] = [
 
 fn virtual_displays(s: &Gui, k: &Kit, layer: &mut Vec<El>, title: &str) -> El {
     let niri = pico_connect_linux::desktop::backend::primary().name() == "niri";
-    let fps = match s.cfg.desktop_fps {
-        0 => 60,
-        fps => fps.clamp(30, 165),
-    };
+    let fps = s.cfg.virtual_display_fps.clamp(60, 165);
     let presets = row().w_full().flex_wrap().gap(8.0).children(
         VIRTUAL_PRESETS.into_iter().map(|(w, h)| {
             Button::new(format!("{w}×{h}"))
@@ -586,7 +585,7 @@ fn virtual_displays(s: &Gui, k: &Kit, layer: &mut Vec<El>, title: &str) -> El {
         let mut rates:Vec<(String,String)>=[60,72,75,80,90,100,120].into_iter().map(|n|(n.to_string(),format!("{n} Hz"))).collect();
         if !rates.iter().any(|(id,_)|id==&current){rates.push((current.clone(),format!("{current} Hz")));}
         disp_rows.push(item(k,s.t("自定义刷新率","Custom refresh rate"),select_owned(s,k,layer,"virtual-refresh",rates,&current,|s,id|{
-            if let Ok(hz)=id.parse::<u32>(){s.virtual_fps=hz.clamp(60,120);}
+            if let Ok(hz)=id.parse::<u32>(){s.virtual_fps=hz.clamp(60,165);}
         })));
     }
     // Only niri-controlled virtual DRM outputs support live resizing in the current backend.
@@ -624,6 +623,28 @@ fn virtual_displays(s: &Gui, k: &Kit, layer: &mut Vec<El>, title: &str) -> El {
     if let Some((msg, ok)) = &s.st.display_resize_result {
         disp_rows.push(row_pad(muted(k, format!("{}: {msg}", if *ok { s.t("已应用", "Applied") } else { s.t("失败", "Failed") }))));
     }
+    let mut default_fps_options: Vec<(String, String)> = [60u32, 72, 75, 80, 90, 100, 120]
+        .into_iter()
+        .map(|n| (n.to_string(), format!("{n} Hz")))
+        .collect();
+    let default_fps_current = s.cfg.virtual_display_fps.clamp(60, 165).to_string();
+    if !default_fps_options.iter().any(|(id, _)| id == &default_fps_current) {
+        default_fps_options.push((default_fps_current.clone(), format!("{default_fps_current} Hz")));
+    }
+    disp_rows.push(explained(
+        k,
+        s.t("默认虚拟屏刷新率", "Default virtual refresh rate"),
+        s.t(
+            "用于快速创建以及头显端请求新建的虚拟屏（修改后重启服务以应用到头显请求）。",
+            "Used for quick create and headset-requested virtual displays (restart service to apply to headset requests).",
+        ),
+        select_owned(s, k, layer, "p4u-vdisp-fps", default_fps_options, &default_fps_current, |s, id| {
+            if let Ok(hz) = id.parse::<u32>() {
+                s.cfg.virtual_display_fps = hz.clamp(60, 165);
+                s.virtual_fps = s.cfg.virtual_display_fps;
+            }
+        }),
+    ));
     let mut count_options: Vec<(String,String)> = [1usize,2,3,4,5,6,8,10,12,16,24,31]
         .into_iter().map(|n| (n.to_string(), n.to_string())).collect();
     let count_current = s.cfg.max_virtual_displays.to_string();

@@ -126,6 +126,8 @@ pub struct ServerConfig {
     pub primary_display: Option<String>,
     /// Maximum number of virtual displays allowed (default 3).
     pub max_virtual_displays: usize,
+    /// Default refresh rate (Hz) for newly created virtual displays (default 90, clamped 60..=165).
+    pub virtual_display_fps: u32,
     /// Native single-contact touch input on niri instead of mouse clicks/drags. Opt-in: `None` /
     /// `Some(false)` keep the mouse pointer (the default), `Some(true)` (`--touch` /
     /// `--touch-output`) enables native touch on compositor-native backends like niri.
@@ -279,6 +281,7 @@ impl Default for ServerConfig {
             audio_keep_pc_mic: false,
             primary_display: None,
             max_virtual_displays: crate::desktop::virtual_display::DEFAULT_MAX_VIRTUAL_DISPLAYS,
+            virtual_display_fps: crate::desktop::virtual_display::DEFAULT_VIRTUAL_DISPLAY_FPS,
             touch_enabled: None,
             touch_output: None,
             back_button_key: Some(crate::desktop::input::DEFAULT_BACK_BUTTON_KEYCODE),
