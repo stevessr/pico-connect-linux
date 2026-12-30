@@ -817,28 +817,43 @@ fn next_headless_position(existing: &[Monitor], name: &str, logical_width: i32) 
     }
 }
 
-/// Max physical width for Hyprland headless virtual outputs so PICO Space Pro's post-spawn
+/// Max physical dimensions for Hyprland headless virtual outputs so PICO Space Pro's post-spawn
 /// container resize stays within its initial `2560x1440` placement box (`placementOffset = 64`)
-/// and never expands into the neighboring window. For a 4K@2x monitor this yields
-/// `2560x1440@1.333333` (160/120, exact `wp_fractional_scale_v1`), preserving the exact
-/// `1920x1080` logical size and cursor height.
+/// and never expands into the neighboring window. For a 4K@2x monitor (16:9) this yields
+/// `2560x1440@1.333333` (160/120, exact `1920x1080` logical); for a 3072x1920@2x panel (16:10)
+/// this yields `2304x1440@1.5` (180/120, exact `1536x960` logical).
 const MAX_HEADLESS_WIDTH: u32 = 2560;
+const MAX_HEADLESS_HEIGHT: u32 = 1440;
 
 fn headless_mode_for_monitor(m: &Monitor) -> (u32, u32, f64) {
     let raw_w = (m.width.max(320) as u32) & !1;
     let raw_h = (m.height.max(240) as u32) & !1;
     let raw_s = if m.scale > 0.0 { m.scale } else { 1.0 };
-    let cap = std::env::var("PICO_HYPRLAND_VIRTUAL_MAX_WIDTH")
+    let cap_w = std::env::var("PICO_HYPRLAND_VIRTUAL_MAX_WIDTH")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(MAX_HEADLESS_WIDTH);
-    if cap == 0 || raw_w <= cap {
+    let cap_h = std::env::var("PICO_HYPRLAND_VIRTUAL_MAX_HEIGHT")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(MAX_HEADLESS_HEIGHT);
+    let ratio_w = if cap_w > 0 && raw_w > cap_w {
+        f64::from(cap_w) / f64::from(raw_w)
+    } else {
+        1.0
+    };
+    let ratio_h = if cap_h > 0 && raw_h > cap_h {
+        f64::from(cap_h) / f64::from(raw_h)
+    } else {
+        1.0
+    };
+    let ratio = ratio_w.min(ratio_h);
+    if ratio >= 1.0 {
         return (raw_w, raw_h, raw_s);
     }
-    let ratio = f64::from(cap) / f64::from(raw_w);
-    let w = (cap & !1).max(320);
+    let w = (((f64::from(raw_w) * ratio).round() as u32) & !1).max(320);
     let h = (((f64::from(raw_h) * ratio).round() as u32) & !1).max(240);
-    // Snap to 1/120 increments (Wayland wp_fractional_scale_v1 native grid, e.g. 4/3 = 160/120).
+    // Snap to 1/120 increments (Wayland wp_fractional_scale_v1 native grid, e.g. 4/3 = 160/120, 3/2 = 180/120).
     let s = ((raw_s * ratio * 120.0).round() / 120.0).max(1.0);
     let s = (s * 1_000_000.0).round() / 1_000_000.0;
     (w, h, s)
@@ -1039,24 +1054,21 @@ mod tests {
 
         // Anchor with explicit offset (e.g. eDP-1 at 192x720) aligns flush on anchor's row.
         let edp = vec![mon("eDP-1", 192, 720, 3072, 1920, 2.0, true)];
-        assert_eq!(
-            headless_mode_for_monitor(&edp[0]),
-            (2560, 1600, 1.666667)
-        );
+        assert_eq!(headless_mode_for_monitor(&edp[0]), (2304, 1440, 1.5));
         assert_eq!(
             next_headless_position(&edp, "pico-v1", 1536),
             ("-1344x720".into(), true)
         );
         let edp_plus_v1 = vec![
             mon("eDP-1", 192, 720, 3072, 1920, 2.0, true),
-            mon("pico-v1", -1344, 720, 2560, 1600, 1.666667, false),
+            mon("pico-v1", -1344, 720, 2304, 1440, 1.5, false),
         ];
         assert_eq!(
             next_headless_position(&edp_plus_v1, "pico-v2", 1536),
             ("1728x720".into(), false)
         );
         let edp_origins = physical_origins(&edp_plus_v1);
-        assert_eq!(edp_origins["pico-v1"], (-2560.0, 0.0));
+        assert_eq!(edp_origins["pico-v1"], (-2304.0, 0.0));
         assert_eq!(edp_origins["eDP-1"], (0.0, 0.0));
     }
 
