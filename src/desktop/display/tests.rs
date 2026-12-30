@@ -115,3 +115,49 @@ fn cached_logical_rects_if_newer_skips_unchanged_generation() {
         .expect("older generation should return cached layout");
     assert!(gen_ >= current);
 }
+
+#[test]
+fn virtual_display_resolutions_include_ultrawide_without_duplicates() {
+    let list = super::virtual_display_resolutions(1920.0, 1080.0);
+    assert_eq!((list[0].width, list[0].height), (1920.0, 1080.0));
+    let pairs: Vec<(u32, u32)> = list.iter().map(|r| (r.width as u32, r.height as u32)).collect();
+    assert_eq!(
+        pairs,
+        vec![
+            (1920, 1080),
+            (3840, 1600),
+            (3440, 1440),
+            (2560, 1080),
+            (2560, 1440),
+            (1280, 720),
+        ]
+    );
+    let ultrawide = DisplayInfo {
+        connected: true,
+        current_resolution: Some(Resolution {
+            width: 3440.0,
+            height: 1440.0,
+            scale: 1.0,
+        }),
+        resolution_list: super::virtual_display_resolutions(3440.0, 1440.0),
+        ..Default::default()
+    };
+    assert_eq!(
+        crate::desktop::dynamic_resolution::ladder(&ultrawide, (3440, 1440)),
+        vec![(2560, 1080), (3440, 1440)]
+    );
+    let qhd = DisplayInfo {
+        connected: true,
+        current_resolution: Some(Resolution {
+            width: 2560.0,
+            height: 1440.0,
+            scale: 1.0,
+        }),
+        resolution_list: super::virtual_display_resolutions(2560.0, 1440.0),
+        ..Default::default()
+    };
+    assert_eq!(
+        crate::desktop::dynamic_resolution::ladder(&qhd, (2560, 1440)),
+        vec![(1280, 720), (1920, 1080), (2560, 1440)]
+    );
+}

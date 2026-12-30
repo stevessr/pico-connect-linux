@@ -200,3 +200,29 @@ pub(super) fn standard_resolutions(cur_w: f32, cur_h: f32) -> Vec<Resolution> {
     res.dedup_by(|a, b| (a.width - b.width).abs() < 1.0 && (a.height - b.height).abs() < 1.0);
     res
 }
+
+pub(super) fn virtual_display_resolutions(cur_w: f32, cur_h: f32) -> Vec<Resolution> {
+    let candidates = [
+        (cur_w, cur_h),
+        (3840.0, 1600.0),
+        (3440.0, 1440.0),
+        (2560.0, 1080.0),
+        (2560.0, 1440.0),
+        (1920.0, 1080.0),
+        (1280.0, 720.0),
+    ];
+    let mut res: Vec<Resolution> = Vec::with_capacity(candidates.len());
+    for (width, height) in candidates {
+        if !res
+            .iter()
+            .any(|r| (r.width - width).abs() < 1.0 && (r.height - height).abs() < 1.0)
+        {
+            res.push(Resolution {
+                width,
+                height,
+                scale: 1.0,
+            });
+        }
+    }
+    res
+}

@@ -218,7 +218,10 @@ impl VirtualDisplayManager {
                 height: height as f32,
                 scale: 1.0,
             }),
-            resolution_list: crate::desktop::display::standard_resolutions(width as f32, height as f32),
+            resolution_list: crate::desktop::display::virtual_display_resolutions(
+                width as f32,
+                height as f32,
+            ),
             rotation_clockwise_degree: 0,
         })
     }
@@ -394,51 +397,156 @@ impl VirtualDisplayManager {
         );
     }
 
-    pub(super) async fn create_niri_virtual_display(
+    pub(in crate::desktop::virtual_display) async fn reconcile_niri_virtuals(
+        &self,
+        detected: &[DisplayInfo],
+        niri_states: Option<&[(String, bool)]>,
+    ) {
+        if detected.is_empty() {
+            return;
+        }
+        let Ok(_create_guard) = self.create_lock.try_lock() else {
+            return;
+        };
+        let mut inner = self.inner.lock().await;
+        let mut targets = match self.targets.write() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if let Some(states) = niri_states {
+            let to_remove: Vec<(String, String)> = inner
+                .iter()
+                .filter_map(|(id, v)| {
+                    let Some(ActiveVirtualBackend::NiriDrmVirtual { output_name }) = &v.backend
+                    else {
+                        return None;
+                    };
+                    let still_enabled = states
+                        .iter()
+                        .find(|(name, _)| name == output_name)
+                        .is_some_and(|(_, enabled)| *enabled);
+                    (!still_enabled).then(|| (id.clone(), output_name.clone()))
+                })
+                .collect();
+            for (id, output_name) in to_remove {
+                inner.remove(&id);
+                targets.remove(&id);
+                crate::desktop::display::register_virtual_output(&output_name, None);
+                info!(
+                    id = %id,
+                    output = %output_name,
+                    "{}",
+                    crate::i18n::tr(
+                        "removed externally disabled niri virtual display",
+                        "已移除在外部禁用的 niri 虚拟显示器"
+                    )
+                );
+            }
+        }
+        for d in detected {
+            if !d.connected || !d.display_name.starts_with("Virtual-") {
+                continue;
+            }
+            if inner
+                .values()
+                .any(|v| v.info.display_name == d.display_name)
+                || targets
+                    .values()
+                    .any(|t| t.output_name == d.display_name)
+            {
+                continue;
+            }
+            let display_id = loop {
+                let candidate = (1000 + self.next_id.fetch_add(1, Ordering::Relaxed)).to_string();
+                if !inner.contains_key(&candidate)
+                    && !detected.iter().any(|x| x.display_id == candidate)
+                {
+                    break candidate;
+                }
+            };
+            let (width, height) = d
+                .current_resolution
+                .as_ref()
+                .filter(|r| r.width.is_finite() && r.height.is_finite() && r.width > 0.0 && r.height > 0.0)
+                .map_or((1920, 1080), |r| {
+                    (r.width.round() as u32, r.height.round() as u32)
+                });
+            let mut info = d.clone();
+            info.display_id = display_id.clone();
+            info.display_type = DisplayType::KDisplayTypePicoVirtual as i32;
+            info.resolution_list =
+                crate::desktop::display::virtual_display_resolutions(width as f32, height as f32);
+            let output_name = d.display_name.clone();
+            targets.insert(
+                display_id.clone(),
+                VirtualCaptureTarget {
+                    output_name: output_name.clone(),
+                    width,
+                    height,
+                },
+            );
+            inner.insert(
+                display_id.clone(),
+                ActiveVirtualDisplay {
+                    display_id: display_id.clone(),
+                    pipewire_node_id: 0,
+                    info,
+                    backend: Some(ActiveVirtualBackend::NiriDrmVirtual {
+                        output_name: output_name.clone(),
+                    }),
+                },
+            );
+            info!(
+                id = %display_id,
+                output = %output_name,
+                width,
+                height,
+                "{}",
+                crate::i18n::tr(
+                    "adopted existing enabled niri virtual display",
+                    "已接管系统中已启用的 niri 虚拟显示器"
+                )
+            );
+        }
+    }
+
+    async fn enable_niri_virtual_output_as_managed(
         &self,
         display_id: &str,
+        output_name: String,
         width: u32,
         height: u32,
         fps: u32,
-    ) -> Result<(DisplayInfo, Option<u32>)> {
-        let _create_guard = self.niri_create_lock.lock().await;
-        let managed_outputs: Vec<String> = self
-            .targets
-            .read()
-            .map(|t| t.values().map(|v| v.output_name.clone()).collect())
-            .unwrap_or_default();
-
-        let connector_count = self.max_displays().max(5);
-        let managed_for_lookup = managed_outputs.clone();
-        let output_name = tokio::task::spawn_blocking(move || {
-            Self::ensure_niri_virtual_output_blocking(&managed_for_lookup, connector_count)
-        })
-        .await
-        .context("niri Virtual output lookup panicked")??;
-
+    ) -> Result<DisplayInfo> {
         let origin_x =
             Self::enable_niri_virtual_output_right(&output_name, width, height, fps).await?;
 
         let probe_name = output_name.clone();
         let actual = tokio::task::spawn_blocking(move || {
+            let mut last_seen = None;
             for attempt in 0..5 {
                 if let Ok(layout) = crate::desktop::niri::Layout::query()
                     && let Some(d) = layout
                         .displays()
                         .into_iter()
                         .find(|d| d.display_name == probe_name)
-                    && d.current_resolution
-                        .as_ref()
-                        .is_some_and(|r| r.width as u32 == width && r.height as u32 == height)
-                    && (attempt == 4 || (d.refresh_rate_khz - fps as i32 * 1000).abs() <= 1500)
                 {
-                    return Some(d);
+                    let size_ok = d
+                        .current_resolution
+                        .as_ref()
+                        .is_some_and(|r| super::mode_matches_or_transposed(r, width, height));
+                    if size_ok
+                        && (attempt == 4 || (d.refresh_rate_khz - fps as i32 * 1000).abs() <= 1500)
+                    {
+                        return Some(d);
+                    }
+                    last_seen = Some(d);
                 }
                 if attempt < 4 {
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
-            None
+            last_seen
         })
         .await
         .ok()
@@ -462,6 +570,12 @@ impl VirtualDisplayManager {
                 fps.max(60) as i32 * 1000,
             ),
         };
+        let (target_w, target_h) = current_resolution
+            .as_ref()
+            .filter(|r| r.width.is_finite() && r.height.is_finite() && r.width > 0.0 && r.height > 0.0)
+            .map_or((width, height), |r| {
+                (r.width.round() as u32, r.height.round() as u32)
+            });
 
         let info = DisplayInfo {
             display_id: display_id.to_string(),
@@ -474,7 +588,10 @@ impl VirtualDisplayManager {
             origin_x,
             origin_y,
             current_resolution,
-            resolution_list: crate::desktop::display::standard_resolutions(width as f32, height as f32),
+            resolution_list: crate::desktop::display::virtual_display_resolutions(
+                target_w as f32,
+                target_h as f32,
+            ),
             rotation_clockwise_degree: 0,
         };
         if let Ok(mut t) = self.targets.write() {
@@ -482,8 +599,8 @@ impl VirtualDisplayManager {
                 display_id.to_string(),
                 VirtualCaptureTarget {
                     output_name: output_name.clone(),
-                    width,
-                    height,
+                    width: target_w,
+                    height: target_h,
                 },
             );
         }
@@ -498,7 +615,86 @@ impl VirtualDisplayManager {
                 }),
             },
         );
-        info!(id = %display_id, output = %output_name, width, height, "{}", crate::i18n::tr("enabled niri-controlled Virtual DRM output", "已启用 niri 控制的虚拟 DRM 输出"));
+        info!(id = %display_id, output = %output_name, width = target_w, height = target_h, requested_width = width, requested_height = height, "{}", crate::i18n::tr("enabled niri-controlled Virtual DRM output", "已启用 niri 控制的虚拟 DRM 输出"));
+        Ok(info)
+    }
+
+    /// Enable a specific existing niri `Virtual-*` output and register it as managed.
+    pub async fn enable_niri_virtual_display(
+        &self,
+        output_name: &str,
+        width: u32,
+        height: u32,
+        fps: u32,
+    ) -> Result<DisplayInfo> {
+        anyhow::ensure!(
+            crate::desktop::niri::active(),
+            "enabling an existing virtual display is only supported under niri"
+        );
+        let (width, height, fps) = validate_virtual_mode(width, height, fps)?;
+        let _creation = self.create_lock.lock().await;
+        if let Some(existing) = self
+            .inner
+            .lock()
+            .await
+            .values()
+            .find(|v| v.info.display_name == output_name)
+            .map(|v| v.info.clone())
+        {
+            return Ok(existing);
+        }
+        let target = output_name.to_string();
+        let exists = tokio::task::spawn_blocking(move || {
+            crate::desktop::niri::virtual_output_summaries()
+                .ok()
+                .is_some_and(|items| items.iter().any(|(n, _)| n == &target))
+        })
+        .await
+        .unwrap_or(false);
+        anyhow::ensure!(exists, "unknown niri virtual output: {output_name}");
+        let current_count = self.inner.lock().await.len();
+        let max = self.max_displays();
+        anyhow::ensure!(
+            current_count < max,
+            "virtual display limit reached ({current_count}/{max}); raise with --max-virtual-displays"
+        );
+        let idx = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let display_id = (1000 + idx).to_string();
+        self.enable_niri_virtual_output_as_managed(
+            &display_id,
+            output_name.to_string(),
+            width,
+            height,
+            fps,
+        )
+        .await
+    }
+
+    pub(super) async fn create_niri_virtual_display(
+        &self,
+        display_id: &str,
+        width: u32,
+        height: u32,
+        fps: u32,
+    ) -> Result<(DisplayInfo, Option<u32>)> {
+        let _create_guard = self.niri_create_lock.lock().await;
+        let managed_outputs: Vec<String> = self
+            .targets
+            .read()
+            .map(|t| t.values().map(|v| v.output_name.clone()).collect())
+            .unwrap_or_default();
+
+        let connector_count = self.max_displays().max(5);
+        let managed_for_lookup = managed_outputs.clone();
+        let output_name = tokio::task::spawn_blocking(move || {
+            Self::ensure_niri_virtual_output_blocking(&managed_for_lookup, connector_count)
+        })
+        .await
+        .context("niri Virtual output lookup panicked")??;
+
+        let info = self
+            .enable_niri_virtual_output_as_managed(display_id, output_name, width, height, fps)
+            .await?;
         Ok((info, None))
     }
 }

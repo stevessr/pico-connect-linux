@@ -11,7 +11,7 @@ use super::ipc::capture_probe_output;
 #[cfg(native_qsv)]
 use super::ipc::query_via_socket_async;
 use super::ipc::{niri_socket_path, query_via_socket, try_ipc_output_action};
-use crate::desktop::display::{LogicalMonitorRect, primary_display, standard_resolutions};
+use crate::desktop::display::{LogicalMonitorRect, primary_display, virtual_display_resolutions};
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, DisplayType, Resolution};
 
 #[derive(Deserialize)]
@@ -285,7 +285,7 @@ impl Layout {
                 let (w, h) = l.pixels(m);
                 let is_main = primary.is_some_and(|p| p == name.as_str());
                 let resolution_list = if name.starts_with("Virtual-") {
-                    standard_resolutions(w as f32, h as f32)
+                    virtual_display_resolutions(w as f32, h as f32)
                 } else {
                     let mut modes = vec![Resolution {
                         width: w as f32,
@@ -508,7 +508,15 @@ mod tests {
             .iter()
             .find(|d| d.display_name == "Virtual-1")
             .unwrap();
-        assert!(virt.resolution_list.len() >= 3);
+        assert!(virt.resolution_list.len() >= 6);
+        for (w, h) in [(2560.0, 1080.0), (3440.0, 1440.0), (3840.0, 1600.0)] {
+            assert!(
+                virt.resolution_list
+                    .iter()
+                    .any(|r| (r.width - w).abs() < 1.0 && (r.height - h).abs() < 1.0),
+                "missing virtual ultrawide mode {w}x{h}"
+            );
+        }
     }
 
     #[test]

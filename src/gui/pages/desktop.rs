@@ -535,20 +535,33 @@ fn display_manager(s: &Gui, k: &Kit) -> El {
     group(k, s.t("显示器管理", "Display management"), None, disp_rows)
 }
 
-const VIRTUAL_PRESETS: [(u32, u32); 4] = [
-    (1920, 1080), (1200, 1920), (2560, 1440), (2160, 2160),
+const VIRTUAL_PRESET_GROUPS: [(&str, &str, &[(u32, u32)]); 5] = [
+    ("16:9", "16:9", &[(1920, 1080), (2560, 1440)]),
+    ("16:10", "16:10", &[(1920, 1200), (2560, 1600)]),
+    ("21:9", "21:9", &[(2560, 1080), (3440, 1440), (3840, 1600)]),
+    ("1:1", "1:1", &[(2160, 2160)]),
+    ("竖屏", "Portrait", &[(1200, 1920)]),
 ];
 
 fn virtual_displays(s: &Gui, k: &Kit, layer: &mut Vec<El>, title: &str) -> El {
     let niri = pico_connect_linux::desktop::backend::primary().name() == "niri";
     let fps = s.cfg.virtual_display_fps.clamp(60, 165);
-    let presets = row().w_full().flex_wrap().gap(8.0).children(
-        VIRTUAL_PRESETS.into_iter().map(|(w, h)| {
-            Button::new(format!("{w}×{h}"))
-                .variant(ButtonVariant::Outline)
-                .on_press(move |s: &mut Gui| s.create_virtual_display_with_mode(w, h, fps))
-                .build(k)
-                .key(format!("virtual-preset-{w}-{h}"))
+    let presets = col().w_full().gap(6.0).children(
+        VIRTUAL_PRESET_GROUPS.into_iter().map(|(zh, en, sizes)| {
+            row()
+                .w_full()
+                .center_y()
+                .gap(8.0)
+                .child(muted(k, s.t(zh, en)).w(58.0))
+                .child(row().grow(1.0).min_w(0.0).flex_wrap().gap(8.0).children(
+                    sizes.iter().copied().map(|(w, h)| {
+                        Button::new(format!("{w}×{h}"))
+                            .variant(ButtonVariant::Outline)
+                            .on_press(move |s: &mut Gui| s.create_virtual_display_with_mode(w, h, fps))
+                            .build(k)
+                            .key(format!("virtual-preset-{w}-{h}"))
+                    }),
+                ))
         }),
     );
     let mut disp_rows = vec![row_pad(
@@ -556,6 +569,39 @@ fn virtual_displays(s: &Gui, k: &Kit, layer: &mut Vec<El>, title: &str) -> El {
             .child(muted(k, format!("{} · {fps} Hz", s.t("快速创建", "Quick create"))))
             .child(presets),
     )];
+    if niri && !s.niri_virtuals.is_empty() {
+        let disabled: Vec<String> = s
+            .niri_virtuals
+            .iter()
+            .filter_map(|(name, active)| active.is_none().then(|| name.clone()))
+            .collect();
+        if !disabled.is_empty() {
+            let btns = row().w_full().flex_wrap().gap(8.0).children(
+                disabled.into_iter().map(|name| {
+                    let label = format!("{} · {}", name, s.t("启用", "Enable"));
+                    let key = format!("enable-existing-{name}");
+                    Button::new(label)
+                        .variant(ButtonVariant::Outline)
+                        .on_press(move |s: &mut Gui| s.enable_existing_virtual_display(name.clone()))
+                        .build(k)
+                        .key(key)
+                }),
+            );
+            disp_rows.push(row_pad(
+                col()
+                    .w_full()
+                    .gap(8.0)
+                    .child(muted(
+                        k,
+                        s.t(
+                            "系统已有未启用的虚拟屏（点击可直接启用）",
+                            "Existing disabled virtual outputs (click to enable)",
+                        ),
+                    ))
+                    .child(btns),
+            ));
+        }
+    }
     let mut custom = row().w_full().center_y().flex_wrap().gap(8.0);
     if niri {
         let toggle = if s.virtual_options_open {
@@ -598,7 +644,14 @@ fn virtual_displays(s: &Gui, k: &Kit, layer: &mut Vec<El>, title: &str) -> El {
                 let label = format!("{}×{}", r.width as u32, r.height as u32);
                 (label.clone(), label)
             }).collect();
-            for (w,h) in VIRTUAL_PRESETS { let label = format!("{w}×{h}"); if !modes.iter().any(|(id,_)| id == &label) { modes.push((label.clone(),label)); } }
+            for (_, _, sizes) in VIRTUAL_PRESET_GROUPS {
+                for &(w, h) in sizes {
+                    let label = format!("{w}×{h}");
+                    if !modes.iter().any(|(id, _)| id == &label) {
+                        modes.push((label.clone(), label));
+                    }
+                }
+            }
             let mut seen = std::collections::HashSet::new();
             modes.retain(|(id,_)| seen.insert(id.clone()));
             let current = target.current_resolution.as_ref().map(|r| format!("{}×{}", r.width as u32, r.height as u32)).unwrap_or_default();

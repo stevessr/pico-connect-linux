@@ -116,6 +116,7 @@ pub enum Event {
     SteamVr(SteamVrStatus),
     SteamVrLogs(Vec<pico_connect_linux::vr::steamvr_logs::SteamVrLogSource>),
     Displays(Vec<DisplayInfo>),
+    NiriVirtuals(Vec<(String, Option<(u32, u32, i32, i32, i32)>)>),
     Toast(String, bool),
     /// A SteamVR / Steam restart finished: message, success.
     SteamRestarted(String, bool),
@@ -212,6 +213,9 @@ pub struct Gui {
     pub wifi_vr_bitrate_field: NumberFieldState,
 
     pub displays_edit: Vec<DisplayInfo>,
+    pub niri_virtuals: Vec<(String, Option<(u32, u32, i32, i32, i32)>)>,
+    pub niri_virtuals_inflight: bool,
+    pub last_niri_virtuals_poll: f64,
     pub resize_target: Option<String>,
     pub virtual_options_open: bool,
     pub virtual_width: u32,
@@ -323,6 +327,9 @@ impl Gui {
             bind_port: DEFAULT_PORT,
             enable_usb: true,
             displays_edit: Vec::new(),
+            niri_virtuals: Vec::new(),
+            niri_virtuals_inflight: false,
+            last_niri_virtuals_poll: -10.0,
             resize_target: None,
             virtual_options_open: false,
             virtual_width: 1920,

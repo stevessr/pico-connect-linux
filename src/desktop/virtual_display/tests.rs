@@ -49,6 +49,61 @@ mod tests {
         let err = mgr.create_virtual_display(1920, 1080, 60).await.unwrap_err();
         assert!(err.to_string().contains("5/5"));
     }
+
+    #[tokio::test]
+    async fn reconcile_niri_virtuals_adopts_enabled_and_prunes_disabled() {
+        let mgr = VirtualDisplayManager::new();
+        let detected = vec![
+            DisplayInfo {
+                display_id: "1".into(),
+                display_name: "eDP-1".into(),
+                display_type: DisplayType::KDisplayTypePhysical as i32,
+                connected: true,
+                current_resolution: Some(Resolution {
+                    width: 2560.0,
+                    height: 1600.0,
+                    scale: 1.0,
+                }),
+                ..Default::default()
+            },
+            DisplayInfo {
+                display_id: "2".into(),
+                display_name: "Virtual-1".into(),
+                display_type: DisplayType::KDisplayTypePhysical as i32,
+                connected: true,
+                origin_x: 2560.0,
+                current_resolution: Some(Resolution {
+                    width: 3440.0,
+                    height: 1440.0,
+                    scale: 1.0,
+                }),
+                ..Default::default()
+            },
+        ];
+        mgr.reconcile_niri_virtuals(&detected, Some(&[("Virtual-1".into(), true)]))
+            .await;
+        assert_eq!(mgr.managed_output_names(), vec!["Virtual-1".to_string()]);
+        let adopted = mgr.list_virtual_displays().await;
+        assert_eq!(adopted.len(), 1);
+        assert_eq!(adopted[0].0.display_name, "Virtual-1");
+        assert_eq!(
+            adopted[0].0.display_type,
+            DisplayType::KDisplayTypePicoVirtual as i32
+        );
+        assert!(adopted[0].0.resolution_list.iter().any(|r| {
+            (r.width - 3440.0).abs() < 1.0 && (r.height - 1440.0).abs() < 1.0
+        }));
+
+        // Query failure (None) must not prune managed outputs.
+        mgr.reconcile_niri_virtuals(&detected[..1], None).await;
+        assert_eq!(mgr.managed_output_names(), vec!["Virtual-1".to_string()]);
+
+        // Confirming Virtual-1 is disabled removes it cleanly.
+        mgr.reconcile_niri_virtuals(&detected[..1], Some(&[("Virtual-1".into(), false)]))
+            .await;
+        assert!(mgr.managed_output_names().is_empty());
+        assert!(mgr.list_virtual_displays().await.is_empty());
+    }
 }
 
 /// Validate before allocating a compositor resource, including encoder alignment.
@@ -107,6 +162,18 @@ mod wayfire_monitor_tests {
         assert!(!manager.close_virtual_display(&display_id).await);
         assert!(manager.merge_detected_displays(Vec::new()).await.is_empty());
     }
+}
+
+#[test]
+fn mode_matches_or_transposed_accepts_rotated_niri_outputs() {
+    let normal = Resolution { width: 3840.0, height: 1600.0, scale: 1.0 };
+    let rotated = Resolution { width: 1600.0, height: 3840.0, scale: 1.0 };
+    let other = Resolution { width: 1920.0, height: 1080.0, scale: 1.0 };
+    let invalid = Resolution { width: f32::NAN, height: 1600.0, scale: 1.0 };
+    assert!(manager::mode_matches_or_transposed(&normal, 3840, 1600));
+    assert!(manager::mode_matches_or_transposed(&rotated, 3840, 1600));
+    assert!(!manager::mode_matches_or_transposed(&other, 3840, 1600));
+    assert!(!manager::mode_matches_or_transposed(&invalid, 3840, 1600));
 }
 
 mod vkms_tests {

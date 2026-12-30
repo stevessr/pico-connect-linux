@@ -101,6 +101,10 @@ impl Gui {
                     self.send(TrackingControlCmd::RefreshDisplayList(d.clone()));
                     self.set_displays(d, rev);
                 }
+                Event::NiriVirtuals(list) => {
+                    self.niri_virtuals = list;
+                    self.niri_virtuals_inflight = false;
+                }
                 Event::Toast(msg, ok) => self.toast(msg, ok),
                 Event::SteamRestarted(msg, ok) => {
                     self.steam_restarting = false;
@@ -210,6 +214,11 @@ impl Gui {
         if self.page == crate::state::Page::Stream && self.now - self.last_hdr_poll > HDR_POLL_SECS
         {
             self.poll_hdr_support();
+        }
+        if self.page == crate::state::Page::Desktop
+            && self.now - self.last_niri_virtuals_poll > 5.0
+        {
+            self.poll_niri_virtuals();
         }
         if self
             .toast

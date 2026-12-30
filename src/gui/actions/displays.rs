@@ -8,6 +8,23 @@ use crate::state::{Event, Gui};
 impl Gui {
     // ---- Displays ----------------------------------------------------------------------
 
+    pub fn poll_niri_virtuals(&mut self) {
+        if self.demo
+            || self.niri_virtuals_inflight
+            || pico_connect_linux::desktop::backend::primary().name() != "niri"
+        {
+            return;
+        }
+        self.niri_virtuals_inflight = true;
+        self.last_niri_virtuals_poll = self.now;
+        let tx = self.core.tx.clone();
+        self.core.rt.spawn_blocking(move || {
+            let list = pico_connect_linux::desktop::virtual_display::VirtualDisplayManager::list_niri_virtual_displays()
+                .unwrap_or_default();
+            let _ = tx.send(Event::NiriVirtuals(list));
+        });
+    }
+
     pub fn rescan_displays(&self) {
         let tx = self.core.tx.clone();
         let mgr = self.core.handle.as_ref().map(|h| h.vdisp_mgr.clone());
@@ -20,6 +37,16 @@ impl Gui {
                 .unwrap_or_default();
             if let Some(mgr) = mgr {
                 displays = mgr.merge_detected_displays(displays).await;
+            }
+            if pico_connect_linux::desktop::backend::primary().name() == "niri" {
+                let list = tokio::task::spawn_blocking(
+                    pico_connect_linux::desktop::virtual_display::VirtualDisplayManager::list_niri_virtual_displays,
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+                let _ = tx.send(Event::NiriVirtuals(list));
             }
             let _ = tx.send(Event::Displays(displays));
             let _ = tx.send(Event::Toast(done, true));
@@ -130,6 +157,15 @@ impl Gui {
                     }
                 }
             }
+            if pico_connect_linux::desktop::backend::primary().name() == "niri"
+                && let Ok(list) = tokio::task::spawn_blocking(
+                    pico_connect_linux::desktop::virtual_display::VirtualDisplayManager::list_niri_virtual_displays,
+                )
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("task panicked")))
+            {
+                let _ = tx.send(Event::NiriVirtuals(list));
+            }
         });
         let m = self
             .t("正在创建虚拟显示器", "Creating a virtual display")
@@ -171,11 +207,68 @@ impl Gui {
         });
     }
 
+    pub fn enable_existing_virtual_display(&mut self, output_name: String) {
+        let (width, height, fps) = match pico_connect_linux::desktop::virtual_display::validate_virtual_mode(
+            self.virtual_width,
+            self.virtual_height,
+            self.virtual_fps,
+        ) {
+            Ok(mode) => mode,
+            Err(e) => {
+                self.toast(e.to_string(), false);
+                return;
+            }
+        };
+        let Some(h) = &self.core.handle else {
+            self.toast(self.t("请先启动服务", "Start the service first").to_owned(), false);
+            return;
+        };
+        let mgr = h.vdisp_mgr.clone();
+        let status = Arc::clone(&self.core.status);
+        let cmd_tx = h.tracking_cmd_tx.clone();
+        let tx = self.core.tx.clone();
+        self.core.rt.spawn(async move {
+            let res = mgr
+                .enable_niri_virtual_display(&output_name, width, height, fps)
+                .await;
+            if let Ok(mut g) = status.write() {
+                match res {
+                    Ok(info) => {
+                        g.displays = pico_connect_linux::desktop::virtual_display::merge_display_lists(
+                            std::mem::take(&mut g.displays),
+                            vec![info.clone()],
+                        );
+                        g.displays_revision = g.displays_revision.wrapping_add(1);
+                        g.push_log(pico_connect_linux::tr_fmt!(
+                            "Enabled existing virtual display {}",
+                            "已启用已有虚拟显示器 {}",
+                            info.display_name
+                        ));
+                        let _ = cmd_tx
+                            .send(TrackingControlCmd::RefreshDisplayList(g.displays.clone()));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Event::Toast(format!("{e:#}"), false));
+                    }
+                }
+            }
+            if let Ok(list) = tokio::task::spawn_blocking(
+                pico_connect_linux::desktop::virtual_display::VirtualDisplayManager::list_niri_virtual_displays,
+            )
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("task panicked")))
+            {
+                let _ = tx.send(Event::NiriVirtuals(list));
+            }
+        });
+    }
+
     pub fn close_virtual_display(&self, id: String) {
         let Some(h) = &self.core.handle else { return };
         let mgr = h.vdisp_mgr.clone();
         let status = Arc::clone(&self.core.status);
         let cmd_tx = h.tracking_cmd_tx.clone();
+        let tx = self.core.tx.clone();
         self.core.rt.spawn(async move {
             if !mgr.close_virtual_display(&id).await { return; }
             if let Ok(mut g) = status.write() {
@@ -186,6 +279,15 @@ impl Gui {
                     "已关闭虚拟显示器 {id}"
                 ));
                 let _ = cmd_tx.send(TrackingControlCmd::RefreshDisplayList(g.displays.clone()));
+            }
+            if pico_connect_linux::desktop::backend::primary().name() == "niri"
+                && let Ok(list) = tokio::task::spawn_blocking(
+                    pico_connect_linux::desktop::virtual_display::VirtualDisplayManager::list_niri_virtual_displays,
+                )
+                .await
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("task panicked")))
+            {
+                let _ = tx.send(Event::NiriVirtuals(list));
             }
         });
     }

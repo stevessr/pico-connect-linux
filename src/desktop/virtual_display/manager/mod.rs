@@ -5,6 +5,19 @@ mod portal;
 pub(in crate::desktop::virtual_display) mod vkms;
 mod wayfire;
 
+pub(in crate::desktop::virtual_display) fn mode_matches_or_transposed(
+    r: &Resolution,
+    width: u32,
+    height: u32,
+) -> bool {
+    if !r.width.is_finite() || !r.height.is_finite() || r.width <= 0.0 || r.height <= 0.0 {
+        return false;
+    }
+    let rw = r.width.round() as u32;
+    let rh = r.height.round() as u32;
+    (rw == width && rh == height) || (rw == height && rh == width)
+}
+
 impl VirtualDisplayManager {
     pub fn new() -> Self {
         Self::default()
@@ -107,7 +120,9 @@ impl VirtualDisplayManager {
                     height: sh as f32,
                     scale: 1.0,
                 }),
-                resolution_list: crate::desktop::display::standard_resolutions(sw as f32, sh as f32),
+                resolution_list: crate::desktop::display::virtual_display_resolutions(
+                    sw as f32, sh as f32,
+                ),
                 rotation_clockwise_degree: 0,
             };
             if let Ok(mut t) = self.targets.write() {
@@ -288,7 +303,9 @@ impl VirtualDisplayManager {
             for attempt in 0..5 {
                 if let Ok(layout) = crate::desktop::niri::Layout::query()
                     && let Some(d) = layout.displays().into_iter().find(|d| d.display_name == out_c)
-                    && d.current_resolution.as_ref().is_some_and(|r| r.width as u32 == width && r.height as u32 == height)
+                    && d.current_resolution
+                        .as_ref()
+                        .is_some_and(|r| mode_matches_or_transposed(r, width, height))
                     && (d.refresh_rate_khz - fps as i32 * 1000).abs() <= 1500
                 {
                     return Ok(d);
@@ -300,11 +317,21 @@ impl VirtualDisplayManager {
         .await
         .context("niri virtual output resize task panicked")??;
 
+        let (actual_w, actual_h) = actual
+            .current_resolution
+            .as_ref()
+            .filter(|r| {
+                r.width.is_finite() && r.height.is_finite() && r.width > 0.0 && r.height > 0.0
+            })
+            .map_or((width, height), |r| {
+                (r.width.round() as u32, r.height.round() as u32)
+            });
+
         if let Ok(mut t) = self.targets.write()
             && let Some(entry) = t.get_mut(display_id)
         {
-            entry.width = width;
-            entry.height = height;
+            entry.width = actual_w;
+            entry.height = actual_h;
         }
 
         let mut guard = self.inner.lock().await;
@@ -316,8 +343,8 @@ impl VirtualDisplayManager {
         v.info.origin_x = actual.origin_x;
         v.info.origin_y = actual.origin_y;
         v.info.resolution_list =
-            crate::desktop::display::standard_resolutions(width as f32, height as f32);
-        info!(id = %display_id, output = %output_name, width, height, "{}", crate::i18n::tr("resized niri virtual display", "已调整 niri 虚拟显示器分辨率"));
+            crate::desktop::display::virtual_display_resolutions(actual_w as f32, actual_h as f32);
+        info!(id = %display_id, output = %output_name, width = actual_w, height = actual_h, requested_width = width, requested_height = height, "{}", crate::i18n::tr("resized niri virtual display", "已调整 niri 虚拟显示器分辨率"));
         Ok(v.info.clone())
     }
 
@@ -578,6 +605,23 @@ impl VirtualDisplayManager {
     /// ID and virtual type, but use the detected geometry. Portal virtual names are not
     /// interpreted as DRM connector aliases.
     pub async fn merge_detected_displays(&self, mut detected: Vec<DisplayInfo>) -> Vec<DisplayInfo> {
+        if crate::desktop::niri::active() && !detected.is_empty() {
+            let niri_states = tokio::task::spawn_blocking(|| {
+                crate::desktop::niri::virtual_output_summaries()
+                    .ok()
+                    .map(|items| {
+                        items
+                            .into_iter()
+                            .map(|(name, active)| (name, active.is_some()))
+                            .collect::<Vec<_>>()
+                    })
+            })
+            .await
+            .ok()
+            .flatten();
+            self.reconcile_niri_virtuals(&detected, niri_states.as_deref())
+                .await;
+        }
         let leftovers = self
             .wayfire_outputs
             .read()
