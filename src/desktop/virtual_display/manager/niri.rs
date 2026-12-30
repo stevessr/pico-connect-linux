@@ -33,6 +33,21 @@ impl VirtualDisplayManager {
         super::vkms::vkms_teardown()
     }
 
+    pub fn vkms_restart(
+        connector_count: usize,
+        owner_uid: Option<u32>,
+        group_name: Option<&str>,
+        if_supported: bool,
+    ) -> Result<()> {
+        super::vkms::vkms_restart(connector_count, owner_uid, group_name, if_supported)
+    }
+
+    /// Gracefully disable active niri `Virtual-*` outputs, then tear down and reinitialize VKMS
+    /// with a single privileged helper invocation (used when updating the portable binary).
+    pub fn restart_vkms_privileged(connector_count: usize) -> Result<()> {
+        super::vkms::restart_vkms_privileged(connector_count)
+    }
+
     fn wait_for_virtual_output(exclude: &[String], before_virtuals: &[String]) -> Option<String> {
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {

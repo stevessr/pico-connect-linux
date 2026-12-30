@@ -263,6 +263,85 @@ impl Gui {
         });
     }
 
+    pub fn restart_vkms(&mut self) {
+        let count = self.cfg.max_virtual_displays.max(5);
+        let mgr = self.core.handle.as_ref().map(|h| h.vdisp_mgr.clone());
+        let status = Arc::clone(&self.core.status);
+        let cmd_tx = self.core.handle.as_ref().map(|h| h.tracking_cmd_tx.clone());
+        let tx = self.core.tx.clone();
+        let ok_msg = self
+            .t("已重启并重建 VKMS 虚拟显示器连接器", "VKMS restarted and connectors rebuilt")
+            .to_owned();
+        let fail_prefix = self.t("重启 VKMS 失败", "Failed to restart VKMS").to_owned();
+        self.toast(
+            self.t("正在重启 VKMS…", "Restarting VKMS…").to_owned(),
+            true,
+        );
+        self.core.rt.spawn(async move {
+            if let Some(mgr) = &mgr {
+                let managed = mgr.list_virtual_displays().await;
+                let mut closed_ids = Vec::new();
+                for (info, _) in managed {
+                    if info.display_name.starts_with("Virtual-")
+                        && mgr.close_virtual_display(&info.display_id).await
+                    {
+                        closed_ids.push(info.display_id);
+                    }
+                }
+                if !closed_ids.is_empty()
+                    && let Ok(mut g) = status.write()
+                {
+                    g.displays.retain(|d| !closed_ids.contains(&d.display_id));
+                    g.displays_revision = g.displays_revision.wrapping_add(1);
+                    if let Some(cmd_tx) = &cmd_tx {
+                        let _ = cmd_tx
+                            .send(TrackingControlCmd::RefreshDisplayList(g.displays.clone()));
+                    }
+                }
+            }
+            let res = tokio::task::spawn_blocking(move || {
+                pico_connect_linux::desktop::virtual_display::VirtualDisplayManager::restart_vkms_privileged(count)
+            })
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("VKMS restart task panicked: {e}")));
+            match res {
+                Ok(()) => {
+                    if let Ok(mut g) = status.write() {
+                        g.push_log(pico_connect_linux::i18n::tr(
+                            "Restarted VKMS virtual display connectors",
+                            "已重启 VKMS 虚拟显示器连接器",
+                        ));
+                    }
+                    let _ = tx.send(Event::Toast(ok_msg, true));
+                }
+                Err(e) => {
+                    let msg = format!("{fail_prefix}: {e:#}");
+                    if let Ok(mut g) = status.write() {
+                        g.push_log(msg.clone());
+                    }
+                    let _ = tx.send(Event::Toast(msg, false));
+                }
+            }
+            let mut displays = tokio::task::spawn_blocking(detect_displays)
+                .await
+                .unwrap_or_default();
+            if let Some(mgr) = mgr {
+                displays = mgr.merge_detected_displays(displays).await;
+            }
+            if pico_connect_linux::desktop::backend::primary().name() == "niri" {
+                let list = tokio::task::spawn_blocking(
+                    pico_connect_linux::desktop::virtual_display::VirtualDisplayManager::list_niri_virtual_displays,
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+                let _ = tx.send(Event::NiriVirtuals(list));
+            }
+            let _ = tx.send(Event::Displays(displays));
+        });
+    }
+
     pub fn close_virtual_display(&self, id: String) {
         let Some(h) = &self.core.handle else { return };
         let mgr = h.vdisp_mgr.clone();

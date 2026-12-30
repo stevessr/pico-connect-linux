@@ -216,6 +216,19 @@ async fn handle_virtual_display(
         VirtualDisplayCmd::VkmsTeardown => {
             VirtualDisplayManager::vkms_teardown()?;
         }
+        VirtualDisplayCmd::VkmsRestart {
+            connectors,
+            uid,
+            group,
+            if_supported,
+        } => {
+            VirtualDisplayManager::vkms_restart(
+                *connectors,
+                *uid,
+                group.as_deref(),
+                *if_supported,
+            )?;
+        }
     }
     Ok(())
 }

@@ -135,6 +135,34 @@ fn cli_virtual_display_args_and_default_limit() {
         other => panic!("unexpected command: {other:?}"),
     }
 
+    let vkms_restart = Args::try_parse_from([
+        "pico-connect-linux",
+        "virtual-display",
+        "vkms-restart",
+        "--connectors",
+        "8",
+        "--uid",
+        "1000",
+    ])
+    .unwrap();
+    match vkms_restart.command {
+        Some(Commands::VirtualDisplay {
+            action:
+                VirtualDisplayCmd::VkmsRestart {
+                    connectors,
+                    uid,
+                    group,
+                    if_supported,
+                },
+        }) => {
+            assert_eq!(connectors, 8);
+            assert_eq!(uid, Some(1000));
+            assert_eq!(group, None);
+            assert!(!if_supported);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
     let create_def = Args::try_parse_from([
         "pico-connect-linux",
         "vd",

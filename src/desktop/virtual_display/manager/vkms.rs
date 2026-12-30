@@ -565,3 +565,40 @@ pub(super) fn vkms_teardown() -> Result<()> {
     let _ = Command::new("modprobe").args(["-r", "vkms"]).status();
     Ok(())
 }
+
+pub(super) fn vkms_restart(
+    connector_count: usize,
+    owner_uid: Option<u32>,
+    group_name: Option<&str>,
+    if_supported: bool,
+) -> Result<()> {
+    let _ = disconnect_all_connectors_at(Path::new(VKMS_CONNECTORS_DIR));
+    std::thread::sleep(Duration::from_millis(100));
+    vkms_teardown()?;
+    std::thread::sleep(Duration::from_millis(150));
+    vkms_init(connector_count, false, owner_uid, group_name, if_supported)
+}
+
+pub(super) fn restart_vkms_privileged(connector_count: usize) -> Result<()> {
+    let count = connector_count
+        .max(DEFAULT_VKMS_CONNECTORS)
+        .clamp(1, 31);
+    for (name, enabled) in crate::desktop::niri::list_virtual_outputs() {
+        if enabled {
+            let _ = crate::desktop::niri::set_virtual_output_enabled(&name, false, 0, 0, 0, None);
+        }
+    }
+    let euid = unsafe { libc::geteuid() };
+    if euid == 0 {
+        vkms_restart(count, None, None, false)
+    } else {
+        run_privileged_cli(&[
+            "virtual-display".into(),
+            "vkms-restart".into(),
+            "--connectors".into(),
+            count.to_string(),
+            "--uid".into(),
+            euid.to_string(),
+        ])
+    }
+}

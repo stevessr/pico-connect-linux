@@ -708,6 +708,21 @@ fn virtual_displays(s: &Gui, k: &Kit, layer: &mut Vec<El>, title: &str) -> El {
             select_owned(s, k, layer, "p4u-vdisp-max", count_options, &count_current, |s, id| {
                 if let Ok(n) = id.parse::<usize>() { s.cfg.max_virtual_displays = n.clamp(1,31); }
             })));
+    if niri {
+        disp_rows.push(explained(
+            k,
+            s.t("重启 VKMS 连接器", "Restart VKMS connectors"),
+            s.t(
+                "更新便携版后用于重建 VKMS ConfigFS 连接器并重新应用权限与 EDID 名称（仅一次提权；会暂时断开现有虚拟屏）。",
+                "Rebuild VKMS ConfigFS connectors and reapply permissions & EDID names after updating the portable build (single privilege prompt; temporarily disconnects virtual displays).",
+            ),
+            Button::new(s.t("重启 VKMS", "Restart VKMS"))
+                .variant(ButtonVariant::Outline)
+                .on_press(|s: &mut Gui| s.restart_vkms())
+                .build(k)
+                .key("restart-vkms"),
+        ));
+    }
     group(k, title, None, disp_rows)
 }
 

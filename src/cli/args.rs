@@ -553,4 +553,16 @@ pub(super) enum VirtualDisplayCmd {
     /// Internal: tear down /sys/kernel/config/vkms and unload vkms
     #[command(hide = true)]
     VkmsTeardown,
+    /// Internal: tear down, reload, and reinitialize /sys/kernel/config/vkms/pico in one call
+    #[command(hide = true)]
+    VkmsRestart {
+        #[arg(long, default_value_t = 8)]
+        connectors: usize,
+        #[arg(long)]
+        uid: Option<u32>,
+        #[arg(long)]
+        group: Option<String>,
+        #[arg(long)]
+        if_supported: bool,
+    },
 }
