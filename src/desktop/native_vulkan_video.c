@@ -324,11 +324,17 @@ static int open_codec(PicoVkVideo *s, AVBufferRef *hw_frames, int w, int h, int 
     c->gop_size = s->fps * 2;
     c->max_b_frames = 0;
     c->refs = 1;
+#ifndef PICO_DEFAULT_VKVIDEO_TUNE
+#define PICO_DEFAULT_VKVIDEO_TUNE "ll"
+#endif
+#ifndef PICO_DEFAULT_VKVIDEO_ASYNC_DEPTH
+#define PICO_DEFAULT_VKVIDEO_ASYNC_DEPTH 1
+#endif
     if (av_opt_find(c->priv_data, "tune", NULL, 0, 0)) {
         const char *tune = getenv("PICO_VKVIDEO_TUNE");
         if (!tune || (strcmp(tune, "ull") != 0 && strcmp(tune, "ll") != 0 &&
                       strcmp(tune, "hq") != 0 && strcmp(tune, "default") != 0)) {
-            tune = "ll";
+            tune = PICO_DEFAULT_VKVIDEO_TUNE;
         }
         av_opt_set(c->priv_data, "tune", tune, 0);
     }
@@ -336,7 +342,7 @@ static int open_codec(PicoVkVideo *s, AVBufferRef *hw_frames, int w, int h, int 
         av_opt_set(c->priv_data, "rc_mode", "cbr", 0);
     if (av_opt_find(c->priv_data, "async_depth", NULL, 0, 0)) {
         const char *ad = getenv("PICO_VKVIDEO_ASYNC_DEPTH");
-        int depth = ad ? atoi(ad) : 1;
+        int depth = ad ? atoi(ad) : PICO_DEFAULT_VKVIDEO_ASYNC_DEPTH;
         if (depth < 1) depth = 1;
         if (depth > 4) depth = 4;
         av_opt_set_int(c->priv_data, "async_depth", depth, 0);

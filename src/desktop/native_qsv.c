@@ -149,8 +149,15 @@ PicoQsv *pico_qsv_open(const char *node, unsigned w, unsigned h, unsigned pad,
     if (p010) CHECK_AV(av_opt_set(c->priv_data, "profile", "main10", 0));
     c->time_base = (AVRational){1, fps};
     c->framerate = (AVRational){fps, 1};
+#ifndef PICO_DEFAULT_QSV_RC_MODE
+#define PICO_DEFAULT_QSV_RC_MODE "vbr"
+#endif
+#ifndef PICO_DEFAULT_QSV_ASYNC_DEPTH
+#define PICO_DEFAULT_QSV_ASYNC_DEPTH 1
+#endif
     const char *rc_env = getenv("PICO_QSV_RC_MODE");
-    int use_vbr = !(rc_env && strcmp(rc_env, "cbr") == 0);
+    const char *rc_mode = rc_env ? rc_env : PICO_DEFAULT_QSV_RC_MODE;
+    int use_vbr = (strcmp(rc_mode, "cbr") != 0);
     c->bit_rate = (int64_t)kbps * 1000;
     // FFmpeg qsvenc chooses CBR when rc_max_rate == bit_rate (padding static
     // frames to full target bitrate); +1 kbps selects capped VBR with no padding.
@@ -179,7 +186,7 @@ PicoQsv *pico_qsv_open(const char *node, unsigned w, unsigned h, unsigned pad,
     CHECK_AV(av_opt_set(c->priv_data, "preset", "veryfast", 0));
     {
         const char *ad = getenv("PICO_QSV_ASYNC_DEPTH");
-        int depth = ad ? atoi(ad) : 1;
+        int depth = ad ? atoi(ad) : PICO_DEFAULT_QSV_ASYNC_DEPTH;
         if (depth < 1) depth = 1;
         if (depth > 4) depth = 4;
         CHECK_AV(av_opt_set_int(c->priv_data, "async_depth", depth, 0));

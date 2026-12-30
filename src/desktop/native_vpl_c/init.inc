@@ -128,8 +128,12 @@ PicoVpl *pico_vpl_open(const char *node, unsigned w, unsigned h, unsigned pad,
         s->co2.LookAheadDepth = 0;
         s->exts[num_ext++] = &s->co2.Header;
     }
+#ifndef PICO_DEFAULT_VPL_RC_MODE
+#define PICO_DEFAULT_VPL_RC_MODE "vbr"
+#endif
     const char *rc_env = getenv("PICO_VPL_RC_MODE");
-    int use_vbr = !(rc_env && strcmp(rc_env, "cbr") == 0);
+    const char *rc_mode = rc_env ? rc_env : PICO_DEFAULT_VPL_RC_MODE;
+    int use_vbr = (strcmp(rc_mode, "cbr") != 0);
     s->co3.Header.BufferId = MFX_EXTBUFF_CODING_OPTION3;
     s->co3.Header.BufferSz = sizeof(s->co3);
     s->co3.ScenarioInfo = MFX_SCENARIO_GAME_STREAMING;

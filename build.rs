@@ -333,6 +333,34 @@ fn emit_pkg_config_link_flags(flags: &str) {
     }
 }
 
+fn parse_default_const(src: &str, name: &str) -> Option<String> {
+    let prefix = format!("pub const {name}:");
+    let line = src.lines().map(str::trim).find(|l| l.starts_with(&prefix))?;
+    let rhs = line.split_once('=')?.1.trim().trim_end_matches(';').trim();
+    Some(rhs.to_owned())
+}
+
+// Forward single-source-of-truth defaults from `src/defaults.rs` to C backends.
+fn default_c_defines(names: &[&str]) -> Vec<String> {
+    println!("cargo:rerun-if-changed=src/defaults.rs");
+    let Ok(src) = std::fs::read_to_string("src/defaults.rs") else {
+        return Vec::new();
+    };
+    let mut defs = Vec::new();
+    for &name in names {
+        let Some(val) = parse_default_const(&src, name) else {
+            continue;
+        };
+        let c_val = match val.as_str() {
+            "true" => "1".to_owned(),
+            "false" => "0".to_owned(),
+            other => other.to_owned(),
+        };
+        defs.push(format!("-DPICO_DEFAULT_{name}={c_val}"));
+    }
+    defs
+}
+
 fn build_optional_c_backend(
     out: &std::path::Path,
     cc: &str,
@@ -342,6 +370,7 @@ fn build_optional_c_backend(
     cfg_name: &str,
     label: &str,
     packages: &[&str],
+    default_names: &[&str],
     missing_warning: &str,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use std::process::Command;
@@ -355,11 +384,13 @@ fn build_optional_c_backend(
         return Ok(());
     }
     let flags = String::from_utf8(flags.stdout)?;
+    let defs = default_c_defines(default_names);
     let obj = out.join(obj_name);
     if !Command::new(cc)
         .arg("-std=gnu11")
         .args(native_opt_flags())
         .args(extra_flags("PICO_NATIVE_CFLAGS"))
+        .args(&defs)
         .args(["-c", source, "-o"])
         .arg(&obj)
         .args(flags.split_whitespace().filter(|f| !f.starts_with("-l") && !f.starts_with("-L")))
@@ -385,6 +416,7 @@ fn build_qsv(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::
         "native_qsv",
         "native QSV",
         &["libavcodec", "libavutil", "libva"],
+        &["QSV_RC_MODE", "QSV_ASYNC_DEPTH"],
         "QSV DMA-BUF disabled: install libavcodec, libavutil and libva headers",
     )
 }
@@ -422,11 +454,13 @@ fn build_vpl(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error::
             .filter(|f| !f.starts_with("-l") && !f.starts_with("-L"))
             .map(str::to_owned),
     );
+    let defs = default_c_defines(&["VPL_RC_MODE"]);
     let obj = out.join("native_vpl.o");
     if !Command::new(cc)
         .arg("-std=gnu11")
         .args(native_opt_flags())
         .args(extra_flags("PICO_NATIVE_CFLAGS"))
+        .args(&defs)
         .args(["-c", "src/desktop/native_vpl.c", "-o"])
         .arg(&obj)
         .args(&cflags)
@@ -452,6 +486,11 @@ fn build_vaapi(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std::error
         "native_vaapi",
         "native VA-API",
         &["libavcodec", "libavutil", "libva"],
+        &[
+            "VAAPI_RC_MODE",
+            "VAAPI_COMPRESSION_LEVEL",
+            "VAAPI_ASYNC_DEPTH",
+        ],
         "native VA-API disabled: install libavcodec, libavutil and libva headers",
     )
 }
@@ -552,11 +591,16 @@ fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std
         }
     }
 
+    let vk_defs = default_c_defines(&[
+        "VKVIDEO_TUNE",
+        "VKVIDEO_ASYNC_DEPTH",
+        "VKVIDEO_DIRECT_COMPUTE",
+    ]);
     let obj = out.join("native_vulkan_video.o");
     let extra_c = extra_flags("PICO_NATIVE_CFLAGS");
     let opt_flags = native_opt_flags();
     let mut cmd = Command::new(cc);
-    cmd.arg("-std=gnu11").args(opt_flags).args(&extra_c)
+    cmd.arg("-std=gnu11").args(opt_flags).args(&extra_c).args(&vk_defs)
         .args(["-c", "src/desktop/native_vulkan_video.c", "-o"])
         .arg(&obj);
     if direct_spv {
@@ -574,7 +618,7 @@ fn build_vulkan_video(out: &std::path::Path, cc: &str) -> Result<(), Box<dyn std
     if direct_spv && std::path::Path::new("src/desktop/native_vk_raw.c").exists() {
         let raw_obj = out.join("native_vk_raw.o");
         let ok = Command::new(cc)
-            .arg("-std=gnu11").args(opt_flags).args(&extra_c)
+            .arg("-std=gnu11").args(opt_flags).args(&extra_c).args(&vk_defs)
             .args(["-c", "src/desktop/native_vk_raw.c", "-o"])
             .arg(&raw_obj)
             .arg(format!("-I{}", out.display()))

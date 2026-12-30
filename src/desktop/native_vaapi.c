@@ -220,26 +220,35 @@ PicoVaapi *pico_vaapi_open(const char *node, unsigned w, unsigned h, unsigned pa
     c->refs = 1;
     if (low_power && codec_id != 3 && av_opt_find(c->priv_data, "low_power", NULL, 0, 0))
         CHECK_AV(av_opt_set_int(c->priv_data, "low_power", 1, 0));
+#ifndef PICO_DEFAULT_VAAPI_RC_MODE
+#define PICO_DEFAULT_VAAPI_RC_MODE "VBR"
+#endif
+#ifndef PICO_DEFAULT_VAAPI_COMPRESSION_LEVEL
+#define PICO_DEFAULT_VAAPI_COMPRESSION_LEVEL 7
+#endif
+#ifndef PICO_DEFAULT_VAAPI_ASYNC_DEPTH
+#define PICO_DEFAULT_VAAPI_ASYNC_DEPTH 1
+#endif
     if (av_opt_find(c->priv_data, "rc_mode", NULL, 0, 0)) {
         // Capped VBR matches CBR peak bitrate on motion while avoiding ~20 Mbps
         // of CBR zero-byte padding on static/low-complexity desktop frames.
         const char *rc = getenv("PICO_VAAPI_RC_MODE");
         if (!rc || (strcmp(rc, "CBR") != 0 && strcmp(rc, "VBR") != 0)) {
-            rc = "VBR";
+            rc = PICO_DEFAULT_VAAPI_RC_MODE;
         }
         av_opt_set(c->priv_data, "rc_mode", rc, 0);
     }
     // Match oneVPL MFX_TARGETUSAGE_BEST_SPEED / QSV preset=veryfast (Intel iHD: higher = faster).
     if (c->compression_level == FF_COMPRESSION_DEFAULT) {
         const char *cl = getenv("PICO_VAAPI_COMPRESSION_LEVEL");
-        int level = cl ? atoi(cl) : 7;
+        int level = cl ? atoi(cl) : PICO_DEFAULT_VAAPI_COMPRESSION_LEVEL;
         if (level < 1) level = 1;
         if (level > 7) level = 7;
         c->compression_level = level;
     }
     if (av_opt_find(c->priv_data, "async_depth", NULL, 0, 0)) {
         const char *ad = getenv("PICO_VAAPI_ASYNC_DEPTH");
-        int depth = ad ? atoi(ad) : 1;
+        int depth = ad ? atoi(ad) : PICO_DEFAULT_VAAPI_ASYNC_DEPTH;
         if (depth < 1) depth = 1;
         if (depth > 4) depth = 4;
         av_opt_set_int(c->priv_data, "async_depth", depth, 0);

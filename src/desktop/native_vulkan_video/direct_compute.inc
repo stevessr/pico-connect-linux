@@ -890,8 +890,12 @@ PicoVkVideo *pico_vkvideo_open(const char *drm_node, unsigned w, unsigned h, uns
     }
 
 #ifdef PICO_HAS_VKVIDEO_DIRECT_SPV
+#ifndef PICO_DEFAULT_VKVIDEO_DIRECT_COMPUTE
+#define PICO_DEFAULT_VKVIDEO_DIRECT_COMPUTE 1
+#endif
     const char *dc_env = getenv("PICO_VKVIDEO_DIRECT_COMPUTE");
-    if (!dc_env || strcmp(dc_env, "0") != 0) {
+    int want_dc = dc_env ? (strcmp(dc_env, "0") != 0) : PICO_DEFAULT_VKVIDEO_DIRECT_COMPUTE;
+    if (want_dc) {
         char dc_err[256] = {0};
         if (init_direct_compute(s, kbps, dc_err) != 0) {
             // Fall back cleanly to libplacebo filtergraph on unsupported drivers.

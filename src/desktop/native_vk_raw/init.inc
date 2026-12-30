@@ -189,15 +189,19 @@ PicoVkRaw *pico_vkraw_open(const char *drm_node, unsigned w, unsigned h, unsigne
     };
     // NVIDIA's Linux Vulkan Video driver runs ~2x slower (and emits larger P-frames)
     // under ULTRA_LOW_LATENCY_KHR; LOW_LATENCY_KHR matches direct CUDA NVENC throughput
-    // while keeping zero reorder delay. Override with PICO_VKVIDEO_TUNE=ull|ll|hq|default.
-    VkVideoEncodeTuningModeKHR tuning_mode = VK_VIDEO_ENCODE_TUNING_MODE_LOW_LATENCY_KHR;
+    // while keeping zero reorder delay. Default comes from `src/defaults.rs` (`VKVIDEO_TUNE`);
+    // override at runtime with `PICO_VKVIDEO_TUNE=ull|ll|hq|default`.
+#ifndef PICO_DEFAULT_VKVIDEO_TUNE
+#define PICO_DEFAULT_VKVIDEO_TUNE "ll"
+#endif
+    const char *tune_str = PICO_DEFAULT_VKVIDEO_TUNE;
     const char *tune_env = getenv("PICO_VKVIDEO_TUNE");
-    if (tune_env) {
-        if (strcmp(tune_env, "ull") == 0) tuning_mode = VK_VIDEO_ENCODE_TUNING_MODE_ULTRA_LOW_LATENCY_KHR;
-        else if (strcmp(tune_env, "ll") == 0) tuning_mode = VK_VIDEO_ENCODE_TUNING_MODE_LOW_LATENCY_KHR;
-        else if (strcmp(tune_env, "hq") == 0) tuning_mode = VK_VIDEO_ENCODE_TUNING_MODE_HIGH_QUALITY_KHR;
-        else if (strcmp(tune_env, "default") == 0) tuning_mode = VK_VIDEO_ENCODE_TUNING_MODE_DEFAULT_KHR;
-    }
+    if (tune_env) tune_str = tune_env;
+    VkVideoEncodeTuningModeKHR tuning_mode = VK_VIDEO_ENCODE_TUNING_MODE_LOW_LATENCY_KHR;
+    if (strcmp(tune_str, "ull") == 0) tuning_mode = VK_VIDEO_ENCODE_TUNING_MODE_ULTRA_LOW_LATENCY_KHR;
+    else if (strcmp(tune_str, "ll") == 0) tuning_mode = VK_VIDEO_ENCODE_TUNING_MODE_LOW_LATENCY_KHR;
+    else if (strcmp(tune_str, "hq") == 0) tuning_mode = VK_VIDEO_ENCODE_TUNING_MODE_HIGH_QUALITY_KHR;
+    else if (strcmp(tune_str, "default") == 0) tuning_mode = VK_VIDEO_ENCODE_TUNING_MODE_DEFAULT_KHR;
     s->usage_info = (VkVideoEncodeUsageInfoKHR){
         .sType = VK_STRUCTURE_TYPE_VIDEO_ENCODE_USAGE_INFO_KHR,
         .pNext = (s->codec_id == 2) ? (void *)&s->h265_profile : (void *)&s->h264_profile,
