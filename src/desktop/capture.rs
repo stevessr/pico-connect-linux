@@ -252,6 +252,9 @@ fn direct_nvenc_args(cfg: &VideoEncoderConfig, output: &str, swap: bool) -> Vec<
     args
 }
 
+const DIRECT_SCREENCOPY_MAX_RETRIES: u32 = 3;
+const DIRECT_SCREENCOPY_RETRY_DELAY: Duration = Duration::from_millis(200);
+
 // Rotation is applied after scaling, matching wf-recorder's SHM path. Specifying
 // transpose_vaapi explicitly also prevents wf-recorder appending a CPU transpose.
 #[derive(Clone, Copy, Debug)]
@@ -557,6 +560,7 @@ pub fn spawn_desktop_video_streamer(
             .filter(|_| matches!(cfg.backend, EncoderBackend::Auto | EncoderBackend::Vaapi));
         let mut nvenc = transform.filter(|_| backend == EncoderBackend::Nvenc);
         let mut vaapi_low_power = vaapi_prefer_low_power();
+        let mut direct_retries: u32 = 0;
 
         'encoder_loop: while !*stop_rx.borrow() {
             let direct = dma.is_some() || nvenc.is_some();
@@ -756,6 +760,7 @@ pub fn spawn_desktop_video_streamer(
             let mut buf = vec![0u8; 256 * 1024];
             let mut frames_this_run: u64 = 0;
             let mut restart_for_keyframe = false;
+            let run_started = Instant::now();
 
             // A loaded CPU can pause the encoder in the middle of writing a frame. Each frame cut
             // that way doubles the wait, up to the point where the next frame arrives first.
@@ -861,7 +866,29 @@ pub fn spawn_desktop_video_streamer(
                 vaapi_low_power = false;
                 continue;
             }
-            if dma.take().is_some() || nvenc.take().is_some() {
+            if dma.is_some() || nvenc.is_some() {
+                if run_started.elapsed() >= Duration::from_secs(5) {
+                    direct_retries = 0;
+                }
+                if frames_this_run > 0 && direct_retries < DIRECT_SCREENCOPY_MAX_RETRIES {
+                    direct_retries += 1;
+                    info!(
+                        %display_id,
+                        frames_this_run,
+                        retry = direct_retries,
+                        "direct screencopy interrupted; restarting on same capture path"
+                    );
+                    let stopped = tokio::select! {
+                        res = stop_rx.changed() => res.is_err() || *stop_rx.borrow(),
+                        _ = tokio::time::sleep(DIRECT_SCREENCOPY_RETRY_DELAY) => false,
+                    };
+                    if stopped {
+                        break 'encoder_loop;
+                    }
+                    continue;
+                }
+                dma.take();
+                nvenc.take();
                 warn!(%display_id, frames_this_run, "direct screencopy stopped; trying next capture path");
                 continue;
             }
