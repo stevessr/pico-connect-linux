@@ -149,7 +149,12 @@ PicoQsv *pico_qsv_open(const char *node, unsigned w, unsigned h, unsigned pad,
     if (p010) CHECK_AV(av_opt_set(c->priv_data, "profile", "main10", 0));
     c->time_base = (AVRational){1, fps};
     c->framerate = (AVRational){fps, 1};
-    c->bit_rate = c->rc_max_rate = (int64_t)kbps * 1000;
+    const char *rc_env = getenv("PICO_QSV_RC_MODE");
+    int use_vbr = !(rc_env && strcmp(rc_env, "cbr") == 0);
+    c->bit_rate = (int64_t)kbps * 1000;
+    // FFmpeg qsvenc chooses CBR when rc_max_rate == bit_rate (padding static
+    // frames to full target bitrate); +1 kbps selects capped VBR with no padding.
+    c->rc_max_rate = use_vbr ? (c->bit_rate + 1000) : c->bit_rate;
     // Size the HEVC HRD buffer for dense desktop IDRs so oneVPL CBR does not
     // overflow mid-stream and reject pictures with Invalid FrameType:0.
     int64_t vbv = FFMAX(1000000LL, c->bit_rate * 2 / fps);
@@ -165,7 +170,7 @@ PicoQsv *pico_qsv_open(const char *node, unsigned w, unsigned h, unsigned pad,
     if (hevc && av_opt_find(c->priv_data, "gpb", NULL, 0, 0))
         CHECK_AV(av_opt_set_int(c->priv_data, "gpb", 0, 0));
     if (low_power) CHECK_AV(av_opt_set_int(c->priv_data, "low_power", 1, 0));
-    if (!hevc && low_power && av_opt_find(c->priv_data, "low_delay_brc", NULL, 0, 0))
+    if (!hevc && low_power && !use_vbr && av_opt_find(c->priv_data, "low_delay_brc", NULL, 0, 0))
         CHECK_AV(av_opt_set_int(c->priv_data, "low_delay_brc", 1, 0));
     if (hevc && tile_cols > 1 && (w + pad) >= (unsigned)tile_cols * 256u
         && av_opt_find(c->priv_data, "tile_cols", NULL, 0, 0))

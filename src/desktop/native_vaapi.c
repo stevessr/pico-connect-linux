@@ -220,8 +220,15 @@ PicoVaapi *pico_vaapi_open(const char *node, unsigned w, unsigned h, unsigned pa
     c->refs = 1;
     if (low_power && codec_id != 3 && av_opt_find(c->priv_data, "low_power", NULL, 0, 0))
         CHECK_AV(av_opt_set_int(c->priv_data, "low_power", 1, 0));
-    if (av_opt_find(c->priv_data, "rc_mode", NULL, 0, 0))
-        av_opt_set(c->priv_data, "rc_mode", "CBR", 0);
+    if (av_opt_find(c->priv_data, "rc_mode", NULL, 0, 0)) {
+        // Capped VBR matches CBR peak bitrate on motion while avoiding ~20 Mbps
+        // of CBR zero-byte padding on static/low-complexity desktop frames.
+        const char *rc = getenv("PICO_VAAPI_RC_MODE");
+        if (!rc || (strcmp(rc, "CBR") != 0 && strcmp(rc, "VBR") != 0)) {
+            rc = "VBR";
+        }
+        av_opt_set(c->priv_data, "rc_mode", rc, 0);
+    }
     // Match oneVPL MFX_TARGETUSAGE_BEST_SPEED / QSV preset=veryfast (Intel iHD: higher = faster).
     if (c->compression_level == FF_COMPRESSION_DEFAULT) {
         const char *cl = getenv("PICO_VAAPI_COMPRESSION_LEVEL");

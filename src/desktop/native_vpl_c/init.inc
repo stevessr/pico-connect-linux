@@ -128,11 +128,15 @@ PicoVpl *pico_vpl_open(const char *node, unsigned w, unsigned h, unsigned pad,
         s->co2.LookAheadDepth = 0;
         s->exts[num_ext++] = &s->co2.Header;
     }
+    const char *rc_env = getenv("PICO_VPL_RC_MODE");
+    int use_vbr = !(rc_env && strcmp(rc_env, "cbr") == 0);
     s->co3.Header.BufferId = MFX_EXTBUFF_CODING_OPTION3;
     s->co3.Header.BufferSz = sizeof(s->co3);
     s->co3.ScenarioInfo = MFX_SCENARIO_GAME_STREAMING;
     if (codec_id == 2) s->co3.GPB = MFX_CODINGOPTION_OFF;
-    if ((codec_id == 1 || codec_id == 2) && low_power) s->co3.LowDelayBRC = MFX_CODINGOPTION_ON;
+    // Intel VBR with LowDelayBRC=ON drops throughput ~40%; OFF keeps full speed
+    // while eliminating ~18-20 Mbps of CBR zero-byte padding on static/simple frames.
+    if ((codec_id == 1 || codec_id == 2) && low_power && !use_vbr) s->co3.LowDelayBRC = MFX_CODINGOPTION_ON;
     s->co3.EnableQPOffset = MFX_CODINGOPTION_OFF;
     s->exts[num_ext++] = &s->co3.Header;
 
@@ -160,7 +164,7 @@ PicoVpl *pico_vpl_open(const char *node, unsigned w, unsigned h, unsigned pad,
     else s->param.mfx.CodecProfile = MFX_PROFILE_AV1_MAIN;
 
     s->param.mfx.TargetUsage = MFX_TARGETUSAGE_BEST_SPEED;
-    s->param.mfx.RateControlMethod = MFX_RATECONTROL_CBR;
+    s->param.mfx.RateControlMethod = use_vbr ? MFX_RATECONTROL_VBR : MFX_RATECONTROL_CBR;
     s->param.mfx.GopPicSize = (mfxU16)(fps * 2);
     s->param.mfx.GopRefDist = 1;
     s->param.mfx.NumRefFrame = 1;
