@@ -6,6 +6,9 @@
 #     lib/pico-connect-linux/  driver_pico_linux.so, libpico_vulkan_layer.so (found via ../lib)
 #     lib/udev/rules.d/    70-pico-connect-linux.rules
 #     lib/modules-load.d/  pico-connect-linux.conf (uinput)
+#     lib/modprobe.d/      pico-connect-linux.conf (vkms create_default_dev=0)
+#     lib/systemd/system/  pico-vkms.service
+#     share/polkit-1/actions/ io.github.xkeyc.pico-connect-linux.vkms.policy
 #     lib/firewalld/services/pico-connect-linux.xml
 #     share/applications/  pico-connect-gui.desktop
 #     share/doc/pico-connect-linux/, share/licenses/pico-connect-linux/
@@ -41,6 +44,9 @@ install -Dm755 target/release/pico-kms-fd "$STAGE/lib/pico-connect-linux/pico-km
 strip --strip-unneeded "$STAGE/lib/pico-connect-linux/pico-kms-fd"
 install -Dm644 packaging/linux/70-pico-connect-linux.rules "$STAGE/lib/udev/rules.d/70-pico-connect-linux.rules"
 install -Dm644 packaging/linux/modules-load.conf "$STAGE/lib/modules-load.d/pico-connect-linux.conf"
+install -Dm644 packaging/linux/modprobe-vkms.conf "$STAGE/lib/modprobe.d/pico-connect-linux.conf"
+install -Dm644 packaging/linux/pico-vkms.service "$STAGE/lib/systemd/system/pico-vkms.service"
+install -Dm644 packaging/linux/io.github.xkeyc.pico-connect-linux.vkms.policy "$STAGE/share/polkit-1/actions/io.github.xkeyc.pico-connect-linux.vkms.policy"
 install -Dm644 packaging/linux/firewalld.xml "$STAGE/lib/firewalld/services/pico-connect-linux.xml"
 install -Dm644 packaging/linux/pico-connect-gui.desktop "$STAGE/share/applications/pico-connect-gui.desktop"
 install -Dm644 -t "$STAGE/share/doc/pico-connect-linux" README.md README_ZH.md

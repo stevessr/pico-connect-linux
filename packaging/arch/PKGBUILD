@@ -35,6 +35,9 @@ package() {
   install -Dm755 -t "${pkgdir}/usr/lib/pico-connect-linux" lib/pico-connect-linux/pico-kms-fd
   install -Dm644 -t "${pkgdir}/usr/lib/udev/rules.d" lib/udev/rules.d/*.rules
   install -Dm644 -t "${pkgdir}/usr/lib/modules-load.d" lib/modules-load.d/*.conf
+  install -Dm644 -t "${pkgdir}/usr/lib/modprobe.d" lib/modprobe.d/*.conf
+  install -Dm644 -t "${pkgdir}/usr/lib/systemd/system" lib/systemd/system/*.service
+  install -Dm644 -t "${pkgdir}/usr/share/polkit-1/actions" share/polkit-1/actions/*.policy
   install -Dm644 -t "${pkgdir}/usr/lib/firewalld/services" lib/firewalld/services/*.xml
   install -Dm644 -t "${pkgdir}/usr/share/applications" share/applications/*.desktop
   install -Dm644 -t "${pkgdir}/usr/share/doc/${pkgname}" share/doc/pico-connect-linux/*

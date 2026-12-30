@@ -46,6 +46,12 @@ contents:
     dst: /usr/lib/udev/rules.d/70-pico-connect-linux.rules
   - src: ${STAGE}/lib/modules-load.d/pico-connect-linux.conf
     dst: /usr/lib/modules-load.d/pico-connect-linux.conf
+  - src: ${STAGE}/lib/modprobe.d/pico-connect-linux.conf
+    dst: /usr/lib/modprobe.d/pico-connect-linux.conf
+  - src: ${STAGE}/lib/systemd/system/pico-vkms.service
+    dst: /usr/lib/systemd/system/pico-vkms.service
+  - src: ${STAGE}/share/polkit-1/actions/io.github.xkeyc.pico-connect-linux.vkms.policy
+    dst: /usr/share/polkit-1/actions/io.github.xkeyc.pico-connect-linux.vkms.policy
   - src: ${STAGE}/lib/firewalld/services/pico-connect-linux.xml
     dst: /usr/lib/firewalld/services/pico-connect-linux.xml
   - src: ${STAGE}/share/applications/pico-connect-gui.desktop

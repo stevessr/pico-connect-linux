@@ -23,14 +23,20 @@ files=(
 system_files=(
   "lib/udev/rules.d/70-pico-connect-linux.rules:/etc/udev/rules.d/70-pico-connect-linux.rules"
   "lib/modules-load.d/pico-connect-linux.conf:/etc/modules-load.d/pico-connect-linux.conf"
+  "lib/modprobe.d/pico-connect-linux.conf:/etc/modprobe.d/pico-connect-linux.conf"
   "lib/firewalld/services/pico-connect-linux.xml:/etc/firewalld/services/pico-connect-linux.xml"
+  "share/polkit-1/actions/io.github.xkeyc.pico-connect-linux.vkms.policy:/usr/share/polkit-1/actions/io.github.xkeyc.pico-connect-linux.vkms.policy"
 )
+systemd_unit="/etc/systemd/system/pico-vkms.service"
 
 if [ "$uninstall" = 1 ]; then
   for f in "${files[@]}"; do rm -fv "$PREFIX/$f"; done
   rmdir "$PREFIX/lib/pico-connect-linux" 2>/dev/null || true
   if [ "$(id -u)" = 0 ]; then
+    command -v systemctl >/dev/null 2>&1 && systemctl disable --now pico-vkms.service >/dev/null 2>&1 || true
+    rm -fv "$systemd_unit"
     for pair in "${system_files[@]}"; do rm -fv "${pair#*:}"; done
+    command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload >/dev/null 2>&1 || true
   fi
   exit 0
 fi
@@ -43,10 +49,18 @@ echo "Installed into $PREFIX"
 
 if [ "$(id -u)" = 0 ]; then
   for pair in "${system_files[@]}"; do install -Dm644 "$HERE/${pair%%:*}" "${pair#*:}"; done
+  if [ -f "$HERE/lib/systemd/system/pico-vkms.service" ]; then
+    install -d /etc/systemd/system
+    sed "s|/usr/bin/pico-connect-linux|$PREFIX/bin/pico-connect-linux|g" \
+      "$HERE/lib/systemd/system/pico-vkms.service" > "$systemd_unit"
+    chmod 644 "$systemd_unit"
+  fi
   modprobe uinput 2>/dev/null || true
   udevadm control --reload-rules 2>/dev/null && udevadm trigger 2>/dev/null || true
+  command -v systemctl >/dev/null 2>&1 && systemctl daemon-reload >/dev/null 2>&1 || true
+  command -v systemctl >/dev/null 2>&1 && systemctl enable --now pico-vkms.service >/dev/null 2>&1 || true
   command -v firewall-cmd >/dev/null && firewall-cmd --reload >/dev/null 2>&1 || true
-  echo "udev rules, uinput autoload and the firewalld service 'pico-connect-linux' installed."
+  echo "udev rules, uinput autoload, VKMS service, Polkit policy and the firewalld service 'pico-connect-linux' installed."
   echo "Open the firewall with: firewall-cmd --permanent --add-service=pico-connect-linux && firewall-cmd --reload"
 else
   echo "Per-user install: for USB/DP-VR and desktop input, also run as root:"

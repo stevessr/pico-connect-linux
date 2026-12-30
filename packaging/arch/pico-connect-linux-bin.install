@@ -2,5 +2,9 @@ post_install() {
   modprobe uinput >/dev/null 2>&1 || true
   udevadm control --reload-rules >/dev/null 2>&1 || true
   udevadm trigger --subsystem-match=usb --subsystem-match=misc >/dev/null 2>&1 || true
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable --now pico-vkms.service >/dev/null 2>&1 || true
+  fi
 }
 post_upgrade() { post_install; }

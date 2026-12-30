@@ -2,6 +2,7 @@ use super::*;
 
 mod niri;
 mod portal;
+pub(in crate::desktop::virtual_display) mod vkms;
 mod wayfire;
 
 impl VirtualDisplayManager {
@@ -43,9 +44,9 @@ impl VirtualDisplayManager {
         let is_non_root = unsafe { libc::geteuid() } != 0;
         is_non_root
             && crate::desktop::niri::find_available_virtual_output(managed_outputs).is_none()
-            && (!std::path::Path::new("/sys/module/vkms").exists()
-                || !std::path::Path::new("/sys/kernel/config/vkms/pico").exists()
-                || Self::next_disconnected_vkms_connector_needs_privilege())
+            && (!std::path::Path::new(vkms::VKMS_MODULE_DIR).exists()
+                || !std::path::Path::new(vkms::VKMS_PICO_DIR).exists()
+                || vkms::next_disconnected_connector_needs_privilege())
     }
 
     /// Create a virtual monitor.

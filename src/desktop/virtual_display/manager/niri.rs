@@ -1,110 +1,36 @@
 use super::super::*;
 
 impl VirtualDisplayManager {
-    pub(in crate::desktop::virtual_display) fn vkms_setup_script(connector_count: usize) -> String {
-        let max_idx = connector_count.clamp(1, 31) - 1;
-        format!(
-            r#"
-set -e
-if [ ! -d /sys/module/vkms ]; then
-  modprobe vkms create_default_dev=0 2>/dev/null || modprobe vkms
-  i=0
-  while [ ! -d /sys/kernel/config/vkms ] && [ "$i" -lt 20 ]; do
-    sleep 0.05
-    i=$((i + 1))
-  done
-fi
-if [ -d /sys/kernel/config/vkms ] && [ ! -d /sys/kernel/config/vkms/pico ]; then
-  DEV=/sys/kernel/config/vkms/pico
-  mkdir -p "$DEV"
-  activated=0
-  i=0
-  while [ "$i" -le {max_idx} ]; do
-    n=$((i + 1))
-    st=2
-    if [ "$activated" -eq 0 ]; then
-      occupied=0
-      for p in /sys/class/drm/card*-Virtual-"$n"/status; do
-        if [ -e "$p" ]; then occupied=1; break; fi
-      done
-      if [ "$occupied" -eq 0 ]; then
-        st=1
-        activated=1
-      fi
-    fi
-    mkdir -p "$DEV/crtcs/crtc$i"
-    mkdir -p "$DEV/planes/primary$i"
-    echo 1 > "$DEV/planes/primary$i/type"
-    ln -s "$DEV/crtcs/crtc$i" "$DEV/planes/primary$i/possible_crtcs/crtc$i"
-    mkdir -p "$DEV/planes/cursor$i"
-    echo 2 > "$DEV/planes/cursor$i/type"
-    ln -s "$DEV/crtcs/crtc$i" "$DEV/planes/cursor$i/possible_crtcs/crtc$i"
-    mkdir -p "$DEV/encoders/enc$i"
-    ln -s "$DEV/crtcs/crtc$i" "$DEV/encoders/enc$i/possible_crtcs/crtc$i"
-    mkdir -p "$DEV/connectors/conn$i"
-    echo "$st" > "$DEV/connectors/conn$i/status"
-    ln -s "$DEV/encoders/enc$i" "$DEV/connectors/conn$i/possible_encoders/enc$i"
-    i=$((i + 1))
-  done
-  if [ -n "${{PKEXEC_UID:-}}" ]; then
-    chown "$PKEXEC_UID" "$DEV"/connectors/conn*/status 2>/dev/null || true
-  fi
-  echo 1 > "$DEV/enabled"
-fi
-"#
+    pub fn vkms_init(
+        connector_count: usize,
+        connect_first: bool,
+        owner_uid: Option<u32>,
+        group_name: Option<&str>,
+        if_supported: bool,
+    ) -> Result<()> {
+        super::vkms::vkms_init(
+            connector_count,
+            connect_first,
+            owner_uid,
+            group_name,
+            if_supported,
         )
     }
 
-    pub(in crate::desktop::virtual_display) fn next_disconnected_vkms_connector(
-        connectors_dir: &std::path::Path,
-    ) -> Option<std::path::PathBuf> {
-        let mut candidates: Vec<(usize, std::path::PathBuf)> = std::fs::read_dir(connectors_dir)
-            .ok()?
-            .flatten()
-            .filter_map(|entry| {
-                let name = entry.file_name();
-                let name = name.to_str()?;
-                let idx = name.strip_prefix("conn")?.parse::<usize>().ok()?;
-                Some((idx, entry.path().join("status")))
-            })
-            .collect();
-        candidates.sort_by_key(|(idx, _)| *idx);
-        candidates.into_iter().find_map(|(_, status_path)| {
-            let status = std::fs::read_to_string(&status_path).ok()?;
-            (status.trim() == "2").then_some(status_path)
-        })
+    pub fn vkms_set_connector(
+        idx: usize,
+        connected: bool,
+        owner_uid: Option<u32>,
+    ) -> Result<()> {
+        super::vkms::vkms_set_connector(idx, connected, owner_uid)
     }
 
-    pub(super) fn next_disconnected_vkms_connector_needs_privilege() -> bool {
-        let Some(path) = Self::next_disconnected_vkms_connector(std::path::Path::new(
-            "/sys/kernel/config/vkms/pico/connectors",
-        )) else {
-            return false;
-        };
-        let Ok(cstr) = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()) else {
-            return true;
-        };
-        unsafe { libc::access(cstr.as_ptr(), libc::W_OK) != 0 }
+    pub fn vkms_disconnect_all() -> Result<usize> {
+        super::vkms::vkms_disconnect_all()
     }
 
-    fn activate_next_vkms_connector_blocking() -> Result<bool> {
-        let Some(path) = Self::next_disconnected_vkms_connector(std::path::Path::new(
-            "/sys/kernel/config/vkms/pico/connectors",
-        )) else {
-            return Ok(false);
-        };
-        if std::fs::write(&path, "1\n").is_ok() {
-            return Ok(true);
-        }
-        let is_root = unsafe { libc::geteuid() } == 0;
-        let script = format!("echo 1 > '{}'", path.display());
-        let status = if is_root {
-            Command::new("sh").args(["-c", &script]).status()
-        } else {
-            Command::new("pkexec").args(["sh", "-c", &script]).status()
-        }
-        .context("activating VKMS virtual display connector")?;
-        Ok(status.success())
+    pub fn vkms_teardown() -> Result<()> {
+        super::vkms::vkms_teardown()
     }
 
     fn wait_for_virtual_output(exclude: &[String], before_virtuals: &[String]) -> Option<String> {
@@ -143,27 +69,51 @@ fi
             .map(|(n, _)| n)
             .collect();
 
-        let need_vkms_setup = !std::path::Path::new("/sys/module/vkms").exists()
-            || !std::path::Path::new("/sys/kernel/config/vkms/pico").exists();
+        let count = connector_count.max(super::vkms::DEFAULT_VKMS_CONNECTORS).clamp(1, 31);
+        let euid = unsafe { libc::geteuid() };
+        let need_vkms_setup = !std::path::Path::new(super::vkms::VKMS_MODULE_DIR).exists()
+            || !std::path::Path::new(super::vkms::VKMS_PICO_DIR).exists();
         if need_vkms_setup {
-            let script = Self::vkms_setup_script(connector_count);
-            let is_root = unsafe { libc::geteuid() } == 0;
-            let status = if is_root {
-                Command::new("sh").args(["-c", &script]).status()
+            let res = if euid == 0 {
+                super::vkms::vkms_init(count, true, None, None, false)
             } else {
-                Command::new("pkexec").args(["sh", "-c", &script]).status()
+                super::vkms::run_privileged_cli(&[
+                    "virtual-display".into(),
+                    "vkms-init".into(),
+                    "--connectors".into(),
+                    count.to_string(),
+                    "--connect-first".into(),
+                    "--uid".into(),
+                    euid.to_string(),
+                ])
             };
-            if let Ok(st) = status
-                && st.success()
-                && let Some(chosen) = Self::wait_for_virtual_output(exclude, &before_virtuals)
-            {
+            res?;
+            if let Some(chosen) = Self::wait_for_virtual_output(exclude, &before_virtuals) {
                 return Ok(chosen);
             }
-        } else if std::path::Path::new("/sys/kernel/config/vkms/pico/connectors").exists()
-            && Self::activate_next_vkms_connector_blocking()?
-            && let Some(chosen) = Self::wait_for_virtual_output(exclude, &before_virtuals)
+        } else if std::path::Path::new(super::vkms::VKMS_CONNECTORS_DIR).exists()
+            && let Some((idx, status_path)) =
+                super::vkms::next_disconnected_connector(std::path::Path::new(
+                    super::vkms::VKMS_CONNECTORS_DIR,
+                ))
         {
-            return Ok(chosen);
+            if std::fs::write(&status_path, "1\n").is_err() {
+                if euid == 0 {
+                    super::vkms::vkms_set_connector(idx, true, None)?;
+                } else {
+                    super::vkms::run_privileged_cli(&[
+                        "virtual-display".into(),
+                        "vkms-set".into(),
+                        idx.to_string(),
+                        "on".into(),
+                        "--uid".into(),
+                        euid.to_string(),
+                    ])?;
+                }
+            }
+            if let Some(chosen) = Self::wait_for_virtual_output(exclude, &before_virtuals) {
+                return Ok(chosen);
+            }
         }
         crate::desktop::niri::find_available_virtual_output(exclude).ok_or_else(|| {
             anyhow::anyhow!(
@@ -318,9 +268,12 @@ fi
     }
 
     /// Delete a specific niri `Virtual-*` output (disconnecting its VKMS ConfigFS connector),
-    /// or delete all virtual displays when `target` is `None`/empty (tearing down `/sys/kernel/config/vkms/pico`
-    /// and unloading `vkms` if unused).
-    pub fn delete_niri_virtual_displays(target: Option<&str>) -> Result<Vec<String>> {
+    /// or disconnect all virtual displays when `target` is `None`/empty.
+    ///
+    /// By default this leaves `/sys/kernel/config/vkms/pico` alive to avoid DRM hot-remove
+    /// crashes in compositors such as niri; pass `unload = true` to tear down ConfigFS and
+    /// unload the `vkms` kernel module.
+    pub fn delete_niri_virtual_displays(target: Option<&str>, unload: bool) -> Result<Vec<String>> {
         anyhow::ensure!(
             crate::desktop::niri::active(),
             "CLI virtual display deletion is only supported under niri"
@@ -351,35 +304,30 @@ fi
             }
         }
 
-        let is_root = unsafe { libc::geteuid() } == 0;
-        let run_priv = |script: &str| -> Result<()> {
-            let status = if is_root {
-                Command::new("sh").args(["-c", script]).status()
-            } else {
-                Command::new("pkexec").args(["sh", "-c", script]).status()
-            }
-            .context("running privileged vkms cleanup")?;
-            anyhow::ensure!(status.success(), "vkms cleanup failed (exit {status})");
-            Ok(())
-        };
+        let euid = unsafe { libc::geteuid() };
 
         if requested.is_none() {
-            let has_configfs = std::path::Path::new("/sys/kernel/config/vkms/pico").exists();
-            let has_vkms = std::path::Path::new("/sys/module/vkms").exists();
-            if has_configfs || has_vkms {
-                let script = r#"
-set -e
-for DEV in /sys/kernel/config/vkms/*; do
-  [ -d "$DEV" ] || continue
-  if [ -e "$DEV/enabled" ]; then
-    echo 0 > "$DEV/enabled" 2>/dev/null || true
-  fi
-  rm -f "$DEV"/planes/*/possible_crtcs/* "$DEV"/encoders/*/possible_crtcs/* "$DEV"/connectors/*/possible_encoders/* 2>/dev/null || true
-  rmdir "$DEV"/connectors/* "$DEV"/encoders/* "$DEV"/planes/* "$DEV"/crtcs/* "$DEV" 2>/dev/null || true
-done
-modprobe -r vkms 2>/dev/null || true
-"#;
-                run_priv(script)?;
+            if unload {
+                let has_configfs = std::path::Path::new(super::vkms::VKMS_PICO_DIR).exists();
+                let has_vkms = std::path::Path::new(super::vkms::VKMS_MODULE_DIR).exists();
+                if has_configfs || has_vkms {
+                    if euid == 0 {
+                        super::vkms::vkms_teardown()?;
+                    } else {
+                        super::vkms::run_privileged_cli(&[
+                            "virtual-display".into(),
+                            "vkms-teardown".into(),
+                        ])?;
+                    }
+                }
+            } else if std::path::Path::new(super::vkms::VKMS_CONNECTORS_DIR).exists()
+                && super::vkms::vkms_disconnect_all().is_err()
+                && euid != 0
+            {
+                super::vkms::run_privileged_cli(&[
+                    "virtual-display".into(),
+                    "vkms-disconnect-all".into(),
+                ])?;
             }
             return Ok(targets_to_delete);
         }
@@ -421,16 +369,28 @@ modprobe -r vkms 2>/dev/null || true
         }
 
         if let Some(idx) = conn_idx {
-            let conn_status = format!("/sys/kernel/config/vkms/pico/connectors/conn{idx}/status");
-            if std::path::Path::new(&conn_status).exists() {
-                let script = format!("echo 2 > '{conn_status}'");
-                run_priv(&script)?;
+            let conn_status = std::path::Path::new(super::vkms::VKMS_CONNECTORS_DIR)
+                .join(format!("conn{idx}"))
+                .join("status");
+            if conn_status.exists() {
+                if std::fs::write(&conn_status, "2\n").is_err() {
+                    if euid == 0 {
+                        super::vkms::vkms_set_connector(idx, false, None)?;
+                    } else {
+                        super::vkms::run_privileged_cli(&[
+                            "virtual-display".into(),
+                            "vkms-set".into(),
+                            idx.to_string(),
+                            "off".into(),
+                        ])?;
+                    }
+                }
                 return Ok(targets_to_delete);
             }
         }
 
         anyhow::bail!(
-            "{target_name} belongs to the default vkms device and cannot be removed individually; use `virtual-display disable {target_name}` or `virtual-display delete` to remove all"
+            "{target_name} belongs to the default vkms device and cannot be removed individually; use `virtual-display disable {target_name}` or `virtual-display delete --unload` to remove all"
         );
     }
 

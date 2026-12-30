@@ -154,11 +154,15 @@ pub(super) fn build_command(locale: Locale) -> clap::Command {
                     })
             })
             .mut_subcommand("delete", |s| {
-                s.about("删除指定虚拟显示器（例如 Virtual-3）；省略则删除全部")
+                s.about("删除指定虚拟显示器（例如 Virtual-3）；省略则断开全部连接器")
                     .help_template("{about-with-newline}\n用法: {usage}\n\n{all-args}{after-help}")
                     .mut_arg("output", |a| {
-                        a.help("可选输出名称（例如 Virtual-3 或 3）；省略则删除全部")
+                        a.help("可选输出名称（例如 Virtual-3 或 3）；省略则断开全部")
                             .help_heading("参数")
+                    })
+                    .mut_arg("unload", |a| {
+                        a.help("同时销毁 /sys/kernel/config/vkms 并卸载 vkms 模块（可能触发部分合成器的 DRM 热移除崩溃）")
+                            .help_heading("选项")
                     })
             })
     });

@@ -174,8 +174,9 @@ async fn handle_virtual_display(
                 }
             }
         }
-        VirtualDisplayCmd::Delete { output } => {
-            let removed = VirtualDisplayManager::delete_niri_virtual_displays(output.as_deref())?;
+        VirtualDisplayCmd::Delete { output, unload } => {
+            let removed =
+                VirtualDisplayManager::delete_niri_virtual_displays(output.as_deref(), *unload)?;
             if removed.is_empty() {
                 println!(
                     "{}",
@@ -190,6 +191,30 @@ async fn handle_virtual_display(
                     Locale::ZhCn => println!("已删除虚拟显示器: {}", removed.join(", ")),
                 }
             }
+        }
+        VirtualDisplayCmd::VkmsInit {
+            connectors,
+            connect_first,
+            uid,
+            group,
+            if_supported,
+        } => {
+            VirtualDisplayManager::vkms_init(
+                *connectors,
+                *connect_first,
+                *uid,
+                group.as_deref(),
+                *if_supported,
+            )?;
+        }
+        VirtualDisplayCmd::VkmsSet { index, state, uid } => {
+            VirtualDisplayManager::vkms_set_connector(*index, state == "on", *uid)?;
+        }
+        VirtualDisplayCmd::VkmsDisconnectAll => {
+            VirtualDisplayManager::vkms_disconnect_all()?;
+        }
+        VirtualDisplayCmd::VkmsTeardown => {
+            VirtualDisplayManager::vkms_teardown()?;
         }
     }
     Ok(())

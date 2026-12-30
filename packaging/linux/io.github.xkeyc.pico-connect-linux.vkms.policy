@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>pico-connect-linux</vendor>
+  <vendor_url>https://github.com/xkeyC/pico-connect-linux</vendor_url>
+
+  <action id="io.github.xkeyc.pico-connect-linux.vkms">
+    <description>Manage VKMS virtual display connectors for PICO Connect</description>
+    <description xml:lang="zh_CN">管理 PICO Connect 的 VKMS 虚拟显示器连接器</description>
+    <message>Authentication is required to configure VKMS virtual displays</message>
+    <message xml:lang="zh_CN">配置 VKMS 虚拟显示器需要管理员授权</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/pico-connect-linux</annotate>
+  </action>
+
+  <action id="io.github.xkeyc.pico-connect-linux.vkms-local">
+    <description>Manage VKMS virtual display connectors for PICO Connect</description>
+    <description xml:lang="zh_CN">管理 PICO Connect 的 VKMS 虚拟显示器连接器</description>
+    <message>Authentication is required to configure VKMS virtual displays</message>
+    <message xml:lang="zh_CN">配置 VKMS 虚拟显示器需要管理员授权</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/local/bin/pico-connect-linux</annotate>
+  </action>
+</policyconfig>

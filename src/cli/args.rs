@@ -514,11 +514,43 @@ pub(super) enum VirtualDisplayCmd {
         #[arg(value_name = "OUTPUT")]
         output: Option<String>,
     },
-    /// Delete a virtual display (e.g. Virtual-3), or remove all virtual displays if omitted
+    /// Delete a virtual display (e.g. Virtual-3), or disconnect all virtual displays if omitted
     #[command(alias = "rm")]
     Delete {
-        /// Optional output name (e.g. Virtual-3 or 3); omit to delete all
+        /// Optional output name (e.g. Virtual-3 or 3); omit to disconnect all
         #[arg(value_name = "OUTPUT")]
         output: Option<String>,
+        /// Also tear down /sys/kernel/config/vkms and unload vkms (may crash compositors sensitive to DRM hot-remove)
+        #[arg(long)]
+        unload: bool,
     },
+    /// Internal: initialize /sys/kernel/config/vkms/pico without invoking a shell
+    #[command(hide = true)]
+    VkmsInit {
+        #[arg(long, default_value_t = 8)]
+        connectors: usize,
+        #[arg(long)]
+        connect_first: bool,
+        #[arg(long)]
+        uid: Option<u32>,
+        #[arg(long)]
+        group: Option<String>,
+        #[arg(long)]
+        if_supported: bool,
+    },
+    /// Internal: set a single VKMS connector status ("on" or "off")
+    #[command(hide = true)]
+    VkmsSet {
+        index: usize,
+        #[arg(value_parser = ["on", "off"])]
+        state: String,
+        #[arg(long)]
+        uid: Option<u32>,
+    },
+    /// Internal: disconnect all VKMS connectors without removing /sys/kernel/config/vkms/pico
+    #[command(hide = true)]
+    VkmsDisconnectAll,
+    /// Internal: tear down /sys/kernel/config/vkms and unload vkms
+    #[command(hide = true)]
+    VkmsTeardown,
 }

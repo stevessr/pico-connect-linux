@@ -13,7 +13,6 @@ use ashpd::zbus;
 use super::wayfire::{self, HeadlessOutput, OutputRegistry};
 use std::os::fd::OwnedFd;
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};

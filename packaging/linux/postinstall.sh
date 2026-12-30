@@ -8,4 +8,8 @@ fi
 if command -v firewall-cmd >/dev/null 2>&1; then
   firewall-cmd --reload >/dev/null 2>&1 || true
 fi
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  systemctl enable --now pico-vkms.service >/dev/null 2>&1 || true
+fi
 exit 0

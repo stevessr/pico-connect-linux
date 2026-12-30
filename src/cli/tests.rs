@@ -54,7 +54,27 @@ fn cli_virtual_display_args_and_default_limit() {
     assert!(matches!(
         del_all.command,
         Some(Commands::VirtualDisplay {
-            action: VirtualDisplayCmd::Delete { output: None }
+            action: VirtualDisplayCmd::Delete {
+                output: None,
+                unload: false,
+            }
+        })
+    ));
+
+    let del_unload = Args::try_parse_from([
+        "pico-connect-linux",
+        "virtual-display",
+        "delete",
+        "--unload",
+    ])
+    .unwrap();
+    assert!(matches!(
+        del_unload.command,
+        Some(Commands::VirtualDisplay {
+            action: VirtualDisplayCmd::Delete {
+                output: None,
+                unload: true,
+            }
         })
     ));
 
@@ -62,8 +82,56 @@ fn cli_virtual_display_args_and_default_limit() {
         Args::try_parse_from(["pico-connect-linux", "vd", "rm", "Virtual-2"]).unwrap();
     match del_one.command {
         Some(Commands::VirtualDisplay {
-            action: VirtualDisplayCmd::Delete { output },
-        }) => assert_eq!(output.as_deref(), Some("Virtual-2")),
+            action: VirtualDisplayCmd::Delete { output, unload },
+        }) => {
+            assert_eq!(output.as_deref(), Some("Virtual-2"));
+            assert!(!unload);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let vkms_init = Args::try_parse_from([
+        "pico-connect-linux",
+        "virtual-display",
+        "vkms-init",
+        "--connectors",
+        "8",
+        "--group",
+        "video",
+        "--if-supported",
+    ])
+    .unwrap();
+    match vkms_init.command {
+        Some(Commands::VirtualDisplay {
+            action:
+                VirtualDisplayCmd::VkmsInit {
+                    connectors,
+                    connect_first,
+                    uid,
+                    group,
+                    if_supported,
+                },
+        }) => {
+            assert_eq!(connectors, 8);
+            assert!(!connect_first);
+            assert_eq!(uid, None);
+            assert_eq!(group.as_deref(), Some("video"));
+            assert!(if_supported);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let vkms_set =
+        Args::try_parse_from(["pico-connect-linux", "virtual-display", "vkms-set", "1", "on"])
+            .unwrap();
+    match vkms_set.command {
+        Some(Commands::VirtualDisplay {
+            action: VirtualDisplayCmd::VkmsSet { index, state, uid },
+        }) => {
+            assert_eq!(index, 1);
+            assert_eq!(state, "on");
+            assert_eq!(uid, None);
+        }
         other => panic!("unexpected command: {other:?}"),
     }
 

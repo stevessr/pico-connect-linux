@@ -1,0 +1,12 @@
+[Unit]
+Description=Prepare disconnected VKMS virtual display connectors for PICO Connect
+After=sys-kernel-config.mount local-fs.target
+ConditionPathExists=/sys/kernel/config
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/pico-connect-linux virtual-display vkms-init --connectors 8 --group video --if-supported
+
+[Install]
+WantedBy=multi-user.target
