@@ -324,8 +324,14 @@ static int open_codec(PicoVkVideo *s, AVBufferRef *hw_frames, int w, int h, int 
     c->gop_size = s->fps * 2;
     c->max_b_frames = 0;
     c->refs = 1;
-    if (av_opt_find(c->priv_data, "tune", NULL, 0, 0))
-        av_opt_set(c->priv_data, "tune", "ull", 0);
+    if (av_opt_find(c->priv_data, "tune", NULL, 0, 0)) {
+        const char *tune = getenv("PICO_VKVIDEO_TUNE");
+        if (!tune || (strcmp(tune, "ull") != 0 && strcmp(tune, "ll") != 0 &&
+                      strcmp(tune, "hq") != 0 && strcmp(tune, "default") != 0)) {
+            tune = "ll";
+        }
+        av_opt_set(c->priv_data, "tune", tune, 0);
+    }
     if (av_opt_find(c->priv_data, "rc_mode", NULL, 0, 0))
         av_opt_set(c->priv_data, "rc_mode", "cbr", 0);
     if (av_opt_find(c->priv_data, "async_depth", NULL, 0, 0)) {
