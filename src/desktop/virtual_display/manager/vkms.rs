@@ -12,7 +12,136 @@ pub(super) const VKMS_MODULE_DIR: &str = "/sys/module/vkms";
 pub(super) const VKMS_CONFIGFS_ROOT: &str = "/sys/kernel/config/vkms";
 pub(super) const VKMS_PICO_DIR: &str = "/sys/kernel/config/vkms/pico";
 pub(super) const VKMS_CONNECTORS_DIR: &str = "/sys/kernel/config/vkms/pico/connectors";
+pub(super) const DRM_CLASS_DIR: &str = "/sys/class/drm";
+pub(super) const DEBUGFS_DRI_DIR: &str = "/sys/kernel/debug/dri";
 pub(in crate::desktop::virtual_display) const DEFAULT_VKMS_CONNECTORS: usize = 8;
+
+/// EDID monitor descriptor (`0xFC`) holds at most 13 ASCII bytes.
+pub(in crate::desktop::virtual_display) fn virtual_display_model_name(virtual_num: usize) -> String {
+    let raw = if virtual_num < 10 {
+        format!("Pico Visual {virtual_num}")
+    } else {
+        format!("PicoVisual {virtual_num}")
+    };
+    raw.chars().take(13).collect()
+}
+
+fn write_edid_text_descriptor(dst: &mut [u8], tag: u8, text: &str) {
+    dst[0..5].copy_from_slice(&[0x00, 0x00, 0x00, tag, 0x00]);
+    let bytes = text.as_bytes();
+    let len = bytes.len().min(13);
+    dst[5..5 + len].copy_from_slice(&bytes[..len]);
+    if len < 13 {
+        dst[5 + len] = 0x0A;
+        dst[6 + len..18].fill(0x20);
+    }
+}
+
+/// Build a valid 128-byte EDID 1.4 block naming a VKMS virtual output `Pico Visual X`.
+pub(in crate::desktop::virtual_display) fn build_virtual_edid(virtual_num: usize) -> [u8; 128] {
+    let mut edid = [0u8; 128];
+    edid[0..8].copy_from_slice(&[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
+    // Leave PNP manufacturer ID unset (0x0000) so compositors do not report an
+    // unrelated vendor or "Invalid Vendor Codename - ...".
+    let prod = (virtual_num.min(u16::MAX as usize) as u16).to_le_bytes();
+    edid[10..12].copy_from_slice(&prod);
+    let serial = (virtual_num.min(u32::MAX as usize) as u32).to_le_bytes();
+    edid[12..16].copy_from_slice(&serial);
+    edid[16] = 1; // week 1
+    edid[17] = 36; // 1990 + 36 = 2026
+    edid[18] = 1; // EDID 1.4
+    edid[19] = 4;
+    // Digital 8bpc DisplayPort, 53x30 cm, gamma 2.2, RGB444 + preferred + continuous freq.
+    edid[20..25].copy_from_slice(&[0xA5, 53, 30, 120, 0x07]);
+    // Standard sRGB chromaticity coordinates.
+    edid[25..35].copy_from_slice(&[0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26, 0x0F, 0x50, 0x54]);
+    // Established timings: 640x480@60, 800x600@60, 1024x768@60.
+    edid[35..38].copy_from_slice(&[0x21, 0x08, 0x00]);
+    // Standard timings (@60 Hz): 1920x1080, 1680x1050, 1600x900, 1440x900,
+    // 1280x1024, 1280x800, 1280x720, 1920x1200.
+    edid[38..54].copy_from_slice(&[
+        0xD1, 0xC0, 0xB3, 0x00, 0xA9, 0xC0, 0x95, 0x00, 0x81, 0x80, 0x81, 0x00, 0x81, 0xC0, 0xD1,
+        0x00,
+    ]);
+    // DTD 1 (preferred): 1920x1080 @ 60.00 Hz (148.50 MHz pixel clock).
+    edid[54..72].copy_from_slice(&[
+        0x02, 0x3A, 0x80, 0x18, 0x71, 0x38, 0x2D, 0x40, 0x58, 0x2C, 0x45, 0x00, 0x13, 0x2B, 0x21,
+        0x00, 0x00, 0x1E,
+    ]);
+    // Descriptor 2: Display Range Limits (24-165 Hz, 15-255 kHz, 600 MHz max clock).
+    edid[72..90].copy_from_slice(&[
+        0x00, 0x00, 0x00, 0xFD, 0x00, 24, 165, 15, 255, 60, 0x00, 0x0A, 0x20, 0x20, 0x20, 0x20,
+        0x20, 0x20,
+    ]);
+    // Descriptor 3: Monitor Name (`Pico Visual X`).
+    write_edid_text_descriptor(&mut edid[90..108], 0xFC, &virtual_display_model_name(virtual_num));
+    // Descriptor 4: Monitor Serial (`PV-X`).
+    write_edid_text_descriptor(&mut edid[108..126], 0xFF, &format!("PV-{virtual_num}"));
+    edid[126] = 0; // extension count
+    let sum: u8 = edid[..127].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+    edid[127] = 0u8.wrapping_sub(sum);
+    edid
+}
+
+fn is_vkms_drm_card(card_dir: &Path) -> bool {
+    if let Ok(target) = std::fs::read_link(card_dir.join("device")) {
+        let s = target.to_string_lossy();
+        if s.ends_with("/faux/pico") || s.contains("/vkms") {
+            return true;
+        }
+    }
+    std::fs::read_to_string(card_dir.join("device").join("uevent")).is_ok_and(|uevent| {
+        uevent.lines().any(|line| {
+            line == "DRIVER=vkms" || line == "MODALIAS=platform:vkms"
+        })
+    })
+}
+
+pub(in crate::desktop::virtual_display) fn apply_virtual_edids_at(
+    drm_dir: &Path,
+    debugfs_dri_dir: &Path,
+) -> usize {
+    let Ok(entries) = std::fs::read_dir(drm_dir) else {
+        return 0;
+    };
+    let mut updated = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some((card_name, conn_name)) = name.split_once("-Virtual-") else {
+            continue;
+        };
+        let Some(card_num) = card_name.strip_prefix("card") else {
+            continue;
+        };
+        let Ok(vnum) = conn_name.parse::<usize>() else {
+            continue;
+        };
+        if vnum == 0 || !is_vkms_drm_card(&drm_dir.join(card_name)) {
+            continue;
+        }
+        let override_path = debugfs_dri_dir
+            .join(card_num)
+            .join(format!("Virtual-{vnum}"))
+            .join("edid_override");
+        if override_path.exists() {
+            let edid = build_virtual_edid(vnum);
+            if std::fs::write(&override_path, edid).is_ok() {
+                updated += 1;
+            }
+        }
+    }
+    updated
+}
+
+fn apply_virtual_edids() {
+    if unsafe { libc::geteuid() } != 0 {
+        return;
+    }
+    let _ = apply_virtual_edids_at(Path::new(DRM_CLASS_DIR), Path::new(DEBUGFS_DRI_DIR));
+}
 
 fn pkexec_uid_from_env() -> Option<u32> {
     std::env::var("PKEXEC_UID")
@@ -401,12 +530,14 @@ pub(super) fn vkms_init(
     let effective_uid = owner_uid.or_else(pkexec_uid_from_env);
     init_vkms_device_at(
         Path::new(VKMS_CONFIGFS_ROOT),
-        Path::new("/sys/class/drm"),
+        Path::new(DRM_CLASS_DIR),
         connector_count,
         connect_first,
         effective_uid,
         group_name,
-    )
+    )?;
+    apply_virtual_edids();
+    Ok(())
 }
 
 pub(super) fn vkms_set_connector(
@@ -415,6 +546,9 @@ pub(super) fn vkms_set_connector(
     owner_uid: Option<u32>,
 ) -> Result<()> {
     let connectors_dir = Path::new(VKMS_CONNECTORS_DIR);
+    if connected {
+        apply_virtual_edids();
+    }
     set_connector_status_at(connectors_dir, idx, connected)?;
     if let Some(uid) = owner_uid.or_else(pkexec_uid_from_env) {
         let _ = apply_connector_permissions(connectors_dir, Some(uid), None);

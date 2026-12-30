@@ -293,4 +293,44 @@ mod vkms_tests {
         let picked = vkms::next_disconnected_connector(base.path());
         assert_eq!(picked, Some((2, base.path().join("conn2/status"))));
     }
+
+    #[test]
+    fn virtual_edid_encodes_pico_visual_name_and_valid_checksum() {
+        let edid = vkms::build_virtual_edid(1);
+        assert_eq!(&edid[0..8], &[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
+        assert_eq!(edid.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)), 0);
+        assert_eq!(&edid[90..95], &[0x00, 0x00, 0x00, 0xFC, 0x00]);
+        assert_eq!(&edid[95..108], b"Pico Visual 1");
+        assert_eq!(&edid[108..113], &[0x00, 0x00, 0x00, 0xFF, 0x00]);
+        assert_eq!(&edid[113..118], b"PV-1\n");
+
+        let edid12 = vkms::build_virtual_edid(12);
+        assert_eq!(edid12.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)), 0);
+        assert_eq!(&edid12[95..108], b"PicoVisual 12");
+    }
+
+    #[test]
+    fn apply_virtual_edids_writes_only_vkms_connectors() {
+        let base = tempfile::tempdir().unwrap();
+        let drm = base.path().join("drm");
+        let debugfs = base.path().join("debugfs");
+        let card2 = drm.join("card2");
+        let card0 = drm.join("card0");
+        std::fs::create_dir_all(&card2).unwrap();
+        std::fs::create_dir_all(&card0).unwrap();
+        std::fs::create_dir_all(drm.join("card2-Virtual-1")).unwrap();
+        std::fs::create_dir_all(drm.join("card0-Virtual-1")).unwrap();
+        std::os::unix::fs::symlink("/sys/devices/faux/pico", card2.join("device")).unwrap();
+        std::os::unix::fs::symlink("/sys/devices/pci0000:00/0000:00:02.0", card0.join("device")).unwrap();
+        let vkms_override = debugfs.join("2/Virtual-1/edid_override");
+        let other_override = debugfs.join("0/Virtual-1/edid_override");
+        std::fs::create_dir_all(vkms_override.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(other_override.parent().unwrap()).unwrap();
+        std::fs::write(&vkms_override, b"").unwrap();
+        std::fs::write(&other_override, b"untouched").unwrap();
+
+        assert_eq!(vkms::apply_virtual_edids_at(&drm, &debugfs), 1);
+        assert_eq!(std::fs::read(&vkms_override).unwrap(), vkms::build_virtual_edid(1));
+        assert_eq!(std::fs::read(&other_override).unwrap(), b"untouched");
+    }
 }
