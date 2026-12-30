@@ -64,15 +64,19 @@ fn drain(mut reader:impl Read,source:&str){
 /// running Steam client may not forward its children's output to these pipes;
 /// its native log files are separately available below.
 pub(crate) fn launch(program:&str,quiet:bool)->std::io::Result<()>{
+    launch_with_args(program, &["steam://rungameid/250820"], quiet)
+}
+
+pub(crate) fn launch_with_args(program:&str,args:&[&str],quiet:bool)->std::io::Result<()>{
     let capture=GUI_CAPTURE.load(Ordering::Acquire);
     let mut cmd=Command::new(program);
-    cmd.arg("steam://rungameid/250820");
+    cmd.args(args);
     if capture || quiet {cmd.stdin(Stdio::null());}
     if capture {cmd.stdout(Stdio::piped()).stderr(Stdio::piped());}
     else if quiet {cmd.stdout(Stdio::null()).stderr(Stdio::null());}
     let mut child=cmd.spawn()?;
     if capture{
-        push(&LAUNCH,format!("--- {program}: SteamVR launch requested ---"));
+        push(&LAUNCH,format!("--- {program} {}: SteamVR launch requested ---", args.join(" ")));
         if let Some(out)=child.stdout.take(){std::thread::spawn(move||drain(out,"stdout"));}
         if let Some(err)=child.stderr.take(){std::thread::spawn(move||drain(err,"stderr"));}
         std::thread::spawn(move||{

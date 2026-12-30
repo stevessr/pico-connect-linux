@@ -319,11 +319,64 @@ fn stop(mut left: Targets, grace: Duration, what: &str) -> Stopped {
     Stopped { found, killed }
 }
 
-fn steam_command() -> String {
+pub(crate) fn steam_command() -> String {
     std::env::var("PICO_STEAM_COMMAND")
         .ok()
         .filter(|c| !c.trim().is_empty())
         .unwrap_or_else(|| "steam".into())
+}
+
+fn adaptive_steam_args_for(
+    wayland_display: Option<&str>,
+    xdg_session_type: Option<&str>,
+    pipewire_override: Option<&str>,
+    steam_no_pipewire: Option<&str>,
+    args: &[&str],
+) -> Vec<&'static str> {
+    if args
+        .iter()
+        .any(|a| matches!(*a, "-pipewire" | "-pipewire-dmabuf" | "-shutdown"))
+    {
+        return Vec::new();
+    }
+    let override_val = pipewire_override
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    match override_val.as_deref() {
+        Some("0" | "off" | "false") => return Vec::new(),
+        Some("1" | "on" | "true") => return vec!["-pipewire"],
+        Some("dmabuf") => return vec!["-pipewire-dmabuf"],
+        _ => {}
+    }
+    if steam_no_pipewire.is_some_and(|v| v.trim() == "1") {
+        return Vec::new();
+    }
+    let is_wayland = wayland_display.is_some_and(|v| !v.trim().is_empty())
+        || xdg_session_type.is_some_and(|v| v.trim().eq_ignore_ascii_case("wayland"));
+    if is_wayland {
+        vec!["-pipewire"]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Adaptive Steam launch flags for the current host session (e.g. `-pipewire` on Wayland so
+/// SteamVR Desktop View can capture via `org.freedesktop.portal.ScreenCast`).
+///
+/// Controlled by `PICO_STEAM_PIPEWIRE` (`auto` | `1`/`on`/`true` | `0`/`off`/`false` | `dmabuf`)
+/// and honors `STEAM_NO_PIPEWIRE=1`.
+pub(crate) fn adaptive_steam_args(args: &[&str]) -> Vec<&'static str> {
+    let wayland_display = std::env::var("WAYLAND_DISPLAY").ok();
+    let xdg_session_type = std::env::var("XDG_SESSION_TYPE").ok();
+    let pipewire_override = std::env::var("PICO_STEAM_PIPEWIRE").ok();
+    let steam_no_pipewire = std::env::var("STEAM_NO_PIPEWIRE").ok();
+    adaptive_steam_args_for(
+        wayland_display.as_deref(),
+        xdg_session_type.as_deref(),
+        pipewire_override.as_deref(),
+        steam_no_pipewire.as_deref(),
+        args,
+    )
 }
 
 fn have(program: &str) -> bool {
@@ -335,11 +388,13 @@ fn have(program: &str) -> bool {
 fn spawn_steam(args: &[&str]) -> Result<()> {
     let steam = steam_command();
     let systemd = have("systemd-run");
+    let mut full_args = adaptive_steam_args(args);
+    full_args.extend_from_slice(args);
     let mut cmd = if systemd {
         let mut c = Command::new("systemd-run");
         c.args(["--user", "--collect", "--quiet"]);
         // Usually in the user manager already; copy them in case they are not.
-        for var in ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY"] {
+        for var in ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE"] {
             if std::env::var_os(var).is_some() {
                 c.arg(format!("--setenv={var}"));
             }
@@ -353,11 +408,11 @@ fn spawn_steam(args: &[&str]) -> Result<()> {
         std::os::unix::process::CommandExt::process_group(&mut c, 0);
         c
     };
-    cmd.args(args)
+    cmd.args(&full_args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    info!("starting {steam} {}", args.join(" "));
+    info!("starting {steam} {}", full_args.join(" "));
     let mut child = cmd.spawn().with_context(|| format!("starting {steam}"))?;
     if systemd {
         let status = child.wait()?;
@@ -601,5 +656,54 @@ mod tests {
         procs.get_mut(&me).unwrap().identity.exe = "/unrelated/editor".into();
         assert!(!check(&procs));
         assert!(identity(1).is_none());
+    }
+
+    #[test]
+    fn adaptive_steam_args_detects_wayland_and_respects_overrides() {
+        let uri = ["steam://rungameid/250820"];
+        assert_eq!(
+            adaptive_steam_args_for(Some("wayland-1"), None, None, None, &uri),
+            vec!["-pipewire"]
+        );
+        assert_eq!(
+            adaptive_steam_args_for(None, Some("Wayland"), None, None, &[]),
+            vec!["-pipewire"]
+        );
+        assert!(adaptive_steam_args_for(None, Some("x11"), None, None, &uri).is_empty());
+        assert!(adaptive_steam_args_for(Some("  "), None, None, None, &uri).is_empty());
+        assert!(
+            adaptive_steam_args_for(Some("wayland-1"), None, None, None, &["-pipewire"]).is_empty()
+        );
+        assert!(
+            adaptive_steam_args_for(Some("wayland-1"), None, None, None, &["-pipewire-dmabuf"])
+                .is_empty()
+        );
+        assert!(
+            adaptive_steam_args_for(Some("wayland-1"), None, None, None, &["-shutdown"]).is_empty()
+        );
+        assert!(
+            adaptive_steam_args_for(Some("wayland-1"), None, None, Some("1"), &uri).is_empty()
+        );
+        assert!(
+            adaptive_steam_args_for(Some("wayland-1"), None, Some("0"), None, &uri).is_empty()
+        );
+        assert!(
+            adaptive_steam_args_for(Some("wayland-1"), None, Some("off"), None, &uri).is_empty()
+        );
+        assert!(
+            adaptive_steam_args_for(Some("wayland-1"), None, Some("false"), None, &uri).is_empty()
+        );
+        assert_eq!(
+            adaptive_steam_args_for(None, Some("x11"), Some("on"), None, &uri),
+            vec!["-pipewire"]
+        );
+        assert_eq!(
+            adaptive_steam_args_for(Some("wayland-1"), None, Some("dmabuf"), None, &uri),
+            vec!["-pipewire-dmabuf"]
+        );
+        assert_eq!(
+            adaptive_steam_args_for(Some("wayland-1"), None, Some("auto"), None, &uri),
+            vec!["-pipewire"]
+        );
     }
 }

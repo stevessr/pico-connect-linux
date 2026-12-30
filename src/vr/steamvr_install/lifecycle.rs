@@ -443,10 +443,7 @@ pub fn launch_or_restart_steamvr_for_driver() -> Result<bool> {
         restarted = true;
     }
 
-    if crate::vr::steamvr_logs::launch("steam",true).is_err() {
-        crate::vr::steamvr_logs::launch("xdg-open",true)
-            .context("launching SteamVR via steam / xdg-open")?;
-    }
+    launch_steamvr_uri(true)?;
     Ok(restarted)
 }
 
@@ -531,15 +528,24 @@ pub fn refresh_installed_driver_logged() -> Option<String> {
     }
 }
 
+fn launch_steamvr_uri(quiet: bool) -> Result<()> {
+    // Prefer the configured Steam launcher (`PICO_STEAM_COMMAND` or `steam`) with adaptive
+    // session args so Wayland Desktop View gets `-pipewire` and GUI capture retains diagnostics.
+    // Keep `xdg-open` (without Steam-specific flags) for environments without a Steam executable.
+    let steam = crate::vr::steam_control::steam_command();
+    let uri = "steam://rungameid/250820";
+    let mut args = crate::vr::steam_control::adaptive_steam_args(&[uri]);
+    args.push(uri);
+    if crate::vr::steamvr_logs::launch_with_args(&steam, &args, quiet).is_err() {
+        crate::vr::steamvr_logs::launch("xdg-open", quiet)
+            .context("launching SteamVR via steam / xdg-open")?;
+    }
+    Ok(())
+}
+
 pub fn launch_steamvr() -> Result<()> {
     let _ = ensure_steamvr_driver_ready();
     let _ = refresh_installed_driver_logged();
     let _ = ensure_driver_input_profiles();
-    // Prefer the Steam launcher so GUI capture can retain its diagnostics.
-    // Keep xdg-open for environments without a steam executable.
-    if crate::vr::steamvr_logs::launch("steam",false).is_err(){
-        crate::vr::steamvr_logs::launch("xdg-open",false)
-            .context("launching SteamVR via steam://rungameid/250820")?;
-    }
-    Ok(())
+    launch_steamvr_uri(false)
 }
