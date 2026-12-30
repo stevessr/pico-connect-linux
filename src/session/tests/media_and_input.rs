@@ -333,6 +333,50 @@ async fn stick_flick_live_calibration_consumes_target_and_rebinds_without_reopen
 }
 
 #[tokio::test]
+async fn modern_p4u_keeps_swapped_joystick_axes() {
+    use crate::desktop::input::{decode_reports, emulated_input};
+    use std::io::Read;
+    const EV_REL: u16 = 0x02;
+
+    for (name, expect_rel_code) in [("PICO 4 Ultra", 8u16), ("swan", 6u16)] {
+        let (mut session, _client, _rx) = loopback_stereo().await;
+        session.cfg.protocol = crate::headset::ProtocolMode::Modern;
+        session.cfg.app_version_name = Some("20.6.7.8".into());
+        session.hmd_device_info = Some(DeviceInfo {
+            device_name: name.into(),
+            ..Default::default()
+        });
+        assert!(!session.uses_legacy_protocol());
+        let (input, mut capture) = emulated_input();
+        session.input = input;
+        session.active_desktop.insert("1".into(), ActiveStreamGroup {
+            desktop_encoder: None, stop_tx: watch::channel(false).0, channels: vec![],
+        });
+        let ev = ControllerButtonEvent {
+            active: true,
+            hand_side: SideType::KSideRight as i32,
+            joystick_x: 1.0,
+            joystick_y: 0.0,
+            ..Default::default()
+        };
+        let packet = EventMessage { contents: ev.encode_to_vec(), ..Default::default() };
+        session.dispatch_switch_event(event_types::CONTROLLER_BUTTON, &packet, None, 1).await.unwrap();
+        // Advance scrolling so the joystick scroller emits a relative wheel event.
+        for _ in 0..4 {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            session.input.tick_joystick_scroll();
+        }
+        drop(session);
+        let mut buf = Vec::new();
+        capture.read_to_end(&mut buf).unwrap();
+        assert!(
+            decode_reports(&buf).any(|(t, code, val)| t == EV_REL && code == expect_rel_code && val != 0),
+            "expected EV_REL code {expect_rel_code} for {name}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn cursor_policy_updates_the_connected_session_without_restarting_input() {
     let (mut session, _client, _rx) = loopback_stereo().await;
     for policy in [CursorPolicy::OnInput, CursorPolicy::Always] {

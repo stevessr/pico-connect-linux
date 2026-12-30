@@ -370,7 +370,12 @@ impl PeerSession {
         let accepted = self.active_vr.is_none() && !self.active_desktop.is_empty() && !self.pch_requested_by_pc;
         self.input.trace_seam_controller_ingress(stream, accepted);
         if accepted {
-            self.input.handle_controller_button(ev, self.uses_legacy_protocol());
+            // PICO 4 Ultra's controller service reports the (-jy, -jx) joystick convention
+            // verbatim even in 20.6.7 / Modern mode, so key the swap on hardware too.
+            self.input.handle_controller_button(
+                ev,
+                self.uses_legacy_protocol() || self.peer_name().is_some_and(is_p4u_device_name),
+            );
         }
     }
 

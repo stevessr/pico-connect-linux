@@ -82,8 +82,19 @@ impl PendingDesktop {
         use anyhow::ensure;
         ensure!(tokio::time::Instant::now() < self.deadline, "expired");
         let compact = self.compact_ack(peer, ack);
-        ensure!(ack.result.as_ref().map_or(compact, |r| r.result_code == 0), "negative or missing result");
         let sp = ack.session_param.as_ref().ok_or_else(|| anyhow::anyhow!("missing session"))?;
+        let implicit_ok_desktop = ack.result.is_none()
+            && ack.content_type == StreamingContentType::KStreamingContentDesktop as i32
+            && !ack.request_id.is_empty()
+            && ack.request_id == self.request_id
+            && !sp.session_id.is_empty()
+            && sp.session_id == self.proposal.session_id
+            && !self.videos.is_empty()
+            && self.missing_videos(sp) == 0;
+        ensure!(
+            ack.result.as_ref().map_or(compact || implicit_ok_desktop, |r| r.result_code == 0),
+            "negative or missing result"
+        );
         ensure!(compact || sp.session_id == self.proposal.session_id, "stale session");
         ensure!(compact || sp.video_streams.len() == self.proposal.video_streams.len(), "incomplete video set");
         // The peer may omit unchanged routes. They remain in use. Reserve

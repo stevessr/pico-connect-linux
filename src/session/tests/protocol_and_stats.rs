@@ -492,6 +492,76 @@ fn protocol_mode_and_service_version_adapt_consistently() {
 
 #[cfg(test)]
 #[test]
+fn modern_desktop_ack_accepts_correlated_omitted_result() {
+    let (ctrl, _) = mpsc::channel(1);
+    let (video, _) = mpsc::channel(1);
+    let tx = PeerSender::new(ctrl, video, "test".into(), false);
+    let mut s = PeerSession::new(ServerConfig::default(), tx, VrTrackingHub::new());
+    s.cfg.app_version_name = Some(DEFAULT_APP_VERSION.into());
+    let plan = PendingDesktop {
+        queued: Default::default(),
+        request_id: b"req-modern-1".to_vec(),
+        proposal: SessionParam {
+            session_id: b"sess-modern-1".to_vec(),
+            video_streams: vec![VideoStream { stream_id: b"vid-1".to_vec(), ..Default::default() }],
+            ..Default::default()
+        },
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        demands: Default::default(),
+        rates: Default::default(),
+        streams: Vec::new(),
+        videos: vec![PendingDesktopStream {
+            display_id: "3".into(),
+            stream_id: b"vid-1".to_vec(),
+            vch: 2,
+            tx_ch: Arc::new(AtomicU8::new(0)),
+            kf_tx: mpsc::channel(1).0,
+            enc_cfg: VideoEncoderConfig::default(),
+            pad_right: 0,
+            input_pad: 0,
+            kf_rx: mpsc::channel(1).1,
+        }],
+        audio: None,
+        event_ch: None,
+        changes: Vec::new(),
+    };
+    let ok_ack = SetStreamingSessionParamResponse {
+        request_id: b"req-modern-1".to_vec(),
+        content_type: StreamingContentType::KStreamingContentDesktop as i32,
+        result: None,
+        session_param: Some(SessionParam {
+            session_id: b"sess-modern-1".to_vec(),
+            description: b"desktop".to_vec(),
+            video_streams: vec![VideoStream {
+                stream_id: b"vid-1".to_vec(),
+                connection_config: Some(ConnectionConfig {
+                    direction: Direction::KReceive as i32,
+                    channel: 5,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let channels = plan.channels(&s, &ok_ack, false).expect("correlated omitted result should pass");
+    assert_eq!(channels.get(&b"vid-1".to_vec()), Some(&5));
+
+    let mut neg_ack = ok_ack.clone();
+    neg_ack.result = Some(crate::proto::ps_rpc::Result {
+        result_code: -1,
+        ..Default::default()
+    });
+    assert!(plan.channels(&s, &neg_ack, false).is_err());
+
+    let mut bad_req = ok_ack;
+    bad_req.request_id = b"wrong-req".to_vec();
+    assert!(plan.channels(&s, &bad_req, false).is_err());
+}
+
+#[cfg(test)]
+#[test]
 fn protocol_profile_for_service_matches_reported_version_and_channel_table() {
     use crate::headset::ProtocolMode;
 
