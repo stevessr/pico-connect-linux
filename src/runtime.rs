@@ -246,7 +246,7 @@ impl RuntimeHandle {
             rt.spawn(async move {
                 tokio::join!(
                     mgr.close_all(),
-                    crate::media::audio::restore_audio_routing(),
+                    crate::media::audio::remove_headset_devices(),
                 );
             });
         }
@@ -256,7 +256,7 @@ impl RuntimeHandle {
         self.signal_stop();
         tokio::join!(
             self.vdisp_mgr.close_all(),
-            crate::media::audio::restore_audio_routing(),
+            crate::media::audio::remove_headset_devices(),
         );
     }
 

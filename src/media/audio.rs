@@ -10,11 +10,10 @@
 //!     on both).
 //!   - HMD mic -> PC: a pipe source ("PICO Headset Microphone") fed through a FIFO, made the
 //!     default input while streaming unless `keep_pc_mic`.
-//!   - Both devices are pipewire-pulse modules (`pactl`) that are never removed at runtime: they
-//!     are created on first use, reused afterwards (also by a restarted server), and only removed
-//!     by hand (`remove_headset_devices`). Apps whose device disappears (VRChat under Proton) hang.
-//!     Sessions only switch the defaults; previous defaults are restored on stop (and on the next
-//!     start if the server died while streaming).
+//!   - Both devices are pipewire-pulse modules (`pactl`) created on first use and reused while
+//!     streaming. The microphone source is unloaded when the stream stops, and both devices are
+//!     unloaded when the service stops (or by hand via `remove_headset_devices`). Previous defaults
+//!     are restored on stop (and on the next start if the server died while streaming).
 
 use std::os::fd::{AsRawFd, RawFd};
 use std::process::Stdio;
@@ -546,10 +545,8 @@ async fn ensure_headset_mic() -> Option<std::path::PathBuf> {
     Some(fifo)
 }
 
-/// Remove the headset devices (manual only: apps using them lose their device). Defaults that
-/// point at them go back to the ones saved when streaming started. Returns how many were removed.
-pub async fn remove_headset_devices() -> usize {
-    restore_audio_routing().await;
+/// Unload our headset PipeWire-Pulse modules (`speaker` null sink and/or `mic` pipe source).
+async fn unload_headset_modules(remove_speaker: bool, remove_mic: bool) -> usize {
     let _g = devices_lock().lock().await;
     let Some(modules) = pactl(&["list", "short", "modules"]).await else {
         return 0;
@@ -563,12 +560,31 @@ pub async fn remove_headset_devices() -> usize {
         else {
             continue;
         };
-        let ours = (module == "module-null-sink" && args.split_whitespace().any(|a| a == speaker))
-            || (module == "module-pipe-source" && args.split_whitespace().any(|a| a == mic));
-        if ours && pactl(&["unload-module", id]).await.is_some() {
+        let is_speaker =
+            remove_speaker && module == "module-null-sink" && args.split_whitespace().any(|a| a == speaker);
+        let is_mic =
+            remove_mic && module == "module-pipe-source" && args.split_whitespace().any(|a| a == mic);
+        if (is_speaker || is_mic) && pactl(&["unload-module", id]).await.is_some() {
             removed += 1;
         }
     }
+    removed
+}
+
+/// Remove the headset microphone pipe source when the headset disconnects / streaming stops.
+async fn remove_headset_mic() -> usize {
+    let removed = unload_headset_modules(false, true).await;
+    if removed > 0 {
+        info!(removed, node = HEADSET_MIC_NODE, "removed PICO headset microphone device");
+    }
+    removed
+}
+
+/// Remove the headset devices (on service stop or manually). Defaults that point at them go back
+/// to the ones saved when streaming started. Returns how many were removed.
+pub async fn remove_headset_devices() -> usize {
+    restore_audio_routing().await;
+    let removed = unload_headset_modules(true, true).await;
     info!(removed, "removed PICO headset audio devices");
     removed
 }
@@ -842,6 +858,8 @@ pub fn spawn_audio_receiver(
             }
         };
         if *stop_rx.borrow() || current_routing_epoch() != epoch {
+            drop(fifo);
+            remove_headset_mic().await;
             return;
         }
         let acquired = if fifo.is_some() {
@@ -861,6 +879,8 @@ pub fn spawn_audio_receiver(
             if acquired {
                 release_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
             }
+            drop(fifo);
+            remove_headset_mic().await;
             return;
         }
         let mut mic_bytes: u64 = 0;
@@ -925,12 +945,12 @@ pub fn spawn_audio_receiver(
                 }
             }
         }
-        // The device stays; only the default goes back.
         if acquired {
             release_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
         }
         drop(mic_queue);
         drop(fifo);
+        remove_headset_mic().await;
         debug!(
             mic_bytes,
             dropped_bytes, "headset microphone receiver stopped"
