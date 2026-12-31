@@ -1048,18 +1048,17 @@ impl VirtualDisplayManager {
         Ok((info, node_id, proxy, session))
     }
 
-    /// Look up the Hyprland headless Wayland output name (`pico-v1`, ...) for a virtual display.
     /// Re-apply saved mode/position/scale rules for every active Hyprland `pico-v*` display.
+    /// Layout overrides recorded by `hyprland::apply_layout()` are resolved inside
+    /// `hyprland::reapply_headless_outputs()` under `hyprland::layout_lock()` so a concurrent
+    /// layout update can never be overwritten by an older snapshot.
     async fn reapply_hyprland_virtual_outputs(&self) {
         let _hyprland_update = self.hyprland_virtual_creation.lock().await;
         let mut specs: Vec<hyprland::HeadlessOutputSpec> = {
             let active = self.inner.lock().await;
             active
                 .values()
-                .filter_map(|v| {
-                    let base = v.hyprland_spec.as_ref()?;
-                    Some(hyprland::override_for_output(&base.name).unwrap_or_else(|| base.clone()))
-                })
+                .filter_map(|v| v.hyprland_spec.clone())
                 .collect()
         };
         if specs.is_empty() {

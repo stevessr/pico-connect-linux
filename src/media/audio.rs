@@ -11,14 +11,16 @@
 //!   - HMD mic -> PC: a pipe source ("PICO Headset Microphone") fed through a FIFO, made the
 //!     default input while streaming unless `keep_pc_mic`.
 //!   - Both devices are pipewire-pulse modules (`pactl`) created on first use and reused while
-//!     streaming. The microphone source is unloaded when the stream stops, and both devices are
-//!     unloaded when the service stops (or by hand via `remove_headset_devices`). Previous defaults
-//!     are restored on stop (and on the next start if the server died while streaming).
+//!     streaming. When the last microphone receiver stops, any attached recording streams are
+//!     handed back to the default source and the microphone source is unloaded if no app still
+//!     uses it; on service stop (or by hand via `remove_headset_devices`), both devices hand off
+//!     active streams and unload if unused. Previous defaults are restored on stop (and on the
+//!     next start if the server died while streaming).
 
 use std::os::fd::{AsRawFd, RawFd};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use tokio::io::AsyncReadExt;
@@ -484,11 +486,161 @@ fn devices_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-/// Make sure the "PICO Headset" null sink exists (reused if present, never removed here).
-async fn ensure_headset_speaker() -> bool {
+static ACTIVE_SPEAKER_SENDERS: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_MIC_RECEIVERS: AtomicUsize = AtomicUsize::new(0);
+
+/// Refcount guard keeping a shared headset audio device alive while a sender or receiver uses it.
+struct ActiveDeviceGuard(&'static AtomicUsize);
+
+impl ActiveDeviceGuard {
+    fn acquire(counter: &'static AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveDeviceGuard {
+    fn drop(&mut self) {
+        let _ = self
+            .0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                Some(n.saturating_sub(1))
+            });
+    }
+}
+
+/// Extract column 0 (device ID) for every `pactl list short sinks|sources` line whose name matches
+/// any entry in `names`.
+fn parse_short_device_ids<'a>(list_short: &'a str, names: &[&str]) -> Vec<&'a str> {
+    list_short
+        .lines()
+        .filter_map(|line| {
+            let mut cols = line.split('\t');
+            let id = cols.next()?.trim();
+            let name = cols.next()?.trim();
+            (!id.is_empty() && names.contains(&name)).then_some(id)
+        })
+        .collect()
+}
+
+/// Extract column 0 (stream ID) for every `pactl list short sink-inputs|source-outputs` line
+/// attached to any device ID in `device_ids`.
+fn parse_streams_on_devices<'a>(streams_short: &'a str, device_ids: &[&str]) -> Vec<&'a str> {
+    if device_ids.is_empty() {
+        return Vec::new();
+    }
+    streams_short
+        .lines()
+        .filter_map(|line| {
+            let mut cols = line.split('\t');
+            let stream_id = cols.next()?.trim();
+            let dev_id = cols.next()?.trim();
+            (!stream_id.is_empty() && device_ids.contains(&dev_id)).then_some(stream_id)
+        })
+        .collect()
+}
+
+/// Try to move any playback streams off `sink_name` onto the current default sink, then verify
+/// neither `sink_name` nor its `.monitor` source still has attached streams. Returns `false` if
+/// any application is still attached or if `pactl` cannot verify the device is idle.
+async fn handoff_and_check_sink_idle(sink_name: &str) -> bool {
+    let (Some(sinks), Some(sink_inputs), Some(sources), Some(source_outputs)) = (
+        pactl(&["list", "short", "sinks"]).await,
+        pactl(&["list", "short", "sink-inputs"]).await,
+        pactl(&["list", "short", "sources"]).await,
+        pactl(&["list", "short", "source-outputs"]).await,
+    ) else {
+        return false;
+    };
+    let sink_ids = parse_short_device_ids(&sinks, &[sink_name]);
+    if sink_ids.is_empty() {
+        return true;
+    }
+    let attached_inputs = parse_streams_on_devices(&sink_inputs, &sink_ids);
+    if !attached_inputs.is_empty() {
+        let target = pactl(&["get-default-sink"])
+            .await
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != sink_name);
+        if let Some(target) = target {
+            for id in &attached_inputs {
+                let _ = pactl(&["move-sink-input", id, &target]).await;
+            }
+        }
+        let Some(after) = pactl(&["list", "short", "sink-inputs"]).await else {
+            return false;
+        };
+        let remaining = parse_streams_on_devices(&after, &sink_ids);
+        if !remaining.is_empty() {
+            info!(
+                node = sink_name,
+                streams = remaining.len(),
+                "keeping PICO headset speaker device loaded while still in use"
+            );
+            return false;
+        }
+    }
+    let monitor = format!("{sink_name}.monitor");
+    let monitor_ids = parse_short_device_ids(&sources, &[monitor.as_str()]);
+    let attached_monitors = parse_streams_on_devices(&source_outputs, &monitor_ids);
+    if !attached_monitors.is_empty() {
+        info!(
+            node = sink_name,
+            streams = attached_monitors.len(),
+            "keeping PICO headset speaker device loaded while its monitor is in use"
+        );
+        return false;
+    }
+    true
+}
+
+/// Try to move any recording streams off `source_name` onto the current default source, then
+/// verify no recording stream remains attached. Returns `false` if any application is still
+/// attached or if `pactl` cannot verify the device is idle.
+async fn handoff_and_check_source_idle(source_name: &str) -> bool {
+    let (Some(sources), Some(source_outputs)) = (
+        pactl(&["list", "short", "sources"]).await,
+        pactl(&["list", "short", "source-outputs"]).await,
+    ) else {
+        return false;
+    };
+    let source_ids = parse_short_device_ids(&sources, &[source_name]);
+    if source_ids.is_empty() {
+        return true;
+    }
+    let attached = parse_streams_on_devices(&source_outputs, &source_ids);
+    if !attached.is_empty() {
+        let target = pactl(&["get-default-source"])
+            .await
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s != source_name && !s.ends_with(".monitor"));
+        if let Some(target) = target {
+            for id in &attached {
+                let _ = pactl(&["move-source-output", id, &target]).await;
+            }
+        }
+        let Some(after) = pactl(&["list", "short", "source-outputs"]).await else {
+            return false;
+        };
+        let remaining = parse_streams_on_devices(&after, &source_ids);
+        if !remaining.is_empty() {
+            info!(
+                node = source_name,
+                streams = remaining.len(),
+                "keeping PICO headset microphone device loaded while still in use"
+            );
+            return false;
+        }
+    }
+    true
+}
+
+/// Make sure the "PICO Headset" null sink exists (reused if present) and acquire an active sender
+/// guard so concurrent cleanup never unloads the sink while we are using it.
+async fn ensure_headset_speaker() -> Option<ActiveDeviceGuard> {
     let _g = devices_lock().lock().await;
     if device_exists("sinks", HEADSET_SPEAKER_NODE).await {
-        return true;
+        return Some(ActiveDeviceGuard::acquire(&ACTIVE_SPEAKER_SENDERS));
     }
     let name = format!("sink_name={HEADSET_SPEAKER_NODE}");
     let ok = pactl(&[
@@ -506,13 +658,15 @@ async fn ensure_headset_speaker() -> bool {
             node = HEADSET_SPEAKER_NODE,
             "created PICO headset speaker device"
         );
+        Some(ActiveDeviceGuard::acquire(&ACTIVE_SPEAKER_SENDERS))
+    } else {
+        None
     }
-    ok
 }
 
-/// Make sure the "PICO Headset Microphone" pipe source exists (reused if present, never removed
-/// here); returns the FIFO feeding it.
-async fn ensure_headset_mic() -> Option<std::path::PathBuf> {
+/// Make sure the "PICO Headset Microphone" pipe source exists (reused if present) and acquire an
+/// active receiver guard; returns the FIFO feeding it plus the refcount guard.
+async fn ensure_headset_mic() -> Option<(std::path::PathBuf, ActiveDeviceGuard)> {
     let _g = devices_lock().lock().await;
     let fifo = mic_fifo_path();
     let have_fifo = std::fs::metadata(&fifo).is_ok_and(|m| {
@@ -521,7 +675,7 @@ async fn ensure_headset_mic() -> Option<std::path::PathBuf> {
     });
     if device_exists("sources", HEADSET_MIC_NODE).await {
         if have_fifo {
-            return Some(fifo);
+            return Some((fifo, ActiveDeviceGuard::acquire(&ACTIVE_MIC_RECEIVERS)));
         }
         warn!(
             node = HEADSET_MIC_NODE,
@@ -542,12 +696,23 @@ async fn ensure_headset_mic() -> Option<std::path::PathBuf> {
     ])
     .await?;
     info!(node = HEADSET_MIC_NODE, fifo = %fifo.display(), "created PICO headset microphone device");
-    Some(fifo)
+    Some((fifo, ActiveDeviceGuard::acquire(&ACTIVE_MIC_RECEIVERS)))
 }
 
-/// Unload our headset PipeWire-Pulse modules (`speaker` null sink and/or `mic` pipe source).
+/// Unload our headset PipeWire-Pulse modules (`speaker` null sink and/or `mic` pipe source) after
+/// verifying no active sender/receiver or external application still uses each device (handing off
+/// attached streams to the current default sink/source first).
 async fn unload_headset_modules(remove_speaker: bool, remove_mic: bool) -> usize {
     let _g = devices_lock().lock().await;
+    let can_remove_speaker = remove_speaker
+        && ACTIVE_SPEAKER_SENDERS.load(Ordering::Acquire) == 0
+        && handoff_and_check_sink_idle(HEADSET_SPEAKER_NODE).await;
+    let can_remove_mic = remove_mic
+        && ACTIVE_MIC_RECEIVERS.load(Ordering::Acquire) == 0
+        && handoff_and_check_source_idle(HEADSET_MIC_NODE).await;
+    if !can_remove_speaker && !can_remove_mic {
+        return 0;
+    }
     let Some(modules) = pactl(&["list", "short", "modules"]).await else {
         return 0;
     };
@@ -560,10 +725,12 @@ async fn unload_headset_modules(remove_speaker: bool, remove_mic: bool) -> usize
         else {
             continue;
         };
-        let is_speaker =
-            remove_speaker && module == "module-null-sink" && args.split_whitespace().any(|a| a == speaker);
-        let is_mic =
-            remove_mic && module == "module-pipe-source" && args.split_whitespace().any(|a| a == mic);
+        let is_speaker = can_remove_speaker
+            && module == "module-null-sink"
+            && args.split_whitespace().any(|a| a == speaker);
+        let is_mic = can_remove_mic
+            && module == "module-pipe-source"
+            && args.split_whitespace().any(|a| a == mic);
         if (is_speaker || is_mic) && pactl(&["unload-module", id]).await.is_some() {
             removed += 1;
         }
@@ -571,17 +738,35 @@ async fn unload_headset_modules(remove_speaker: bool, remove_mic: bool) -> usize
     removed
 }
 
-/// Remove the headset microphone pipe source when the headset disconnects / streaming stops.
-async fn remove_headset_mic() -> usize {
+/// Remove the headset microphone pipe source when the last receiver stops and no app still uses it.
+async fn remove_headset_mic_if_unused() -> usize {
     let removed = unload_headset_modules(false, true).await;
     if removed > 0 {
-        info!(removed, node = HEADSET_MIC_NODE, "removed PICO headset microphone device");
+        info!(
+            removed,
+            node = HEADSET_MIC_NODE,
+            "removed PICO headset microphone device"
+        );
     }
     removed
 }
 
-/// Remove the headset devices (on service stop or manually). Defaults that point at them go back
-/// to the ones saved when streaming started. Returns how many were removed.
+/// Wait briefly for stopping audio sender/receiver tasks to release their guards, then restore
+/// defaults and remove any unused headset audio devices on service shutdown.
+pub async fn remove_headset_devices_on_stop() -> usize {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+    while (ACTIVE_SPEAKER_SENDERS.load(Ordering::Acquire) > 0
+        || ACTIVE_MIC_RECEIVERS.load(Ordering::Acquire) > 0)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    remove_headset_devices().await
+}
+
+/// Remove the headset devices (on service stop or manually) when no active stream or app still
+/// holds them. Defaults are restored and attached streams are handed off to the default device
+/// before unloading. Returns how many were removed.
 pub async fn remove_headset_devices() -> usize {
     restore_audio_routing().await;
     let removed = unload_headset_modules(true, true).await;
@@ -728,8 +913,14 @@ pub fn spawn_audio_sender(
         if *stop_rx.borrow() || current_routing_epoch() != epoch {
             return;
         }
-        let headset_sink = !routing.keep_pc_output && ensure_headset_speaker().await;
+        let speaker_guard = if !routing.keep_pc_output {
+            ensure_headset_speaker().await
+        } else {
+            None
+        };
+        let headset_sink = speaker_guard.is_some();
         if *stop_rx.borrow() || current_routing_epoch() != epoch {
+            drop(speaker_guard);
             return;
         }
         let mut cmd = Command::new("pw-cat");
@@ -758,6 +949,7 @@ pub fn spawn_audio_sender(
                         release_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE).await;
                     }
                     let _ = proc.kill().await;
+                    drop(speaker_guard);
                     return;
                 }
                 tokio::spawn(publish_audio_nodes());
@@ -806,6 +998,7 @@ pub fn spawn_audio_sender(
                 }
                 let _ = proc.kill().await;
                 let _ = std::fs::remove_file(audio_nodes_path());
+                drop(speaker_guard);
             }
             Err(e) => {
                 warn!(
@@ -837,10 +1030,10 @@ pub fn spawn_audio_receiver(
         // (no feedback loop). Written with non-blocking `write(2)` (see `write_mic_pcm`): an
         // awaited write would hang once the FIFO fills while nothing records, and this task would
         // then never see `stop_rx`.
-        let fifo = match ensure_headset_mic().await {
-            Some(path) => {
+        let (fifo, mic_guard) = match ensure_headset_mic().await {
+            Some((path, guard)) => {
                 use std::os::unix::fs::OpenOptionsExt;
-                match std::fs::OpenOptions::new()
+                let file = match std::fs::OpenOptions::new()
                     .write(true)
                     .custom_flags(libc::O_NONBLOCK)
                     .open(&path)
@@ -850,16 +1043,20 @@ pub fn spawn_audio_receiver(
                         warn!(fifo = %path.display(), "cannot open headset microphone FIFO ({e}); discarding HMD mic PCM");
                         None
                     }
-                }
+                };
+                (file, Some(guard))
             }
             None => {
                 warn!("headset microphone device unavailable; discarding HMD mic PCM");
-                None
+                (None, None)
             }
         };
         if *stop_rx.borrow() || current_routing_epoch() != epoch {
             drop(fifo);
-            remove_headset_mic().await;
+            if mic_guard.is_some() {
+                drop(mic_guard);
+                remove_headset_mic_if_unused().await;
+            }
             return;
         }
         let acquired = if fifo.is_some() {
@@ -880,7 +1077,10 @@ pub fn spawn_audio_receiver(
                 release_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
             }
             drop(fifo);
-            remove_headset_mic().await;
+            if mic_guard.is_some() {
+                drop(mic_guard);
+                remove_headset_mic_if_unused().await;
+            }
             return;
         }
         let mut mic_bytes: u64 = 0;
@@ -950,7 +1150,10 @@ pub fn spawn_audio_receiver(
         }
         drop(mic_queue);
         drop(fifo);
-        remove_headset_mic().await;
+        if mic_guard.is_some() {
+            drop(mic_guard);
+            remove_headset_mic_if_unused().await;
+        }
         debug!(
             mic_bytes,
             dropped_bytes, "headset microphone receiver stopped"
@@ -1174,5 +1377,55 @@ mod tests {
         assert!(!shared.iter().any(|a| a == "node.dont-reconnect=true"));
         assert!(!shared.iter().any(|a| a.starts_with("--target=")));
         assert_eq!(shared.last().map(String::as_str), Some("-"));
+    }
+
+    #[test]
+    fn parses_pactl_device_and_attached_stream_ids() {
+        let sinks = "\
+104\tsuperwhisper_muffle\tPipeWire\tfloat32le 2ch 48000Hz\tSUSPENDED
+210\tpico_headset_speaker\tPipeWire\ts16le 2ch 48000Hz\tRUNNING
+165\talsa_output.speaker\tPipeWire\ts32le 2ch 48000Hz\tSUSPENDED
+";
+        let sink_inputs = "\
+105\t165\t-\tPipeWire\tfloat32le 2ch 48000Hz
+311\t210\t42\tprotocol-native.c\tfloat32le 2ch 48000Hz
+312\t210\t43\tPipeWire\tfloat32le 2ch 48000Hz
+";
+        let sink_ids = parse_short_device_ids(sinks, &[HEADSET_SPEAKER_NODE]);
+        assert_eq!(sink_ids, vec!["210"]);
+        assert_eq!(
+            parse_streams_on_devices(sink_inputs, &sink_ids),
+            vec!["311", "312"]
+        );
+        assert!(parse_streams_on_devices(sink_inputs, &["999"]).is_empty());
+
+        let sources = "\
+210\tpico_headset_speaker.monitor\tPipeWire\ts16le 2ch 48000Hz\tRUNNING
+211\tpico_headset_mic\tPipeWire\ts16le 2ch 48000Hz\tRUNNING
+";
+        let source_outputs = "\
+401\t210\t-\tPipeWire\ts16le 2ch 48000Hz
+402\t211\t55\tprotocol-native.c\ts16le 2ch 48000Hz
+";
+        let mic_ids = parse_short_device_ids(sources, &[HEADSET_MIC_NODE]);
+        assert_eq!(mic_ids, vec!["211"]);
+        assert_eq!(parse_streams_on_devices(source_outputs, &mic_ids), vec!["402"]);
+        let mon_ids =
+            parse_short_device_ids(sources, &[&format!("{HEADSET_SPEAKER_NODE}.monitor")]);
+        assert_eq!(mon_ids, vec!["210"]);
+        assert_eq!(parse_streams_on_devices(source_outputs, &mon_ids), vec!["401"]);
+    }
+
+    #[test]
+    fn active_device_guard_tracks_concurrent_users() {
+        static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let g1 = ActiveDeviceGuard::acquire(&TEST_COUNTER);
+        assert_eq!(TEST_COUNTER.load(Ordering::Acquire), 1);
+        let g2 = ActiveDeviceGuard::acquire(&TEST_COUNTER);
+        assert_eq!(TEST_COUNTER.load(Ordering::Acquire), 2);
+        drop(g1);
+        assert_eq!(TEST_COUNTER.load(Ordering::Acquire), 1);
+        drop(g2);
+        assert_eq!(TEST_COUNTER.load(Ordering::Acquire), 0);
     }
 }

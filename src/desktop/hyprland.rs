@@ -36,6 +36,11 @@ pub(super) struct HeadlessOutputSpec {
     pub transform: i32,
 }
 
+fn layout_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 fn headless_spec_overrides() -> &'static Mutex<HashMap<String, HeadlessOutputSpec>> {
     static OVERRIDES: OnceLock<Mutex<HashMap<String, HeadlessOutputSpec>>> = OnceLock::new();
     OVERRIDES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -98,7 +103,6 @@ pub(super) async fn watch_config_reloaded_socket<F, Fut>(
     F: FnMut() -> Fut,
     Fut: Future<Output = ()>,
 {
-    let mut connected_once = false;
     let mut backoff = Duration::from_millis(500);
     while !*stop_rx.borrow() {
         let connect = tokio::select! {
@@ -127,11 +131,9 @@ pub(super) async fn watch_config_reloaded_socket<F, Fut>(
             }
         };
         backoff = Duration::from_millis(500);
-        if connected_once {
-            // A reload may have happened while the socket was disconnected.
-            on_reload().await;
-        }
-        connected_once = true;
+        // Re-apply on every connection (including the first) in case a reload happened while the
+        // event socket was unavailable before connecting or during a reconnect.
+        on_reload().await;
 
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
@@ -179,6 +181,7 @@ pub(super) fn reapply_headless_outputs(specs: &[HeadlessOutputSpec]) -> usize {
     if specs.is_empty() {
         return 0;
     }
+    let _layout_guard = layout_lock().lock().unwrap_or_else(|e| e.into_inner());
     let existing = match query_monitors() {
         Ok(m) => m,
         Err(e) => {
@@ -187,7 +190,8 @@ pub(super) fn reapply_headless_outputs(specs: &[HeadlessOutputSpec]) -> usize {
         }
     };
     let mut applied = 0usize;
-    for spec in specs {
+    for base in specs {
+        let spec = override_for_output(&base.name).unwrap_or_else(|| base.clone());
         if !existing.iter().any(|m| m.name == spec.name) {
             continue;
         }
@@ -678,6 +682,7 @@ fn configure_monitor(
 /// Apply display `origin_x`/`origin_y` coordinates back to Hyprland (both physical and headless
 /// virtual outputs). No-op when Hyprland's current positions already match.
 pub(super) fn apply_layout(displays: &[DisplayInfo]) -> Result<String> {
+    let _layout_guard = layout_lock().lock().unwrap_or_else(|e| e.into_inner());
     let monitors = query_monitors()?;
     let targets = logical_targets_from_physical(&monitors, displays);
     if targets.is_empty() {
@@ -869,6 +874,7 @@ pub(super) fn create_headless_output(
     default_height: u32,
     fps: u32,
 ) -> Result<(Option<Monitor>, (f32, f32), HeadlessOutputSpec)> {
+    let _layout_guard = layout_lock().lock().unwrap_or_else(|e| e.into_inner());
     let fps = fps.max(60);
     clear_headless_override(name);
     let mut existing = query_monitors().unwrap_or_default();
@@ -879,7 +885,7 @@ pub(super) fn create_headless_output(
 
     // A previous run that crashed may have left this output behind; creating it again fails.
     if existing.iter().any(|m| m.name == name) {
-        remove_headless_output(name);
+        remove_headless_output_locked(name);
         let deadline = Instant::now() + Duration::from_millis(500);
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(30));
@@ -967,6 +973,11 @@ pub(super) fn create_headless_output(
 
 /// Remove a previously created Hyprland headless virtual output.
 pub(super) fn remove_headless_output(name: &str) {
+    let _layout_guard = layout_lock().lock().unwrap_or_else(|e| e.into_inner());
+    remove_headless_output_locked(name);
+}
+
+fn remove_headless_output_locked(name: &str) {
     clear_headless_override(name);
     match Command::new("hyprctl")
         .args(["output", "remove", name])
@@ -1233,14 +1244,23 @@ mod tests {
             }
         });
 
-        // 1st connection: ignore unrelated events, trigger on configreloaded>>.
+        // 1st connection: initial connect re-applies in case a reload happened before connect,
+        // then unrelated events are ignored and configreloaded>> triggers another re-apply.
         let (mut conn1, _) = listener.accept().await.unwrap();
-        conn1.write_all(b"workspace>>2\nmonitoradded>>pico-v1\n").await.unwrap();
-        conn1.write_all(b"configreloaded>>\n").await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), notify.notified())
             .await
             .unwrap();
         assert_eq!(reloads.load(Ordering::SeqCst), 1);
+
+        conn1
+            .write_all(b"workspace>>2\nmonitoradded>>pico-v1\n")
+            .await
+            .unwrap();
+        conn1.write_all(b"configreloaded>>\n").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), notify.notified())
+            .await
+            .unwrap();
+        assert_eq!(reloads.load(Ordering::SeqCst), 2);
 
         // Drop connection and verify reconnect re-applies once.
         drop(conn1);
@@ -1251,13 +1271,13 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(2), notify.notified())
             .await
             .unwrap();
-        assert_eq!(reloads.load(Ordering::SeqCst), 2);
+        assert_eq!(reloads.load(Ordering::SeqCst), 3);
 
         conn2.write_all(b"configreloaded>>\n").await.unwrap();
         tokio::time::timeout(Duration::from_secs(2), notify.notified())
             .await
             .unwrap();
-        assert_eq!(reloads.load(Ordering::SeqCst), 3);
+        assert_eq!(reloads.load(Ordering::SeqCst), 4);
 
         let _ = stop_tx.send(true);
         tokio::time::timeout(Duration::from_secs(2), watcher)

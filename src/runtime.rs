@@ -3,6 +3,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -234,19 +235,19 @@ pub struct RuntimeHandle {
     clipboard_tx: watch::Sender<bool>,
     edge_portal: Mutex<Option<PchPortalHandle>>,
     stop_tx: watch::Sender<bool>,
+    rt: tokio::runtime::Handle,
+    cleanup_started: AtomicBool,
 }
 
 impl RuntimeHandle {
     pub fn stop(&self) {
-        if self.signal_stop() {
-            return;
-        }
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        self.signal_stop();
+        if !self.cleanup_started.swap(true, Ordering::AcqRel) {
             let mgr = self.vdisp_mgr.clone();
-            rt.spawn(async move {
+            self.rt.spawn(async move {
                 tokio::join!(
                     mgr.close_all(),
-                    crate::media::audio::remove_headset_devices(),
+                    crate::media::audio::remove_headset_devices_on_stop(),
                 );
             });
         }
@@ -254,9 +255,10 @@ impl RuntimeHandle {
 
     pub async fn stop_and_wait(&self) {
         self.signal_stop();
+        self.cleanup_started.store(true, Ordering::Release);
         tokio::join!(
             self.vdisp_mgr.close_all(),
-            crate::media::audio::remove_headset_devices(),
+            crate::media::audio::remove_headset_devices_on_stop(),
         );
     }
 
@@ -620,6 +622,8 @@ pub async fn start_server_runtime(
         clipboard_tx,
         edge_portal: Mutex::new(auto_pch_handle),
         stop_tx: stop_tx.clone(),
+        rt: tokio::runtime::Handle::current(),
+        cleanup_started: AtomicBool::new(false),
     };
 
     tokio::spawn(async move {

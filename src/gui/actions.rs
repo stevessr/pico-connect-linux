@@ -367,8 +367,9 @@ impl Gui {
         self.toast(msg, true);
     }
 
-    /// Remove the persistent "PICO Headset" speaker and microphone devices (they are otherwise
-    /// kept so apps never lose them); the next stream creates them again.
+    /// Remove the "PICO Headset" speaker and microphone devices if no application is still using
+    /// them (active streams are handed off to the default device first); the next stream creates
+    /// them again.
     pub fn remove_headset_audio_devices(&self) {
         let tx = self.core.tx.clone();
         let zh = self.lang == crate::state::Lang::Zh;

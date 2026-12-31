@@ -254,6 +254,20 @@ fn direct_nvenc_args(cfg: &VideoEncoderConfig, output: &str, swap: bool) -> Vec<
 
 const DIRECT_SCREENCOPY_MAX_RETRIES: u32 = 3;
 const DIRECT_SCREENCOPY_RETRY_DELAY: Duration = Duration::from_millis(200);
+const DIRECT_SCREENCOPY_HEALTHY_RESET: Duration = Duration::from_secs(5);
+
+/// Whether a direct screencopy run kept producing frames across `DIRECT_SCREENCOPY_HEALTHY_RESET`
+/// (not just one early frame followed by a long stall before exiting).
+fn direct_run_was_healthy(
+    first_frame_at: Option<Instant>,
+    last_frame_at: Option<Instant>,
+) -> bool {
+    matches!(
+        (first_frame_at, last_frame_at),
+        (Some(first), Some(last))
+            if last.saturating_duration_since(first) >= DIRECT_SCREENCOPY_HEALTHY_RESET
+    )
+}
 
 // Rotation is applied after scaling, matching wf-recorder's SHM path. Specifying
 // transpose_vaapi explicitly also prevents wf-recorder appending a CPU transpose.
@@ -759,8 +773,9 @@ pub fn spawn_desktop_video_streamer(
             let mut splitter = VideoFrameSplitter::new(cfg.codec);
             let mut buf = vec![0u8; 256 * 1024];
             let mut frames_this_run: u64 = 0;
+            let mut first_frame_at: Option<Instant> = None;
+            let mut last_frame_at: Option<Instant> = None;
             let mut restart_for_keyframe = false;
-            let run_started = Instant::now();
 
             // A loaded CPU can pause the encoder in the middle of writing a frame. Each frame cut
             // that way doubles the wait, up to the point where the next frame arrives first.
@@ -800,6 +815,9 @@ pub fn spawn_desktop_video_streamer(
                                     sender.try_send_video(ch, pkt);
                                     frame_index = frame_index.wrapping_add(1);
                                     frames_this_run += 1;
+                                    let now = Instant::now();
+                                    first_frame_at.get_or_insert(now);
+                                    last_frame_at = Some(now);
                                 }
                                 debug!(display = %display_id, encoder = enc_name, frames = frames_this_run, "ffmpeg desktop stream EOF");
                                 break;
@@ -811,6 +829,9 @@ pub fn spawn_desktop_video_streamer(
                                     sender.try_send_video(ch, pkt);
                                     frame_index = frame_index.wrapping_add(1);
                                     frames_this_run += 1;
+                                    let now = Instant::now();
+                                    first_frame_at.get_or_insert(now);
+                                    last_frame_at = Some(now);
                                 }
                                 if splitter.take_torn_flush() {
                                     au_idle_flush = (au_idle_flush * 2).min(AU_IDLE_FLUSH_MAX);
@@ -849,6 +870,9 @@ pub fn spawn_desktop_video_streamer(
                             sender.try_send_video(ch, pkt);
                             frame_index = frame_index.wrapping_add(1);
                             frames_this_run += 1;
+                            let now = Instant::now();
+                            first_frame_at.get_or_insert(now);
+                            last_frame_at = Some(now);
                         }
                     }
                 }
@@ -867,7 +891,7 @@ pub fn spawn_desktop_video_streamer(
                 continue;
             }
             if dma.is_some() || nvenc.is_some() {
-                if run_started.elapsed() >= Duration::from_secs(5) {
+                if direct_run_was_healthy(first_frame_at, last_frame_at) {
                     direct_retries = 0;
                 }
                 if frames_this_run > 0 && direct_retries < DIRECT_SCREENCOPY_MAX_RETRIES {
@@ -2460,6 +2484,22 @@ impl Reconnect {
 #[cfg(test)]
 mod direct_screencopy_tests {
     use super::*;
+
+    #[test]
+    fn direct_retry_reset_requires_sustained_frame_arrival() {
+        let t0 = Instant::now();
+        assert!(!direct_run_was_healthy(None, None));
+        // One early frame followed by a long stall must not reset the retry budget.
+        assert!(!direct_run_was_healthy(Some(t0), Some(t0)));
+        assert!(!direct_run_was_healthy(
+            Some(t0),
+            Some(t0 + Duration::from_millis(4_999))
+        ));
+        assert!(direct_run_was_healthy(
+            Some(t0),
+            Some(t0 + DIRECT_SCREENCOPY_HEALTHY_RESET)
+        ));
+    }
 
     #[tokio::test]
     async fn a_lost_frame_gets_one_idr_after_the_cooldown() {
