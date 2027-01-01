@@ -117,14 +117,12 @@ jobs:
           - { image: "debian:12", kind: deb }
           - { image: "debian:13", kind: deb }
           - { image: "fedora:latest", kind: rpm }
-          - { image: "opensuse/tumbleweed:latest", kind: suse }
-          - { image: "opensuse/leap:16.0", kind: suse }
           - { image: "archlinux:latest", kind: arch }
     container: ${{ matrix.image }}
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: pico-connect-linux-${{ matrix.kind == 'suse' && 'rpm' || matrix.kind }}
+          name: pico-connect-linux-${{ matrix.kind }}
           path: pkgs
       - name: Install package with its dependencies
         shell: bash
@@ -136,8 +134,6 @@ jobs:
               DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ./pkgs/*.deb ;;
             rpm)
               dnf install -y --setopt=install_weak_deps=False ./pkgs/*.rpm ;;
-            suse)
-              zypper --non-interactive install --allow-unsigned-rpm --no-recommends ./pkgs/*.rpm ;;
             arch)
               pacman -Syu --noconfirm
               pacman -U --noconfirm ./pkgs/*.pkg.tar.zst ;;

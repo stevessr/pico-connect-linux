@@ -6,7 +6,7 @@ PR、手动运行（Actions → Build → Run workflow）和 `v*` 标签会运�
    [`packaging/ci/check-binaries.sh`](../packaging/ci/check-binaries.sh) 会拒绝需要更新 glibc、带 RPATH 或有未解析库的文件。
 2. **发行版包**：`.deb`、`.rpm` 和 Arch 的 `.pkg.tar.zst`，都由解开的 tarball 经 [nfpm](https://nfpm.goreleaser.com/) 和
    [`packaging/nfpm.yaml`](../packaging/nfpm.yaml)（按发行版写依赖）生成。
-3. **安装测试**：在 Ubuntu 22.04/24.04、Debian 12/13、Fedora、openSUSE Tumbleweed/Leap 16、Arch 上连同依赖安装并启动。
+3. **安装测试**：在 Ubuntu 22.04/24.04、Debian 12/13、Fedora、Arch 上连同依赖安装并启动。
 4. **Nix**：用 [`nix/pico-connect-linux-bin.nix`](../nix/pico-connect-linux-bin.nix) 包装第 1 步的 tarball。
 5. **打 `vX.Y.Z` 标签**：创建一个草稿 GitHub release，附带以上所有文件和 `SHA256SUMS`。
 

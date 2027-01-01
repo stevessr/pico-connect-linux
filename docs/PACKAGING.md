@@ -7,8 +7,8 @@ Pull requests, manual runs (Actions → Build → Run workflow) and `v*` tags ru
    RPATH, or have unresolved libraries.
 2. **Distro packages** — `.deb`, `.rpm` and Arch `.pkg.tar.zst`, all made from the unpacked tarball by [`packaging/nfpm-package.sh`](../packaging/nfpm-package.sh) with
    [nfpm](https://nfpm.goreleaser.com/) and [`packaging/nfpm.yaml`](../packaging/nfpm.yaml) (dependencies per distro family).
-3. **Install tests** — each package is installed with its dependencies on Ubuntu 22.04/24.04, Debian 12/13, Fedora,
-   openSUSE Tumbleweed/Leap 16 and Arch, then started.
+3. **Install tests** — each package is installed with its dependencies on Ubuntu 22.04/24.04, Debian 12/13, Fedora
+   and Arch, then started.
 4. **Nix** — [`nix/pico-connect-linux-bin.nix`](../nix/pico-connect-linux-bin.nix) wraps the tarball from step 1.
 5. **Tag `vX.Y.Z`** — a draft GitHub release with all of the above and `SHA256SUMS`.
 
