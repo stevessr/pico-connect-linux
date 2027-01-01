@@ -29,6 +29,7 @@ layout(push_constant) uniform StreamAadtPush {
     int large_size;    // 1 if render_width >= 3000 else 0
     int decode_srgb;   // 1 if source view is UNORM holding sRGB values (needs sRGB->linear before SRGB RT)
     int aadt_mode;     // 0 = ET-AADT + Fixed-AADT Curve 1 (20.x), 1 = Fixed-AADT only (10.6 Curve 1/2)
+    int blend_layer;   // 0 for the opaque scene, 1 for alpha-blended overlays
 } pc;
 
 layout(location = 0) in vec2 in_uv;
@@ -104,6 +105,11 @@ vec3 srgb_to_linear(vec3 c) {
 // RGBA: alpha matters for overlay layers, which are blended over the scene.
 vec4 fetch_linear(vec2 uv) {
     vec4 rgba = clamp(texture(u_eye_tex, uv), vec4(0.0), vec4(1.0));
+    // SteamVR can submit a scene with meaningful RGB but undefined/zero alpha.
+    // Treat it as opaque before the downsampling filter weights any taps by alpha.
+    if (pc.blend_layer == 0) {
+        rgba.a = 1.0;
+    }
     if (pc.decode_srgb != 0) {
         rgba.rgb = srgb_to_linear(rgba.rgb);
     }
