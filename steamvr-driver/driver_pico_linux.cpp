@@ -1353,6 +1353,10 @@ public:
                 // return in < 5 us so vrcompositor never hits WaitForAcquire timeouts or crashes on exit!
                 return;
             } else {
+                // The first submission is the stream's base. If either eye failed to import,
+                // do not let the first surviving overlay take its place as an opaque scene.
+                if (active != &layers.front()) return;
+
                 job.frame = ++present_frame_;
                 job.layer_count = dp_valid_layers;
                 for (uint32_t li = 0; li < dp_valid_layers; ++li) {
