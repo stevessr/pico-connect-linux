@@ -264,8 +264,10 @@ struct StreamAadtPush {
     int32_t large_size;  // 1 if render_w >= 3000 else 0
     int32_t decode_srgb; // 1 if source is UNORM holding sRGB values
     int32_t aadt_mode;   // 0 = ET+Fixed, 1 = Fixed only (10.6 Curve 1/2)
+    int32_t blend_layer; // alpha is meaningful only when blending a layer over the scene
 };
-static_assert(sizeof(StreamAadtPush) == 36, "StreamAadtPush must be 36 bytes");
+static_assert(sizeof(StreamAadtPush) == 40, "StreamAadtPush must be 40 bytes");
+static_assert(offsetof(StreamAadtPush, blend_layer) == 36);
 
 // KeyStateBitmask from ps_common.pdb
 constexpr uint32_t kBtnAXClick = 1u << 0;
@@ -1351,6 +1353,10 @@ public:
                 // return in < 5 us so vrcompositor never hits WaitForAcquire timeouts or crashes on exit!
                 return;
             } else {
+                // The first submission is the stream's base. If either eye failed to import,
+                // do not let the first surviving overlay take its place as an opaque scene.
+                if (active != &layers.front()) return;
+
                 job.frame = ++present_frame_;
                 job.layer_count = dp_valid_layers;
                 for (uint32_t li = 0; li < dp_valid_layers; ++li) {
@@ -2917,6 +2923,7 @@ private:
                 pc_l.large_size = aadt_large ? 1 : 0;
                 pc_l.decode_srgb = needs_srgb_decode(layer.tl.format);
                 pc_l.aadt_mode = static_cast<int32_t>(aadt_mode);
+                pc_l.blend_layer = li != 0u;
                 pfn_cmd_push_const_(cmd_buf_, aadt_pipe_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
                                     0, sizeof(pc_l), &pc_l);
                 pfn_cmd_draw_(cmd_buf_, 3, 1, 0, 0);
@@ -2934,6 +2941,7 @@ private:
                 pc_r.large_size = aadt_large ? 1 : 0;
                 pc_r.decode_srgb = needs_srgb_decode(layer.tr.format);
                 pc_r.aadt_mode = static_cast<int32_t>(aadt_mode);
+                pc_r.blend_layer = li != 0u;
                 pfn_cmd_push_const_(cmd_buf_, aadt_pipe_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
                                     0, sizeof(pc_r), &pc_r);
                 pfn_cmd_draw_(cmd_buf_, 3, 1, 0, 0);
