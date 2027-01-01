@@ -634,8 +634,8 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             item(
                 k,
                 s.t(
-                    "头显音频设备（空闲时自动移除）",
-                    "Headset audio devices (removed when idle)",
+                    "头显音频设备（断开后保留）",
+                    "Headset audio devices (kept after disconnect)",
                 ),
                 Button::new(s.t("移除", "Remove"))
                     .variant(ButtonVariant::Ghost)

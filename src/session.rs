@@ -380,12 +380,12 @@ fn cap_refresh_rates(displays: &[DisplayInfo], fps: u32) -> Vec<DisplayInfo> {
 /// `StartDisplayDetectResponse` lets us publish the real resolution via `UpdateDisplayLayoutEvent`
 /// as soon as the main display starts streaming (~100 ms), prompting Space Pro's live layout
 /// handler (`handleDisplayLayoutChanged`) to resize the anchor before the first side window is
-/// placed.
+/// placed. Other headsets do not place windows this way and get the real size from the start.
 fn prepare_initial_hmd_displays(
-    is_connect10: bool,
+    model: HeadsetModel,
     mut displays: Vec<DisplayInfo>,
 ) -> (Vec<DisplayInfo>, Option<String>) {
-    if is_connect10 || displays.len() <= 1 {
+    if model != HeadsetModel::PicoSpacePro || displays.len() <= 1 {
         return (displays, None);
     }
     let mut nudged_id = None;
@@ -3047,7 +3047,7 @@ impl PeerSession {
                     "StartDisplayDetectRequest"
                 );
                 let (detect_displays, nudged_anchor) = prepare_initial_hmd_displays(
-                    self.connect10(),
+                    self.hmd_model(),
                     self.displays_for_hmd(&self.displays),
                 );
                 self.pending_anchor_layout_refresh = nudged_anchor;
@@ -6464,22 +6464,32 @@ mod refresh_cap_tests {
             ..Default::default()
         };
 
-        let (out, nudged) =
-            prepare_initial_hmd_displays(false, vec![side.clone(), wide_main.clone()]);
+        let (out, nudged) = prepare_initial_hmd_displays(
+            HeadsetModel::PicoSpacePro,
+            vec![side.clone(), wide_main.clone()],
+        );
         assert_eq!(nudged.as_deref(), Some("1"));
         assert_eq!(out[0].current_resolution.unwrap().width, 2304.0);
         assert_eq!(out[1].current_resolution.unwrap().width, 2560.0);
         assert_eq!(out[1].current_resolution.unwrap().height, 1600.0);
 
-        // Single display or legacy Connect10 is untouched.
+        // A single display is untouched.
         let (single_out, single_nudged) =
-            prepare_initial_hmd_displays(false, vec![wide_main.clone()]);
+            prepare_initial_hmd_displays(HeadsetModel::PicoSpacePro, vec![wide_main.clone()]);
         assert_eq!(single_nudged, None);
         assert_eq!(single_out[0].current_resolution.unwrap().width, 3072.0);
 
-        let (c10_out, c10_nudged) = prepare_initial_hmd_displays(true, vec![side, wide_main]);
-        assert_eq!(c10_nudged, None);
-        assert_eq!(c10_out[1].current_resolution.unwrap().width, 3072.0);
+        // So is every other headset.
+        for model in [
+            HeadsetModel::Pico4Ultra,
+            HeadsetModel::Pico4,
+            HeadsetModel::Unknown,
+        ] {
+            let (out, nudged) =
+                prepare_initial_hmd_displays(model, vec![side.clone(), wide_main.clone()]);
+            assert_eq!(nudged, None);
+            assert_eq!(out[1].current_resolution.unwrap().width, 3072.0);
+        }
     }
 }
 

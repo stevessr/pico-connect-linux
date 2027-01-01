@@ -1093,6 +1093,7 @@ impl VirtualDisplayManager {
         });
     }
 
+    /// Look up the Hyprland headless Wayland output name (`pico-v1`, ...) for a virtual display.
     pub async fn hyprland_output(&self, display_id: &str) -> Option<String> {
         self.inner
             .lock()

@@ -247,7 +247,7 @@ impl RuntimeHandle {
             self.rt.spawn(async move {
                 tokio::join!(
                     mgr.close_all(),
-                    crate::media::audio::remove_headset_devices_on_stop(),
+                    crate::media::audio::restore_audio_routing(),
                 );
             });
         }
@@ -258,7 +258,7 @@ impl RuntimeHandle {
         self.cleanup_started.store(true, Ordering::Release);
         tokio::join!(
             self.vdisp_mgr.close_all(),
-            crate::media::audio::remove_headset_devices_on_stop(),
+            crate::media::audio::restore_audio_routing(),
         );
     }
 
