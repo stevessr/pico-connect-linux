@@ -7,17 +7,223 @@
 //! opening the ScreenCast portal, and remove it via `hyprctl output remove <name>` when closed.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
-use tracing::{info, warn};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::watch;
+use tracing::{debug, info, warn};
 
 use super::display::LogicalMonitorRect;
 use crate::proto::ps_rpc::pico_connect::{DisplayInfo, DisplayType, Resolution};
 
 pub(super) const VIRTUAL_PREFIX: &str = "pico-v";
+
+/// Desired Hyprland monitor configuration for a PICO-owned headless virtual output (`pico-v1`, ...),
+/// kept so it can be re-applied whenever Hyprland reloads its config (e.g. theme switches).
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct HeadlessOutputSpec {
+    pub name: String,
+    pub mode: String,
+    pub position: String,
+    pub scale: f64,
+    pub transform: i32,
+}
+
+fn layout_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn headless_spec_overrides() -> &'static Mutex<HashMap<String, HeadlessOutputSpec>> {
+    static OVERRIDES: OnceLock<Mutex<HashMap<String, HeadlessOutputSpec>>> = OnceLock::new();
+    OVERRIDES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn record_headless_override(spec: HeadlessOutputSpec) {
+    if let Ok(mut map) = headless_spec_overrides().lock() {
+        map.insert(spec.name.clone(), spec);
+    }
+}
+
+fn clear_headless_override(name: &str) {
+    if let Ok(mut map) = headless_spec_overrides().lock() {
+        map.remove(name);
+    }
+}
+
+pub(super) fn override_for_output(name: &str) -> Option<HeadlessOutputSpec> {
+    headless_spec_overrides()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(name).cloned())
+}
+
+pub(super) fn virtual_output_sort_key(name: &str) -> (u64, &str) {
+    let slot = name
+        .strip_prefix(VIRTUAL_PREFIX)
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(u64::MAX);
+    (slot, name)
+}
+
+fn event_socket_path_from(xdg_runtime_dir: Option<&str>, sig: Option<&str>) -> Option<PathBuf> {
+    let sig = sig.map(str::trim).filter(|s| !s.is_empty())?;
+    let base = xdg_runtime_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"));
+    Some(base.join("hypr").join(sig).join(".socket2.sock"))
+}
+
+pub(super) fn event_socket_path() -> Option<PathBuf> {
+    let xdg = std::env::var("XDG_RUNTIME_DIR").ok();
+    let sig = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok();
+    event_socket_path_from(xdg.as_deref(), sig.as_deref())
+}
+
+pub(super) fn is_config_reloaded_event(line: &str) -> bool {
+    line.starts_with("configreloaded>>")
+}
+
+/// Watch Hyprland's IPC event socket (`.socket2.sock`) and invoke `on_reload` whenever
+/// `configreloaded>>` arrives (reconnecting on socket drops and stopping cleanly on `stop_rx`).
+pub(super) async fn watch_config_reloaded_socket<F, Fut>(
+    path: PathBuf,
+    mut stop_rx: watch::Receiver<bool>,
+    mut on_reload: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    let mut backoff = Duration::from_millis(500);
+    while !*stop_rx.borrow() {
+        let connect = tokio::select! {
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
+                    break;
+                }
+                continue;
+            }
+            res = UnixStream::connect(&path) => res,
+        };
+        let stream = match connect {
+            Ok(s) => s,
+            Err(e) => {
+                debug!(path = %path.display(), "Hyprland event socket connect failed: {e}");
+                tokio::select! {
+                    res = stop_rx.changed() => {
+                        if res.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(backoff) => {}
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(2));
+                continue;
+            }
+        };
+        backoff = Duration::from_millis(500);
+        // Re-apply on every connection (including the first) in case a reload happened while the
+        // event socket was unavailable before connecting or during a reconnect.
+        on_reload().await;
+
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let read = tokio::select! {
+                res = stop_rx.changed() => {
+                    if res.is_err() || *stop_rx.borrow() {
+                        return;
+                    }
+                    continue;
+                }
+                res = reader.read_line(&mut line) => res,
+            };
+            match read {
+                Ok(0) => {
+                    debug!(path = %path.display(), "Hyprland event socket closed; reconnecting");
+                    break;
+                }
+                Ok(_) => {
+                    if is_config_reloaded_event(&line) {
+                        on_reload().await;
+                    }
+                }
+                Err(e) => {
+                    debug!(path = %path.display(), "Hyprland event socket read failed: {e}");
+                    break;
+                }
+            }
+        }
+        tokio::select! {
+            res = stop_rx.changed() => {
+                if res.is_err() || *stop_rx.borrow() {
+                    break;
+                }
+            }
+            _ = tokio::time::sleep(backoff) => {}
+        }
+    }
+}
+
+/// Re-apply saved mode/position/scale rules for active PICO headless outputs after a Hyprland
+/// config reload (which wipes runtime `hl.monitor(...)` overrides and falls back to `monitors.lua`).
+pub(super) fn reapply_headless_outputs(specs: &[HeadlessOutputSpec]) -> usize {
+    if specs.is_empty() {
+        return 0;
+    }
+    let _layout_guard = layout_lock().lock().unwrap_or_else(|e| e.into_inner());
+    let existing = match query_monitors() {
+        Ok(m) => m,
+        Err(e) => {
+            warn!("failed to query Hyprland monitors after config reload: {e:#}");
+            return 0;
+        }
+    };
+    let mut applied = 0usize;
+    for base in specs {
+        let spec = override_for_output(&base.name).unwrap_or_else(|| base.clone());
+        if !existing.iter().any(|m| m.name == spec.name) {
+            continue;
+        }
+        match configure_monitor(
+            &spec.name,
+            &spec.mode,
+            &spec.position,
+            spec.scale,
+            spec.transform,
+        ) {
+            Ok(()) => {
+                applied += 1;
+            }
+            Err(e) => {
+                warn!(
+                    output = %spec.name,
+                    mode = %spec.mode,
+                    pos = %spec.position,
+                    scale = spec.scale,
+                    "failed to restore Hyprland virtual output after config reload: {e:#}"
+                );
+            }
+        }
+    }
+    if applied > 0 {
+        info!(
+            applied,
+            "restored Hyprland virtual display config after configreloaded"
+        );
+    }
+    applied
+}
 
 /// Piecewise logical-to-physical (or physical-to-logical) axis mapping.
 /// Keeps mixed-scale and HiDPI monitors contiguous and non-overlapping in PICO's
@@ -476,6 +682,7 @@ fn configure_monitor(
 /// Apply display `origin_x`/`origin_y` coordinates back to Hyprland (both physical and headless
 /// virtual outputs). No-op when Hyprland's current positions already match.
 pub(super) fn apply_layout(displays: &[DisplayInfo]) -> Result<String> {
+    let _layout_guard = layout_lock().lock().unwrap_or_else(|e| e.into_inner());
     let monitors = query_monitors()?;
     let targets = logical_targets_from_physical(&monitors, displays);
     if targets.is_empty() {
@@ -509,6 +716,15 @@ pub(super) fn apply_layout(displays: &[DisplayInfo]) -> Result<String> {
         let pos = format!("{tx}x{ty}");
         let scale = if m.scale > 0.0 { m.scale } else { 1.0 };
         configure_monitor(&m.name, &mode, &pos, scale, m.transform)?;
+        if m.name.starts_with(VIRTUAL_PREFIX) {
+            record_headless_override(HeadlessOutputSpec {
+                name: m.name.clone(),
+                mode,
+                position: pos,
+                scale,
+                transform: m.transform,
+            });
+        }
         configured += 1;
     }
     info!(configured, "synced display layout via Hyprland");
@@ -606,28 +822,43 @@ fn next_headless_position(existing: &[Monitor], name: &str, logical_width: i32) 
     }
 }
 
-/// Max physical width for Hyprland headless virtual outputs so PICO Space Pro's post-spawn
+/// Max physical dimensions for Hyprland headless virtual outputs so PICO Space Pro's post-spawn
 /// container resize stays within its initial `2560x1440` placement box (`placementOffset = 64`)
-/// and never expands into the neighboring window. For a 4K@2x monitor this yields
-/// `2560x1440@1.333333` (160/120, exact `wp_fractional_scale_v1`), preserving the exact
-/// `1920x1080` logical size and cursor height.
+/// and never expands into the neighboring window. For a 4K@2x monitor (16:9) this yields
+/// `2560x1440@1.333333` (160/120, exact `1920x1080` logical); for a 3072x1920@2x panel (16:10)
+/// this yields `2304x1440@1.5` (180/120, exact `1536x960` logical).
 const MAX_HEADLESS_WIDTH: u32 = 2560;
+const MAX_HEADLESS_HEIGHT: u32 = 1440;
 
 fn headless_mode_for_monitor(m: &Monitor) -> (u32, u32, f64) {
     let raw_w = (m.width.max(320) as u32) & !1;
     let raw_h = (m.height.max(240) as u32) & !1;
     let raw_s = if m.scale > 0.0 { m.scale } else { 1.0 };
-    let cap = std::env::var("PICO_HYPRLAND_VIRTUAL_MAX_WIDTH")
+    let cap_w = std::env::var("PICO_HYPRLAND_VIRTUAL_MAX_WIDTH")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(MAX_HEADLESS_WIDTH);
-    if cap == 0 || raw_w <= cap {
+    let cap_h = std::env::var("PICO_HYPRLAND_VIRTUAL_MAX_HEIGHT")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(MAX_HEADLESS_HEIGHT);
+    let ratio_w = if cap_w > 0 && raw_w > cap_w {
+        f64::from(cap_w) / f64::from(raw_w)
+    } else {
+        1.0
+    };
+    let ratio_h = if cap_h > 0 && raw_h > cap_h {
+        f64::from(cap_h) / f64::from(raw_h)
+    } else {
+        1.0
+    };
+    let ratio = ratio_w.min(ratio_h);
+    if ratio >= 1.0 {
         return (raw_w, raw_h, raw_s);
     }
-    let ratio = f64::from(cap) / f64::from(raw_w);
-    let w = (cap & !1).max(320);
+    let w = (((f64::from(raw_w) * ratio).round() as u32) & !1).max(320);
     let h = (((f64::from(raw_h) * ratio).round() as u32) & !1).max(240);
-    // Snap to 1/120 increments (Wayland wp_fractional_scale_v1 native grid, e.g. 4/3 = 160/120).
+    // Snap to 1/120 increments (Wayland wp_fractional_scale_v1 native grid, e.g. 4/3 = 160/120, 3/2 = 180/120).
     let s = ((raw_s * ratio * 120.0).round() / 120.0).max(1.0);
     let s = (s * 1_000_000.0).round() / 1_000_000.0;
     (w, h, s)
@@ -642,8 +873,10 @@ pub(super) fn create_headless_output(
     default_width: u32,
     default_height: u32,
     fps: u32,
-) -> Result<(Option<Monitor>, (f32, f32))> {
+) -> Result<(Option<Monitor>, (f32, f32), HeadlessOutputSpec)> {
+    let _layout_guard = layout_lock().lock().unwrap_or_else(|e| e.into_inner());
     let fps = fps.max(60);
+    clear_headless_override(name);
     let mut existing = query_monitors().unwrap_or_default();
     let (width, height, scale) = match internal_monitor(&existing) {
         Some(m) => headless_mode_for_monitor(m),
@@ -652,7 +885,7 @@ pub(super) fn create_headless_output(
 
     // A previous run that crashed may have left this output behind; creating it again fails.
     if existing.iter().any(|m| m.name == name) {
-        remove_headless_output(name);
+        remove_headless_output_locked(name);
         let deadline = Instant::now() + Duration::from_millis(500);
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(30));
@@ -721,18 +954,31 @@ pub(super) fn create_headless_output(
         };
         (fallback_x, 0.0)
     });
+    let spec = HeadlessOutputSpec {
+        name: name.to_string(),
+        mode,
+        position: target_pos,
+        scale,
+        transform: 0,
+    };
     info!(
         output = name,
-        target_pos = %target_pos,
+        target_pos = %spec.position,
         geometry = ?mon.as_ref().map(|m| (m.x, m.y, m.width, m.height, m.scale)),
         physical_origin = ?phys_origin,
         "created Hyprland headless virtual output"
     );
-    Ok((mon, phys_origin))
+    Ok((mon, phys_origin, spec))
 }
 
 /// Remove a previously created Hyprland headless virtual output.
 pub(super) fn remove_headless_output(name: &str) {
+    let _layout_guard = layout_lock().lock().unwrap_or_else(|e| e.into_inner());
+    remove_headless_output_locked(name);
+}
+
+fn remove_headless_output_locked(name: &str) {
+    clear_headless_override(name);
     match Command::new("hyprctl")
         .args(["output", "remove", name])
         .output()
@@ -819,24 +1065,21 @@ mod tests {
 
         // Anchor with explicit offset (e.g. eDP-1 at 192x720) aligns flush on anchor's row.
         let edp = vec![mon("eDP-1", 192, 720, 3072, 1920, 2.0, true)];
-        assert_eq!(
-            headless_mode_for_monitor(&edp[0]),
-            (2560, 1600, 1.666667)
-        );
+        assert_eq!(headless_mode_for_monitor(&edp[0]), (2304, 1440, 1.5));
         assert_eq!(
             next_headless_position(&edp, "pico-v1", 1536),
             ("-1344x720".into(), true)
         );
         let edp_plus_v1 = vec![
             mon("eDP-1", 192, 720, 3072, 1920, 2.0, true),
-            mon("pico-v1", -1344, 720, 2560, 1600, 1.666667, false),
+            mon("pico-v1", -1344, 720, 2304, 1440, 1.5, false),
         ];
         assert_eq!(
             next_headless_position(&edp_plus_v1, "pico-v2", 1536),
             ("1728x720".into(), false)
         );
         let edp_origins = physical_origins(&edp_plus_v1);
-        assert_eq!(edp_origins["pico-v1"], (-2560.0, 0.0));
+        assert_eq!(edp_origins["pico-v1"], (-2304.0, 0.0));
         assert_eq!(edp_origins["eDP-1"], (0.0, 0.0));
     }
 
@@ -923,5 +1166,124 @@ mod tests {
         assert_eq!(targets["HDMI-A-1"], (0, 0));
         assert_eq!(targets["eDP-1"], (192, 1080));
         assert_eq!(targets["pico-v1"], (1920, 0));
+    }
+
+    #[test]
+    fn config_reloaded_event_and_socket_helpers() {
+        assert!(is_config_reloaded_event("configreloaded>>\n"));
+        assert!(is_config_reloaded_event("configreloaded>>"));
+        assert!(!is_config_reloaded_event("monitoradded>>HDMI-A-1\n"));
+        assert!(!is_config_reloaded_event("configreloaded"));
+        assert!(!is_config_reloaded_event(""));
+
+        assert_eq!(
+            event_socket_path_from(Some("/run/user/1000"), Some("abc_123")),
+            Some(PathBuf::from("/run/user/1000/hypr/abc_123/.socket2.sock"))
+        );
+        assert_eq!(
+            event_socket_path_from(None, Some("abc_123")),
+            Some(PathBuf::from("/tmp/hypr/abc_123/.socket2.sock"))
+        );
+        assert_eq!(event_socket_path_from(Some("/run/user/1000"), Some("")), None);
+
+        let mut names = vec!["pico-v10", "pico-v2", "pico-v1"];
+        names.sort_by_key(|n| virtual_output_sort_key(n));
+        assert_eq!(names, vec!["pico-v1", "pico-v2", "pico-v10"]);
+    }
+
+    #[test]
+    fn headless_spec_override_records_and_clears() {
+        let name = "pico-v999-test";
+        clear_headless_override(name);
+        assert_eq!(override_for_output(name), None);
+        let spec = HeadlessOutputSpec {
+            name: name.to_string(),
+            mode: "2560x1440@60".to_string(),
+            position: "-1920x0".to_string(),
+            scale: 1.333333,
+            transform: 0,
+        };
+        record_headless_override(spec.clone());
+        assert_eq!(override_for_output(name), Some(spec));
+        clear_headless_override(name);
+        assert_eq!(override_for_output(name), None);
+    }
+
+    #[tokio::test]
+    async fn watch_config_reloaded_socket_handles_events_reconnect_and_stop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::UnixListener;
+
+        let path = std::env::temp_dir().join(format!(
+            "pico-hypr-socket2-test-{}.sock",
+            uuid::Uuid::new_v4()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let (stop_tx, stop_rx) = watch::channel(false);
+
+        let watcher = tokio::spawn({
+            let path = path.clone();
+            let reloads = Arc::clone(&reloads);
+            let notify = Arc::clone(&notify);
+            async move {
+                watch_config_reloaded_socket(path, stop_rx, move || {
+                    let reloads = Arc::clone(&reloads);
+                    let notify = Arc::clone(&notify);
+                    async move {
+                        reloads.fetch_add(1, Ordering::SeqCst);
+                        notify.notify_one();
+                    }
+                })
+                .await;
+            }
+        });
+
+        // 1st connection: initial connect re-applies in case a reload happened before connect,
+        // then unrelated events are ignored and configreloaded>> triggers another re-apply.
+        let (mut conn1, _) = listener.accept().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), notify.notified())
+            .await
+            .unwrap();
+        assert_eq!(reloads.load(Ordering::SeqCst), 1);
+
+        conn1
+            .write_all(b"workspace>>2\nmonitoradded>>pico-v1\n")
+            .await
+            .unwrap();
+        conn1.write_all(b"configreloaded>>\n").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), notify.notified())
+            .await
+            .unwrap();
+        assert_eq!(reloads.load(Ordering::SeqCst), 2);
+
+        // Drop connection and verify reconnect re-applies once.
+        drop(conn1);
+        let (mut conn2, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), notify.notified())
+            .await
+            .unwrap();
+        assert_eq!(reloads.load(Ordering::SeqCst), 3);
+
+        conn2.write_all(b"configreloaded>>\n").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), notify.notified())
+            .await
+            .unwrap();
+        assert_eq!(reloads.load(Ordering::SeqCst), 4);
+
+        let _ = stop_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), watcher)
+            .await
+            .unwrap()
+            .unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 }

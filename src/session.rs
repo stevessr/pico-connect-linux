@@ -373,6 +373,44 @@ fn cap_refresh_rates(displays: &[DisplayInfo], fps: u32) -> Vec<DisplayInfo> {
         .collect()
 }
 
+/// Space Pro creates every new `RemoteDesktop` container at a default `2560x1440` box and only
+/// resizes it to the display's calculated size ~600 ms after `onResume`, while its multi-display
+/// reconnect launcher places the first side window ~300 ms after focus. When the main anchor
+/// display is wider than `2560`, advertising it temporarily at width `2560` in
+/// `StartDisplayDetectResponse` lets us publish the real resolution via `UpdateDisplayLayoutEvent`
+/// as soon as the main display starts streaming (~100 ms), prompting Space Pro's live layout
+/// handler (`handleDisplayLayoutChanged`) to resize the anchor before the first side window is
+/// placed. Other headsets do not place windows this way and get the real size from the start.
+fn prepare_initial_hmd_displays(
+    model: HeadsetModel,
+    mut displays: Vec<DisplayInfo>,
+) -> (Vec<DisplayInfo>, Option<String>) {
+    if model != HeadsetModel::PicoSpacePro || displays.len() <= 1 {
+        return (displays, None);
+    }
+    let mut nudged_id = None;
+    for d in &mut displays {
+        if !d.main_display {
+            continue;
+        }
+        if let Some(res) = d.current_resolution.as_mut()
+            && res.width.is_finite()
+            && res.height.is_finite()
+            && res.width > 2560.0
+            && res.height > 0.0
+        {
+            let scaled_h = ((res.height as f64 * (2560.0 / res.width as f64)).round() as u32 & !1)
+                .max(240) as f32;
+            res.width = 2560.0;
+            res.height = scaled_h;
+            d.resolution_list = vec![*res];
+            nudged_id = Some(d.display_id.clone());
+        }
+        break;
+    }
+    (displays, nudged_id)
+}
+
 /// Build the default advertised PC device name using the system hostname (e.g. `my-pc (Linux)`).
 pub fn default_device_name() -> String {
     #[cfg(unix)]
@@ -806,6 +844,9 @@ pub struct PeerSession {
     rpc_first_dial: bool,
     channel_roles: HashMap<u8, ChannelRole>,
     displays: Vec<DisplayInfo>,
+    /// Main anchor display whose initial `StartDisplayDetectResponse` width was transiently capped
+    /// to `2560` so an early `UpdateDisplayLayoutEvent` triggers an immediate live anchor resize.
+    pending_anchor_layout_refresh: Option<String>,
     /// PCH window mappings successfully sent to this headset.
     pch_window_maps: BTreeMap<String, PchWindowMapEvent>,
     /// True once any mapping was sent. The headset only gets them when it opens the desktop;
@@ -941,6 +982,7 @@ impl PeerSession {
             rpc_first_dial: false,
             channel_roles: HashMap::new(),
             displays: initial_displays,
+            pending_anchor_layout_refresh: None,
             pch_window_maps: BTreeMap::new(),
             pch_maps_sent: false,
             active_desktop: HashMap::new(),
@@ -3004,10 +3046,15 @@ impl PeerSession {
                     )).collect::<Vec<_>>(),
                     "StartDisplayDetectRequest"
                 );
+                let (detect_displays, nudged_anchor) = prepare_initial_hmd_displays(
+                    self.hmd_model(),
+                    self.displays_for_hmd(&self.displays),
+                );
+                self.pending_anchor_layout_refresh = nudged_anchor;
                 let resp = StartDisplayDetectResponse {
                     request_id: req.request_id,
                     result: ok_result(),
-                    display_infos: self.displays_for_hmd(&self.displays),
+                    display_infos: detect_displays,
                 };
                 self.reply_event(
                     reply_req_id,
@@ -3230,6 +3277,28 @@ impl PeerSession {
                     &resp,
                 )
                 .await?;
+                if let Some(anchor_id) = self.pending_anchor_layout_refresh.as_deref()
+                    && req
+                        .streaming_params
+                        .iter()
+                        .any(|p| p.display_id == anchor_id)
+                {
+                    let anchor_id = self
+                        .pending_anchor_layout_refresh
+                        .take()
+                        .unwrap_or_default();
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    info!(
+                        display_id = %anchor_id,
+                        "publishing real display layout after initial anchor stream start"
+                    );
+                    if let Err(e) = self.publish_display_layout().await {
+                        warn!(
+                            ?e,
+                            "failed to publish real layout after anchor stream start"
+                        );
+                    }
+                }
             }
             event_types::CHANGE_DISPLAY_STREAMING_PARAM_REQ => {
                 let req = ChangeDisplayStreamingParamRequest::decode(em.contents.as_slice())?;
@@ -5289,6 +5358,7 @@ impl PeerSession {
 
     fn stop_desktop_streaming(&mut self) {
         self.input.release_buttons();
+        self.pending_anchor_layout_refresh = None;
         if let Some(ch) = self.desktop_event_channel.take() {
             self.channel_roles.remove(&ch);
         }
@@ -6369,6 +6439,57 @@ mod refresh_cap_tests {
         let rates: Vec<i32> = out.iter().map(|d| d.refresh_rate_khz).collect();
         assert_eq!(rates, [90_000, 60_000, 90_000]);
         assert_eq!(out[0].display_id, "1");
+    }
+
+    #[test]
+    fn initial_multi_display_detect_nudges_wide_main_display_only() {
+        let wide_main = DisplayInfo {
+            display_id: "1".into(),
+            main_display: true,
+            current_resolution: Some(Resolution {
+                width: 3072.0,
+                height: 1920.0,
+                scale: 1.0,
+            }),
+            ..Default::default()
+        };
+        let side = DisplayInfo {
+            display_id: "201".into(),
+            main_display: false,
+            current_resolution: Some(Resolution {
+                width: 2304.0,
+                height: 1440.0,
+                scale: 1.0,
+            }),
+            ..Default::default()
+        };
+
+        let (out, nudged) = prepare_initial_hmd_displays(
+            HeadsetModel::PicoSpacePro,
+            vec![side.clone(), wide_main.clone()],
+        );
+        assert_eq!(nudged.as_deref(), Some("1"));
+        assert_eq!(out[0].current_resolution.unwrap().width, 2304.0);
+        assert_eq!(out[1].current_resolution.unwrap().width, 2560.0);
+        assert_eq!(out[1].current_resolution.unwrap().height, 1600.0);
+
+        // A single display is untouched.
+        let (single_out, single_nudged) =
+            prepare_initial_hmd_displays(HeadsetModel::PicoSpacePro, vec![wide_main.clone()]);
+        assert_eq!(single_nudged, None);
+        assert_eq!(single_out[0].current_resolution.unwrap().width, 3072.0);
+
+        // So is every other headset.
+        for model in [
+            HeadsetModel::Pico4Ultra,
+            HeadsetModel::Pico4,
+            HeadsetModel::Unknown,
+        ] {
+            let (out, nudged) =
+                prepare_initial_hmd_displays(model, vec![side.clone(), wide_main.clone()]);
+            assert_eq!(nudged, None);
+            assert_eq!(out[1].current_resolution.unwrap().width, 3072.0);
+        }
     }
 }
 

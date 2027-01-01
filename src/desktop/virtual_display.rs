@@ -71,6 +71,8 @@ pub struct ActiveVirtualDisplay {
     session: Option<Arc<Session<Screencast>>>,
     /// Hyprland headless output name (`pico-v1`, ...) to remove when this display closes.
     hyprland_output: Option<String>,
+    /// Desired Hyprland mode/position/scale to restore if Hyprland reloads its config.
+    hyprland_spec: Option<hyprland::HeadlessOutputSpec>,
     wayfire_output: Option<HeadlessOutput>,
     wayfire_portal_output: Option<HeadlessOutput>,
 }
@@ -165,7 +167,7 @@ impl Default for VirtualDisplayManager {
             pending_wayfire_portal_cleanup: Arc::new(Mutex::new(HashMap::new())),
             portal_input: None,
             shared: Arc::new(watch::channel(None).0),
-            next_id: Arc::new(AtomicU64::new(1)),
+            next_id: Arc::new(AtomicU64::new(0)),
         }
     }
 }
@@ -222,10 +224,10 @@ fn save_wayfire_virtual_token(path: &std::path::Path, token: &str) -> Result<()>
     result.context("saving the Wayfire virtual restore token")
 }
 
-/// Pick the lowest unused `pico-v<N>` output name (`pico-v1`, `pico-v2`, ...) so closing and
-/// recreating a virtual display reuses freed names instead of incrementing forever (`pico-v3`,
-/// `pico-v4`, ...), while internal `display_id` remains monotonic to avoid headset RPC races.
-fn next_hyprland_output_name(active: &HashMap<String, ActiveVirtualDisplay>) -> String {
+/// Pick the lowest unused `pico-v<N>` slot (`1`, `2`, ...) and output name (`pico-v1`,
+/// `pico-v2`, ...) so closing and recreating a virtual display reuses freed names instead of
+/// incrementing forever (`pico-v3`, `pico-v4`, ...).
+fn next_hyprland_slot(active: &HashMap<String, ActiveVirtualDisplay>) -> (u64, String) {
     let mut slot = 1u64;
     loop {
         let candidate = format!("{}{slot}", hyprland::VIRTUAL_PREFIX);
@@ -233,9 +235,35 @@ fn next_hyprland_output_name(active: &HashMap<String, ActiveVirtualDisplay>) -> 
             .values()
             .any(|v| v.hyprland_output.as_deref() == Some(candidate.as_str()));
         if !in_use {
-            return candidate;
+            return (slot, candidate);
         }
         slot += 1;
+    }
+}
+
+#[cfg(test)]
+fn next_hyprland_output_name(active: &HashMap<String, ActiveVirtualDisplay>) -> String {
+    next_hyprland_slot(active).1
+}
+
+/// Build a numeric virtual `display_id` for `slot` (`1` = left, `2` = right, ...) whose Java
+/// `HashMap`/`ConcurrentHashMap` bucket (`(h ^ (h >>> 16)) & (cap - 1)`) increases strictly with
+/// `slot` across all 8 generations for both `cap = 16` and `cap = 32` (and stays above physical
+/// IDs `"1"`, `"2"`).
+///
+/// PICO Space Pro stores displays in a Java hash map keyed by `display_id` and on reconnect opens
+/// secondary displays in hash-bucket order (`slot=1 -> Left`, `slot=2 -> Right`). IDs `1001, 1002`
+/// have `hash >>> 16 == 23` (low bits `0b111`), which XOR-reverses their buckets (`1002` at 6
+/// before `1001` at 7) and swaps Left/Right on every reconnect. 3-digit IDs `(g+2)*100 + g*10 + s`
+/// (`201..979`) have `hash < 65536` (`h >>> 16 == 0`) and `961*(g+2) + 31*g ≡ 2 (mod 32)`, so
+/// slot `s` lands at bucket `(s + 2) % 16` / `(s + 18) % 32` for every generation `g = 0..8`.
+fn virtual_display_id_for_slot(slot: u64, generation: u64) -> String {
+    if (1..=9).contains(&slot) {
+        let g = generation % 8;
+        let id = (g + 2) * 100 + g * 10 + slot;
+        id.to_string()
+    } else {
+        (1000 + generation * 16 + slot).to_string()
     }
 }
 
@@ -287,8 +315,9 @@ impl VirtualDisplayManager {
         height: u32,
         fps: u32,
     ) -> Result<(DisplayInfo, Option<u32>)> {
-        let idx = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let display_id = (1000 + idx).to_string();
+        let generation = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let default_slot = (generation % 9) + 1;
+        let display_id = virtual_display_id_for_slot(default_slot, generation);
         if wayfire::is_wayfire() {
             let _creation = self.wayfire_virtual_creation.lock().await;
             self.retry_wayfire_portal_cleanup().await;
@@ -312,6 +341,7 @@ impl VirtualDisplayManager {
                     proxy: None,
                     session: None,
                     hyprland_output: None,
+                    hyprland_spec: None,
                     wayfire_output: Some(output),
                     wayfire_portal_output: None,
                 },
@@ -326,12 +356,13 @@ impl VirtualDisplayManager {
         // and hyprland-preview-share-picker (which panics on headless outputs).
         if hyprland::active() {
             let _creation = self.hyprland_virtual_creation.lock().await;
-            let output_name = {
+            let (slot, output_name) = {
                 let active = self.inner.lock().await;
-                next_hyprland_output_name(&active)
+                next_hyprland_slot(&active)
             };
+            let display_id = virtual_display_id_for_slot(slot, generation);
             let create_name = output_name.clone();
-            let (mon, (ox, oy)) = tokio::task::spawn_blocking(move || {
+            let (mon, (ox, oy), hyprland_spec) = tokio::task::spawn_blocking(move || {
                 hyprland::create_headless_output(&create_name, width, height, fps)
             })
             .await
@@ -382,6 +413,7 @@ impl VirtualDisplayManager {
                     proxy: None,
                     session: None,
                     hyprland_output: Some(output_name),
+                    hyprland_spec: Some(hyprland_spec),
                     wayfire_output: None,
                     wayfire_portal_output: None,
                 },
@@ -425,6 +457,7 @@ impl VirtualDisplayManager {
                         proxy: Some(Arc::new(proxy)),
                         session: Some(Arc::new(session)),
                         hyprland_output: None,
+                        hyprland_spec: None,
                         wayfire_output: None,
                         wayfire_portal_output: None,
                     },
@@ -904,6 +937,7 @@ impl VirtualDisplayManager {
                         proxy: Some(Arc::new(proxy)),
                         session: Some(session),
                         hyprland_output: None,
+                        hyprland_spec: None,
                         wayfire_output: None,
                         wayfire_portal_output: Some(output),
                     },
@@ -1012,6 +1046,51 @@ impl VirtualDisplayManager {
             rotation_clockwise_degree: 0,
         };
         Ok((info, node_id, proxy, session))
+    }
+
+    /// Re-apply saved mode/position/scale rules for every active Hyprland `pico-v*` display.
+    /// Layout overrides recorded by `hyprland::apply_layout()` are resolved inside
+    /// `hyprland::reapply_headless_outputs()` under `hyprland::layout_lock()` so a concurrent
+    /// layout update can never be overwritten by an older snapshot.
+    async fn reapply_hyprland_virtual_outputs(&self) {
+        let _hyprland_update = self.hyprland_virtual_creation.lock().await;
+        let mut specs: Vec<hyprland::HeadlessOutputSpec> = {
+            let active = self.inner.lock().await;
+            active
+                .values()
+                .filter_map(|v| v.hyprland_spec.clone())
+                .collect()
+        };
+        if specs.is_empty() {
+            return;
+        }
+        specs.sort_by(|a, b| {
+            hyprland::virtual_output_sort_key(&a.name)
+                .cmp(&hyprland::virtual_output_sort_key(&b.name))
+        });
+        let _ =
+            tokio::task::spawn_blocking(move || hyprland::reapply_headless_outputs(&specs)).await;
+    }
+
+    /// Listen to Hyprland's `.socket2.sock` for `configreloaded>>` events (e.g. theme switches
+    /// or `hyprctl reload`) and automatically restore active `pico-v*` output rules.
+    pub fn spawn_hyprland_reload_watcher(&self, stop_rx: watch::Receiver<bool>) {
+        if !hyprland::active() {
+            return;
+        }
+        let Some(path) = hyprland::event_socket_path() else {
+            return;
+        };
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            hyprland::watch_config_reloaded_socket(path, stop_rx, move || {
+                let mgr = mgr.clone();
+                async move {
+                    mgr.reapply_hyprland_virtual_outputs().await;
+                }
+            })
+            .await;
+        });
     }
 
     /// Look up the Hyprland headless Wayland output name (`pico-v1`, ...) for a virtual display.
@@ -1670,6 +1749,7 @@ mod wayfire_monitor_tests {
                 proxy: None,
                 session: None,
                 hyprland_output: None,
+                hyprland_spec: None,
                 wayfire_output: Some(wayfire::test_output(name)),
                 wayfire_portal_output: None,
             },
@@ -1705,6 +1785,7 @@ mod wayfire_monitor_tests {
             proxy: None,
             session: None,
             hyprland_output: Some(out.into()),
+            hyprland_spec: None,
             wayfire_output: None,
             wayfire_portal_output: None,
         };
@@ -1721,6 +1802,37 @@ mod wayfire_monitor_tests {
         // Closing v1 reuses pico-v1.
         active.remove("1001");
         assert_eq!(next_hyprland_output_name(&active), "pico-v1");
+    }
+
+    #[test]
+    fn virtual_display_ids_preserve_java_hashmap_slot_order() {
+        let java_bucket = |s: &str, cap: u32| -> u32 {
+            let mut h: u32 = 0;
+            for b in s.bytes() {
+                h = h.wrapping_mul(31).wrapping_add(u32::from(b));
+            }
+            let spread = h ^ (h >> 16);
+            spread & (cap - 1)
+        };
+
+        for cap in [16u32, 32u32] {
+            let b_main = java_bucket("1", cap);
+            let b_phys2 = java_bucket("2", cap);
+            for gen_a in 0..8u64 {
+                for gen_b in 0..8u64 {
+                    // Slot 1 (pico-v1, Left) always precedes Slot 2 (pico-v2, Right) regardless of
+                    // close/recreate generation, and both follow physical IDs "1" and "2".
+                    let id1 = virtual_display_id_for_slot(1, gen_a);
+                    let id2 = virtual_display_id_for_slot(2, gen_b);
+                    let id3 = virtual_display_id_for_slot(3, gen_a);
+                    let b1 = java_bucket(&id1, cap);
+                    let b2 = java_bucket(&id2, cap);
+                    let b3 = java_bucket(&id3, cap);
+                    assert!(b_main < b1 && b_phys2 < b1, "cap={cap} id1={id1} b1={b1}");
+                    assert!(b1 < b2 && b2 < b3, "cap={cap} {id1}({b1}) {id2}({b2}) {id3}({b3})");
+                }
+            }
+        }
     }
 }
 

@@ -3,6 +3,7 @@
 use std::collections::{HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -234,16 +235,16 @@ pub struct RuntimeHandle {
     clipboard_tx: watch::Sender<bool>,
     edge_portal: Mutex<Option<PchPortalHandle>>,
     stop_tx: watch::Sender<bool>,
+    rt: tokio::runtime::Handle,
+    cleanup_started: AtomicBool,
 }
 
 impl RuntimeHandle {
     pub fn stop(&self) {
-        if self.signal_stop() {
-            return;
-        }
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+        self.signal_stop();
+        if !self.cleanup_started.swap(true, Ordering::AcqRel) {
             let mgr = self.vdisp_mgr.clone();
-            rt.spawn(async move {
+            self.rt.spawn(async move {
                 tokio::join!(
                     mgr.close_all(),
                     crate::media::audio::restore_audio_routing(),
@@ -254,6 +255,7 @@ impl RuntimeHandle {
 
     pub async fn stop_and_wait(&self) {
         self.signal_stop();
+        self.cleanup_started.store(true, Ordering::Release);
         tokio::join!(
             self.vdisp_mgr.close_all(),
             crate::media::audio::restore_audio_routing(),
@@ -554,6 +556,10 @@ pub async fn start_server_runtime(
         spawn_usb_watcher(usb_tx, stop_rx.clone(), clipboard_rx.clone());
     }
 
+    // Re-apply active Hyprland `pico-v*` virtual display rules whenever Hyprland reloads its
+    // config (e.g. theme switches or `hyprctl reload`), which otherwise wipes runtime rules.
+    vdisp_mgr.spawn_hyprland_reload_watcher(stop_rx.clone());
+
     // DP-desktop keeper: KWin remembers the PICO DP output as disabled after a DP-VR lease
     // (and the HMD usually drops DP before our session ends, so it cannot be restored then).
     // While no DP-VR session holds it, re-enable it whenever it is connected but undriven,
@@ -616,6 +622,8 @@ pub async fn start_server_runtime(
         clipboard_tx,
         edge_portal: Mutex::new(auto_pch_handle),
         stop_tx: stop_tx.clone(),
+        rt: tokio::runtime::Handle::current(),
+        cleanup_started: AtomicBool::new(false),
     };
 
     tokio::spawn(async move {
