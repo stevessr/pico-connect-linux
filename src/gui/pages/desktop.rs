@@ -19,6 +19,7 @@ const PREVIEW_H: f32 = 170.0;
 
 pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
     let c = &s.cfg;
+    let is_niri = pico_connect_linux::desktop::backend::primary().name() == "niri";
     let desktop_type = pico_connect_linux::desktop::backend::session_name();
     let environment = group(k, s.t("桌面环境", "Desktop environment"), None, vec![item(k, s.t("检测到的会话", "Detected session"), muted(k, desktop_type))]);
     let restart = || info(k, s.t("重启服务后生效", "Applies on restart"));
@@ -76,6 +77,29 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
         ),
         row_pad(status),
     ];
+    if is_niri && s.supports_pch() {
+        let hint = if !c.experimental_niri_pch {
+            Some(s.t(
+                "Niri 不支持标准 InputCapture Portal，请同时开启下方「实验性 Niri 反向键鼠共享」。",
+                "Niri does not expose InputCapture Portal; also enable \"Experimental Niri reverse input\" below.",
+            ))
+        } else if !on {
+            Some(s.t(
+                "已启用实验性 Niri 反向键鼠共享，请同时开启上方「边缘穿越」才会启动（Ctrl+Alt+Esc 释放；退化为 evdev 时按 Ctrl+Alt+P 切换）。",
+                "Experimental Niri reverse input is enabled; turn on \"Edge crossing\" above to arm it (Ctrl+Alt+Esc releases; Ctrl+Alt+P toggles evdev fallback).",
+            ))
+        } else if !c.pch_enabled {
+            Some(s.t(
+                "请先开启桌面键鼠共享总开关（PCH），边缘穿越才会生效。",
+                "Enable PC-to-headset mouse/keyboard sharing (PCH) for edge crossing to activate.",
+            ))
+        } else {
+            None
+        };
+        if let Some(msg) = hint {
+            edge_rows.push(row_pad(info(k, msg)));
+        }
+    }
     if on && s.running() && !s.st.pch_portal_status.is_empty() {
         edge_rows.push(row_pad(mono(k, s.st.pch_portal_status.clone())));
     }
@@ -131,8 +155,18 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> crate::ui::PageContent {
                 if id != "primary" && s.cfg.touch_enabled.is_none() { s.cfg.touch_enabled = Some(true); }
             })),
     ];
-    if pico_connect_linux::desktop::backend::primary().name() != "niri" { settings_rows.truncate(1); }
-    else if s.supports_pch() { settings_rows.push(item(k, s.t("实验性 Niri 反向键鼠共享", "Experimental Niri reverse input"), switch(k, c.experimental_niri_pch, |s| s.cfg.experimental_niri_pch = !s.cfg.experimental_niri_pch))); }
+    if !is_niri { settings_rows.truncate(1); }
+    else if s.supports_pch() {
+        settings_rows.push(explained(
+            k,
+            s.t("实验性 Niri 反向键鼠共享", "Experimental Niri reverse input"),
+            s.t(
+                "需同时开启上方「边缘穿越」，切换立即生效。优先使用 Wayland 原生边缘捕获（自动随虚拟屏变化重建），连续锁定失败时退化为 evdev（Ctrl+Alt+P 切换）。",
+                "Requires \"Edge crossing\" above and applies immediately. Uses Wayland native edge capture (rebuilt when outputs change), falling back to evdev (Ctrl+Alt+P) after repeated lock timeouts.",
+            ),
+            switch(k, c.experimental_niri_pch, |s| s.set_experimental_niri_pch(!s.cfg.experimental_niri_pch)),
+        ));
+    }
     let settings = group(k, s.t("多屏与触控", "Multiple displays & touch"), Some(restart()), settings_rows);
     let keys = [("none", None, s.t("禁用", "Disabled")), ("esc", Some(1), "Esc"), ("backspace", Some(14), "Backspace"), ("enter", Some(28), "Enter"), ("tab", Some(15), "Tab"), ("back", Some(158), "Back")];
     let key_id = keys.iter().find(|v| v.1 == c.back_button_key).map_or("custom", |v| v.0);

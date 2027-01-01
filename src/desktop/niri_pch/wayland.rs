@@ -82,6 +82,9 @@ pub(super) enum WaylandAction {
         x: f64,
         y: f64,
     },
+    PointerLeave {
+        surface_id: wayland_client::backend::ObjectId,
+    },
     PointerMotionRel {
         dx: f64,
         dy: f64,
@@ -94,9 +97,20 @@ pub(super) enum WaylandAction {
         horizontal: bool,
         value: f64,
     },
+    PointerAxisValue120 {
+        horizontal: bool,
+        value120: i32,
+    },
+    PointerFrame,
+    KeyboardEnter {
+        keys: Vec<u32>,
+    },
     KeyboardKey {
         key: u32,
         down: bool,
+    },
+    StripClosed {
+        idx: usize,
     },
     Locked,
     Unlocked,
@@ -221,6 +235,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                     y: surface_y,
                 });
             }
+            wl_pointer::Event::Leave { surface, .. } => {
+                state.actions.push(WaylandAction::PointerLeave {
+                    surface_id: surface.id(),
+                });
+            }
             wl_pointer::Event::Button { button, state: s, .. } => {
                 if let WEnum::Value(bs) = s {
                     state.actions.push(WaylandAction::PointerButton {
@@ -237,6 +256,17 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandState {
                     });
                 }
             }
+            wl_pointer::Event::AxisValue120 { axis, value120 } => {
+                if let WEnum::Value(ax) = axis {
+                    state.actions.push(WaylandAction::PointerAxisValue120 {
+                        horizontal: ax == wl_pointer::Axis::HorizontalScroll,
+                        value120,
+                    });
+                }
+            }
+            wl_pointer::Event::Frame => {
+                state.actions.push(WaylandAction::PointerFrame);
+            }
             _ => {}
         }
     }
@@ -251,13 +281,23 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_keyboard::Event::Key { key, state: s, .. } = event
-            && let WEnum::Value(ks) = s
-        {
-            state.actions.push(WaylandAction::KeyboardKey {
-                key,
-                down: ks == wl_keyboard::KeyState::Pressed,
-            });
+        match event {
+            wl_keyboard::Event::Enter { keys, .. } => {
+                let decoded = keys
+                    .chunks_exact(4)
+                    .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect();
+                state.actions.push(WaylandAction::KeyboardEnter { keys: decoded });
+            }
+            wl_keyboard::Event::Key { key, state: s, .. } => {
+                if let WEnum::Value(ks) = s {
+                    state.actions.push(WaylandAction::KeyboardKey {
+                        key,
+                        down: ks == wl_keyboard::KeyState::Pressed,
+                    });
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -271,24 +311,29 @@ impl Dispatch<ZwlrLayerSurfaceV1, usize> for WaylandState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let zwlr_layer_surface_v1::Event::Configure {
-            serial,
-            width,
-            height,
-        } = event
-        {
-            layer_surface.ack_configure(serial);
-            if let Some(strip) = state.strips.get_mut(*idx) {
-                strip.configured_w = width.max(1);
-                strip.configured_h = height.max(1);
-                if let Some(vp) = &strip.viewport {
-                    vp.set_destination(strip.configured_w as i32, strip.configured_h as i32);
+        match event {
+            zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                width,
+                height,
+            } => {
+                layer_surface.ack_configure(serial);
+                if let Some(strip) = state.strips.get_mut(*idx) {
+                    strip.configured_w = width.max(1);
+                    strip.configured_h = height.max(1);
+                    if let Some(vp) = &strip.viewport {
+                        vp.set_destination(strip.configured_w as i32, strip.configured_h as i32);
+                    }
+                    if let Some(buf) = &state.buffer {
+                        strip.surface.attach(Some(buf), 0, 0);
+                    }
+                    strip.surface.commit();
                 }
-                if let Some(buf) = &state.buffer {
-                    strip.surface.attach(Some(buf), 0, 0);
-                }
-                strip.surface.commit();
             }
+            zwlr_layer_surface_v1::Event::Closed => {
+                state.actions.push(WaylandAction::StripClosed { idx: *idx });
+            }
+            _ => {}
         }
     }
 }
@@ -419,6 +464,7 @@ pub(super) struct WaylandSession {
 pub(super) fn setup_wayland_session(
     edge: PchEdge,
     status: &Arc<RwLock<RuntimeState>>,
+    log_armed: bool,
 ) -> Result<WaylandSession> {
     let conn = Connection::connect_to_env().context("connecting to Wayland display")?;
     let (globals, mut queue) =
@@ -539,27 +585,31 @@ pub(super) fn setup_wayland_session(
     queue.roundtrip(&mut state)?;
 
     let armed_msg = format!(
-        "Experimental niri Wayland PCH armed ({}) — Ctrl+Alt+Esc to release",
-        edge.label_en()
+        "Experimental niri Wayland PCH armed ({}, {} edges) — Ctrl+Alt+Esc to release",
+        edge.label_en(),
+        state.strips.len(),
     );
     set_portal_status(status, armed_msg.clone());
-    info!(
-        edge = ?edge,
-        strips = state.strips.len(),
-        "{}",
-        crate::i18n::tr(
-            "Experimental niri Wayland PCH (Plan A) armed",
-            "实验性 niri Wayland PCH（方案 A）已就绪"
-        )
-    );
-    push_runtime_log(
-        &Some(Arc::clone(status)),
-        crate::tr_fmt!(
-            "Experimental niri Wayland PCH armed ({})",
-            "实验性 niri Wayland PCH 已就绪（{}）",
-            edge.label_zh()
-        ),
-    );
+    if log_armed {
+        info!(
+            edge = ?edge,
+            strips = state.strips.len(),
+            "{}",
+            crate::i18n::tr(
+                "Experimental niri Wayland PCH (Plan A) armed",
+                "实验性 niri Wayland PCH（方案 A）已就绪"
+            )
+        );
+        push_runtime_log(
+            &Some(Arc::clone(status)),
+            crate::tr_fmt!(
+                "Experimental niri Wayland PCH armed ({}, {} edges)",
+                "实验性 niri Wayland PCH 已就绪（{}，{} 条边缘）",
+                edge.label_zh(),
+                state.strips.len()
+            ),
+        );
+    }
 
     Ok(WaylandSession {
         conn,

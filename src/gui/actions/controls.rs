@@ -234,6 +234,14 @@ impl Gui {
         self.apply_edge_capture();
     }
 
+    pub fn set_experimental_niri_pch(&mut self, on: bool) {
+        self.cfg.experimental_niri_pch = on;
+        if let Some(h) = &self.core.handle {
+            h.set_live_config(&self.cfg);
+        }
+        self.apply_edge_capture();
+    }
+
     /// Choose the edge that moves the cursor into the headset.
     pub fn set_edge(&mut self, edge: PchEdge) {
         if self.cfg.pch_edge == edge {
