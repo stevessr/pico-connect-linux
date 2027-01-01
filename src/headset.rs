@@ -95,6 +95,8 @@ pub struct Features {
     pub live_gaze: bool,
     pub eye_tracking: bool,
     pub face_tracking: bool,
+    /// Camera-based full body tracking streamed to the PC (PICO Connect 20.x).
+    pub body_tracking: bool,
     pub av1: bool,
 }
 
@@ -108,6 +110,7 @@ impl Features {
         live_gaze: true,
         eye_tracking: true,
         face_tracking: true,
+        body_tracking: true,
         av1: true,
     };
 
@@ -124,6 +127,9 @@ impl Features {
             live_gaze: modern && caps.eye_tracking,
             eye_tracking: caps.eye_tracking,
             face_tracking: caps.face_tracking,
+            // The body skeleton event rides the PICO Connect 20.x VR event stream; headsets
+            // whose firmware lacks it simply never send it (trackers stay inactive).
+            body_tracking: modern,
             av1: caps.av1,
         }
     }

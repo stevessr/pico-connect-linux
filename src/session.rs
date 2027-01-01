@@ -72,16 +72,17 @@ use crate::proto::ps_rpc::pico_connect::{
 };
 use crate::proto::ps_rpc::video_codec_config::{VideoBitDepth, VideoCodecType};
 use crate::proto::ps_rpc::{
-    AllocateSwitchChannelEvent, AudioCodecConfig, AudioStream, ChangeEyeTrackingStateEvent,
-    ChangeFaceTrackingStateEvent, ChangeHandTrackingStateEvent, ClockSyncReq, ClockSyncResp,
-    CompatibleConnectPeerServiceReq, CompatibleConnectPeerServiceResp,
-    CompatibleServiceEventNotify, ConnectPeerServiceReq, ConnectPeerServiceResp, ConnectionConfig,
-    ConnectionType, ControllerButtonEvent, ControllerStateEvent, ControllerVibrationEvent,
-    CreateSessionReq, CreateSessionResp, DeviceBatteryVolumesEvent, DeviceInfo, DevicePoseEvent,
-    Direction, DisconnectPeerServiceReq, DisconnectPeerServiceResp, EventMessage, EventStream,
-    EyeTrackingDataEvent, FacialSimulationDataEvent, FovChangedEvent, HandJointLocationsEvent,
-    IpdChangedEvent, KeepAliveReq, KeepAliveResp, PackageConfig, ReleaseSwitchChannelEvent,
-    ServiceInfo, SessionParam, StreamingServiceType, UpdateSessionStateReq, UpdateSessionStateResp,
+    AllocateSwitchChannelEvent, AudioCodecConfig, AudioStream, BodyJointLocationsEvent,
+    ChangeBodyTrackingStateEvent, ChangeEyeTrackingStateEvent, ChangeFaceTrackingStateEvent,
+    ChangeHandTrackingStateEvent, ClockSyncReq, ClockSyncResp, CompatibleConnectPeerServiceReq,
+    CompatibleConnectPeerServiceResp, CompatibleServiceEventNotify, ConnectPeerServiceReq,
+    ConnectPeerServiceResp, ConnectionConfig, ConnectionType, ControllerButtonEvent,
+    ControllerStateEvent, ControllerVibrationEvent, CreateSessionReq, CreateSessionResp,
+    DeviceBatteryVolumesEvent, DeviceInfo, DevicePoseEvent, Direction, DisconnectPeerServiceReq,
+    DisconnectPeerServiceResp, EventMessage, EventStream, EyeTrackingDataEvent,
+    FacialSimulationDataEvent, FovChangedEvent, HandJointLocationsEvent, IpdChangedEvent,
+    KeepAliveReq, KeepAliveResp, PackageConfig, ReleaseSwitchChannelEvent, ServiceInfo,
+    SessionParam, StreamingServiceType, UpdateSessionStateReq, UpdateSessionStateResp,
     VideoCodecConfig, VideoStream, ViewLocationsEvent,
 };
 use crate::proto::{err_result, event_types, make_event_message, ok_result};
@@ -187,6 +188,9 @@ pub struct ServerConfig {
     pub vrcft_eye_sync: bool,
     pub enable_eye_tracking: bool,
     pub enable_hand_tracking: bool,
+    /// Camera-based full body tracking: the headset streams its body skeleton and the server
+    /// maps it onto 8 SteamVR generic trackers (see `vr::session::BODY_TRACKER_BD_JOINTS`).
+    pub enable_body_tracking: bool,
     /// Bare-hand input in the SteamVR driver.
     pub hand_gestures: crate::vr::steamvr_install::HandGestures,
     /// Enable lossless DisplayPort Direct Mode (DP-VR: 5176x2804@90Hz via Vulkan DRM Lease,
@@ -487,6 +491,8 @@ impl Default for ServerConfig {
             vrcft_eye_sync: true,
             enable_eye_tracking: true,
             enable_hand_tracking: true,
+            // Opt-in: needs open space in front of the headset and a calibration pass there.
+            enable_body_tracking: false,
             hand_gestures: Default::default(),
             dpvr_mode: false,
             dpvr_clarity_mode: 3,
@@ -1251,6 +1257,7 @@ impl PeerSession {
         c.stream_live_gaze &= f.live_gaze;
         c.enable_eye_tracking &= f.eye_tracking;
         c.enable_face_tracking &= f.face_tracking;
+        c.enable_body_tracking &= f.body_tracking;
         if !f.av1 && c.codec == VideoCodecType::KAv1 {
             c.codec = VideoCodecType::KH265;
         }
@@ -2025,6 +2032,13 @@ impl PeerSession {
                 }
                 self.send_hand_tracking_state(enable).await?;
             }
+            TrackingControlCmd::SetBodyTracking { enable } => {
+                self.cfg.enable_body_tracking = enable;
+                if !enable {
+                    self.vr_hub.set_body_tracking_active(false);
+                }
+                self.send_body_tracking_state(enable).await?;
+            }
             TrackingControlCmd::PushConfigJson(contents) => {
                 let contents = self.restrict_config_json(contents);
                 let ev = ChangeConfigEvent { contents };
@@ -2284,6 +2298,26 @@ impl PeerSession {
         info!(
             enable,
             "sent ChangeHandTrackingStateEvent on Switch channel"
+        );
+        Ok(())
+    }
+
+    async fn send_body_tracking_state(&mut self, enable: bool) -> anyhow::Result<()> {
+        let enable = enable && self.features().body_tracking;
+        let ev = ChangeBodyTrackingStateEvent {
+            enable_flag: enable,
+            // OpenXR `XR_BD_body_tracking` joint set numbering: 1 = full body joints (the
+            // headset's own value for its 24-joint skeleton; we map 8 trackers off it).
+            body_joint_set: 1,
+            // No measured skeleton: let the headset use its own bone lengths.
+            bone_length: None,
+            alg_mode: 0,
+        };
+        self.send_switch_notify(event_types::CHANGE_BODY_TRACKING_STATE, &ev)
+            .await?;
+        info!(
+            enable,
+            "sent ChangeBodyTrackingStateEvent on Switch channel"
         );
         Ok(())
     }
@@ -3709,6 +3743,9 @@ impl PeerSession {
                     if self.cfg.enable_hand_tracking {
                         let _ = self.send_hand_tracking_state(true).await;
                     }
+                    if self.cfg.enable_body_tracking {
+                        let _ = self.send_body_tracking_state(true).await;
+                    }
                 }
             }
             event_types::STOP_STEAMVR_STREAMING_REQ => {
@@ -4084,6 +4121,9 @@ impl PeerSession {
                             if self.cfg.enable_hand_tracking {
                                 let _ = self.send_hand_tracking_state(true).await;
                             }
+                            if self.cfg.enable_body_tracking {
+                                let _ = self.send_body_tracking_state(true).await;
+                            }
                         }
                     }
                 }
@@ -4223,6 +4263,15 @@ impl PeerSession {
             event_types::HAND_TRACKING_DATA => {
                 if let Ok(ev) = HandJointLocationsEvent::decode(em.contents.as_slice()) {
                     self.vr_hub.on_hand_tracking(&ev);
+                }
+            }
+            event_types::BODY_JOINT_LOCATIONS => {
+                if let Ok(ev) = BodyJointLocationsEvent::decode(em.contents.as_slice())
+                    // In-flight skeleton events must not resurrect trackers after FBT was
+                    // switched off; `set_body_tracking_active(false)` already cleared them.
+                    && self.cfg.enable_body_tracking
+                {
+                    self.vr_hub.on_body_tracking(&ev);
                 }
             }
             other => {

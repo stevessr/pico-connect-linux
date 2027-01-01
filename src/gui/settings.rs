@@ -81,6 +81,7 @@ pub struct Settings {
     pub face_tracking_mode: FaceTrackingMode,
     pub eye_tracking: bool,
     pub hand_tracking: bool,
+    pub body_tracking: bool,
     pub hand_gestures: HandGestures,
     pub vrcft_output_mode: VrcftOutputMode,
     pub vrcft_eye_range_deg: f32,
@@ -151,6 +152,7 @@ impl Settings {
             face_tracking_mode: c.face_tracking_mode,
             eye_tracking: c.enable_eye_tracking,
             hand_tracking: c.enable_hand_tracking,
+            body_tracking: c.enable_body_tracking,
             hand_gestures: c.hand_gestures,
             vrcft_output_mode: c.vrcft_output_mode,
             vrcft_eye_range_deg: c.vrcft_eye_range_deg,
@@ -223,6 +225,7 @@ impl Settings {
         c.face_tracking_mode = self.face_tracking_mode;
         c.enable_eye_tracking = self.eye_tracking;
         c.enable_hand_tracking = self.hand_tracking;
+        c.enable_body_tracking = self.body_tracking;
         c.hand_gestures = self.hand_gestures;
         c.vrcft_output_mode = self.vrcft_output_mode;
         c.vrcft_eye_range_deg = self.vrcft_eye_range_deg.clamp(0.0, 90.0);

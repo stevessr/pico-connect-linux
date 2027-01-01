@@ -47,6 +47,11 @@ pub enum TrackingControlCmd {
     SetHandTracking {
         enable: bool,
     },
+    /// Enable/disable camera-based full body tracking (`BodyJointLocationsEvent` →
+    /// 8 SteamVR generic trackers).
+    SetBodyTracking {
+        enable: bool,
+    },
     /// Push updated official `config_json` via `ChangeConfigEvent` (SR, sharpening, gamma, color, ASW, etc.)
     PushConfigJson(String),
     /// Toggle SSW / ASW half-frame-rate interpolation (`ChangeHalfFrameRateFlagEvent`)

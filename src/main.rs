@@ -468,6 +468,9 @@ async fn main() -> anyhow::Result<()> {
         vrcft_eye_sync: true,
         enable_eye_tracking: !args.no_eye_tracking,
         enable_hand_tracking: !args.no_hand_tracking,
+        // Body tracking is opt-in from the GUI (needs open space + calibration in front of
+        // the headset); the CLI keeps the conservative default.
+        enable_body_tracking: false,
         hand_gestures: HandGestures {
             smoothing: !args.no_hand_smoothing,
             dashboard: !args.no_hand_gestures,

@@ -27,9 +27,10 @@ use crate::media::dynamic_packet::{
 use crate::media::encoder::{VideoEncoderConfig, annexb_is_keyframe, spawn_raw_frame_encoder};
 use crate::proto::ps_rpc::package_config::PackageType;
 use crate::proto::ps_rpc::{
-    ControllerButtonEvent, ControllerStateEvent, DeviceBatteryVolumesEvent, DevicePose,
-    DevicePoseEvent, DeviceType, EyeTrackingDataEvent, FacialSimulationDataEvent, FovChangedEvent,
-    HandJointLocations, HandJointLocationsEvent, IpdChangedEvent, SideType, ViewLocationsEvent,
+    BodyJointLocationsEvent, ControllerButtonEvent, ControllerStateEvent,
+    DeviceBatteryVolumesEvent, DevicePose, DevicePoseEvent, DeviceType, EyeTrackingDataEvent,
+    FacialSimulationDataEvent, FovChangedEvent, HandJointLocations, HandJointLocationsEvent,
+    IpdChangedEvent, SideType, ViewLocationsEvent,
 };
 use crate::transport::tcp::PeerSender;
 use crate::vr::aadt::StreamWarp;
@@ -519,6 +520,67 @@ impl HandSnapshot {
     }
 }
 
+/// Number of SteamVR generic trackers the headset's body skeleton is mapped onto (ALVR's FBT
+/// layout: chest, waist, left/right elbow, left/right knee, left/right foot).
+pub const BODY_TRACKER_COUNT: usize = 8;
+
+/// PICO SDK body joint set (OpenXR `XR_BD_body_tracking`, 24 joints) index feeding each of the
+/// [`BODY_TRACKER_COUNT`] trackers, in order. Mirrors ALVR's `server_core::tracking::body`.
+pub const BODY_TRACKER_BD_JOINTS: [usize; BODY_TRACKER_COUNT] = [
+    9,  // chest (SPINE3)
+    0,  // waist (PELVIS)
+    18, // left elbow
+    19, // right elbow
+    4,  // left knee
+    5,  // right knee
+    10, // left foot
+    11, // right foot
+];
+
+/// One body tracker pose derived from the headset's body skeleton (`BodyJointLocationsEvent`).
+#[derive(Debug, Clone, Serialize)]
+pub struct BodyTrackerSnapshot {
+    pub active: bool,
+    pub timestamp_ns: i64,
+    #[serde(skip)]
+    pub last_updated: Option<Instant>,
+    pub pos: [f32; 3],
+    pub rot: [f32; 4], // x, y, z, w
+}
+
+impl Default for BodyTrackerSnapshot {
+    fn default() -> Self {
+        Self {
+            active: false,
+            timestamp_ns: 0,
+            last_updated: None,
+            pos: [0.0; 3],
+            rot: [0.0, 0.0, 0.0, 1.0],
+        }
+    }
+}
+
+impl BodyTrackerSnapshot {
+    pub fn clear_active(&mut self) {
+        self.active = false;
+        self.last_updated = None;
+        self.pos = [0.0; 3];
+        self.rot = [0.0, 0.0, 0.0, 1.0];
+    }
+
+    pub fn expire_if_stale(&mut self, now: Instant) {
+        if self.active {
+            let stale = self
+                .last_updated
+                .map(|t| now.saturating_duration_since(t) > HAND_STALE_TIMEOUT)
+                .unwrap_or(true);
+            if stale {
+                self.clear_active();
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct VrTrackingState {
     pub hmd: PoseSnapshot,
@@ -553,6 +615,10 @@ pub struct VrTrackingState {
     pub hand_tracking_active: bool,
     pub left_hand: HandSnapshot,
     pub right_hand: HandSnapshot,
+    /// 8 SteamVR generic trackers derived from the headset's body skeleton (full body
+    /// tracking); see [`BODY_TRACKER_BD_JOINTS`].
+    pub body_trackers: [BodyTrackerSnapshot; BODY_TRACKER_COUNT],
+    pub body_tracking_active: bool,
 }
 
 impl Default for VrTrackingState {
@@ -602,6 +668,8 @@ impl Default for VrTrackingState {
             hand_tracking_active: false,
             left_hand: HandSnapshot::default(),
             right_hand: HandSnapshot::default(),
+            body_trackers: std::array::from_fn(|_| BodyTrackerSnapshot::default()),
+            body_tracking_active: false,
         }
     }
 }
@@ -865,6 +933,10 @@ impl VrTrackingHub {
         snap.left_hand.expire_if_stale(now);
         snap.right_hand.expire_if_stale(now);
         snap.hand_tracking_active = snap.left_hand.active || snap.right_hand.active;
+        for t in &mut snap.body_trackers {
+            t.expire_if_stale(now);
+        }
+        snap.body_tracking_active = snap.body_trackers.iter().any(|t| t.active);
         snap
     }
 
@@ -1389,16 +1461,104 @@ impl VrTrackingHub {
         }
     }
 
+    /// Map the headset's body skeleton (`BodyJointLocationsEvent`, OpenXR BD joint set) onto
+    /// the [`BODY_TRACKER_COUNT`] SteamVR generic trackers, like ALVR's FakeViveTracker layout.
+    pub fn on_body_tracking(&self, ev: &BodyJointLocationsEvent) {
+        {
+            let mut st = self.state.write().unwrap();
+            let was_active = st.body_tracking_active;
+            if !ev.is_active {
+                for t in &mut st.body_trackers {
+                    t.clear_active();
+                }
+            } else {
+                // Same validity rule as the hands: with flags present require both the
+                // POSITION|ORIENTATION valid bits so occluded joints never spike to origin;
+                // only if all joints omit flags fall back to non-zero position.
+                let any_flags = ev.joint_locations.iter().any(|j| j.location_flags != 0);
+                for (slot, &joint) in BODY_TRACKER_BD_JOINTS.iter().enumerate() {
+                    let tracker = &mut st.body_trackers[slot];
+                    let Some(j) = ev.joint_locations.get(joint).and_then(|j| j.pose.as_ref())
+                    else {
+                        tracker.clear_active();
+                        continue;
+                    };
+                    let pos = j
+                        .position
+                        .as_ref()
+                        .map(|v| {
+                            [
+                                sanitize_finite(v.x),
+                                sanitize_finite(v.y),
+                                sanitize_finite(v.z),
+                            ]
+                        })
+                        .unwrap_or([0.0; 3]);
+                    let rot = j
+                        .orientation
+                        .as_ref()
+                        .map(|q| sanitize_quat([q.x, q.y, q.z, q.w]))
+                        .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+                    let valid = if any_flags {
+                        (ev.joint_locations[joint].location_flags & 0x3) == 0x3
+                    } else {
+                        pos[0].abs() + pos[1].abs() + pos[2].abs() > 1e-6
+                    };
+                    *tracker = BodyTrackerSnapshot {
+                        active: valid,
+                        timestamp_ns: ev.timestamp_ns,
+                        last_updated: Some(Instant::now()),
+                        pos,
+                        rot,
+                    };
+                }
+            }
+            st.body_tracking_active = st.body_trackers.iter().any(|t| t.active);
+            if !was_active && st.body_tracking_active {
+                info!(
+                    chest = ?st.body_trackers[0].pos,
+                    waist = ?st.body_trackers[1].pos,
+                    left_foot = ?st.body_trackers[6].pos,
+                    "first HMD BodyJointLocationsEvent active"
+                );
+            }
+        }
+        self.bridge_notify.notify_one();
+        self.broadcast_ipc();
+    }
+
+    pub fn set_body_tracking_active(&self, active: bool) {
+        {
+            let mut st = self.state.write().unwrap();
+            st.body_tracking_active = active;
+            if !active {
+                for t in &mut st.body_trackers {
+                    t.clear_active();
+                }
+            }
+        }
+        // IPC subscribers must observe the cleared poses; without a broadcast they keep
+        // rendering the last active snapshot until some later event happens to arrive.
+        self.broadcast_ipc();
+    }
+
     /// Clear transient VR controller & hand tracking active flags (called on VR stop or disconnect).
     pub fn reset_tracking_inputs(&self) {
-        let mut st = self.state.write().unwrap();
-        st.left_controller_pose.active = false;
-        st.right_controller_pose.active = false;
-        st.left_controller.clear_inputs();
-        st.right_controller.clear_inputs();
-        st.hand_tracking_active = false;
-        st.left_hand.clear_active();
-        st.right_hand.clear_active();
+        {
+            let mut st = self.state.write().unwrap();
+            st.left_controller_pose.active = false;
+            st.right_controller_pose.active = false;
+            st.left_controller.clear_inputs();
+            st.right_controller.clear_inputs();
+            st.hand_tracking_active = false;
+            st.left_hand.clear_active();
+            st.right_hand.clear_active();
+            st.body_tracking_active = false;
+            for t in &mut st.body_trackers {
+                t.clear_active();
+            }
+        }
+        self.broadcast_ipc();
     }
 
     fn broadcast_ipc(&self) {

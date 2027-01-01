@@ -88,6 +88,16 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
             s.push_tracking();
         }),
     ));
+    if f.body_tracking {
+        rows.push(item(
+            k,
+            s.t("全身追踪", "Full body tracking"),
+            switch(k, c.enable_body_tracking, |s| {
+                s.cfg.enable_body_tracking = !s.cfg.enable_body_tracking;
+                s.push_tracking();
+            }),
+        ));
+    }
     let tracking = group(
         k,
         s.t("追踪", "Tracking"),
