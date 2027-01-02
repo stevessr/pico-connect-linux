@@ -87,6 +87,9 @@ pub async fn apply_os_display_layout_async(displays: Vec<DisplayInfo>) -> Result
     if crate::desktop::wayfire::is_wayfire() {
         return crate::desktop::wayfire::apply_layout(&displays).await;
     }
+    if crate::desktop::hyprland::active() {
+        return tokio::task::spawn_blocking(move || crate::desktop::hyprland::apply_layout(&displays)).await?;
+    }
     tokio::task::spawn_blocking(move || apply_os_display_layout(&displays)).await?
 }
 

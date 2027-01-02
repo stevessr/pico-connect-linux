@@ -1,0 +1,88 @@
+name: Bug report / 问题反馈
+description: Something does not work / 功能异常
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        English or Chinese, either is fine. / 中文、英文都可以。
+  - type: dropdown
+    id: headset
+    attributes:
+      label: Headset / 头显型号
+      description: Select every headset you saw the problem on. / 可多选，只选实际出现问题的型号。
+      multiple: true
+      options:
+        - PICO 4
+        - PICO 4 Pro / Enterprise
+        - PICO 4 Ultra
+        - PICO Space Pro
+        - Other (name it below) / 其他（请在下面写明）
+        - Not headset related / 与头显无关
+    validations:
+      required: true
+  - type: input
+    id: headset_app
+    attributes:
+      label: PICO Connect version on the headset / 头显端 PICO 互联版本
+      placeholder: "10.6.6"
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Where it happens / 出现问题的功能
+      multiple: true
+      options:
+        - Connecting / 连接
+        - Desktop streaming / 桌面串流
+        - SteamVR streaming / SteamVR 串流
+        - DP-VR
+        - Audio or microphone / 声音或麦克风
+        - Controllers, hand or body tracking / 手柄、手势或全身追踪
+        - Keyboard and mouse sharing (PCH) / 键鼠共享
+        - Installation or GUI / 安装或界面
+    validations:
+      required: true
+  - type: dropdown
+    id: connection
+    attributes:
+      label: Connection / 连接方式
+      multiple: true
+      options:
+        - Wi-Fi
+        - USB
+        - DisplayPort
+  - type: input
+    id: version
+    attributes:
+      label: pico-connect-linux version or commit / 版本号或提交号
+      placeholder: "v0.0.2, 1b3a45c"
+    validations:
+      required: true
+  - type: textarea
+    id: system
+    attributes:
+      label: PC / 电脑环境
+      value: |
+        - Distribution / 发行版:
+        - Desktop or window manager / 桌面环境:
+        - GPU and driver version / 显卡与驱动版本:
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happens / 问题描述
+      description: |
+        What you did, what you expected and what happened instead. Screenshots and recordings help.
+        做了什么、预期怎样、实际怎样。欢迎附截图或录像。
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs / 日志
+      description: |
+        Copy from the **Logs** page of the GUI, or from the terminal. For VR problems also attach `~/.local/share/Steam/logs/vrserver.txt`.
+        Issues are public: remove anything private first, such as account names or tokens.
+        从图形界面的「日志」页或终端复制。VR 问题请再附上 `~/.local/share/Steam/logs/vrserver.txt`。
+        issue 是公开的，请先删掉账号、token 等隐私内容。

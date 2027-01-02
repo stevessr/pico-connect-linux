@@ -118,7 +118,7 @@ enum ActiveVirtualBackend {
         output_name: String,
     },
     HyprlandHeadless {
-        output_name: String,
+        spec: crate::desktop::hyprland::HeadlessOutputSpec,
     },
 }
 

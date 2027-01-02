@@ -114,6 +114,11 @@ pub(super) fn vr_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
     let c = &s.cfg;
     let live = info(k, s.t("实时生效", "Live"));
     // ---- VR ---------------------------------------------------------------------------
+    use pico_connect_linux::headset::PeerProtocol;
+    let protocol = if s.modern_protocol() { PeerProtocol::Modern } else { PeerProtocol::Connect10 };
+    let warnings = pico_connect_linux::vr::aadt::unofficial_settings(
+        protocol, (c.vr_width, c.vr_height), c.vr_fps, c.codec, c.vr_bitrate_kbps,
+    );
     let presets = {
         let tile = |i: usize| {
             let (id, zh, en, w, h) = VR_PRESETS[i];
@@ -202,6 +207,8 @@ pub(super) fn vr_panels(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> Vec<Panel> {
                     .children((0..VR_PRESETS.len()).map(tile)),
             )
             .child(row().pt(4.0).child(custom))
+            .children(warnings.iter().filter(|_| !c.dpvr_mode)
+                .map(|(en, zh)| crate::ui::warning(k, s.t(zh, en).to_owned())))
     };
     let bitrate = stereo_menu(s, k, layer);
     let sources = [

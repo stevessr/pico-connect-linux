@@ -31,7 +31,7 @@ impl HeadsetModel {
         // digit matching would take for a Neo 3.
         if has("swan") || has("b3110") || has("space pro") {
             Self::PicoSpacePro
-        } else if has("4 ultra") || has("a9210") || lower == "p4u" {
+        } else if has("4 ultra") || has("a9210") || has("sparrow") || lower == "p4u" {
             Self::Pico4Ultra
         } else if has("neo3") || has("neo 3") {
             Self::PicoNeo3
@@ -95,6 +95,8 @@ pub struct Features {
     pub live_gaze: bool,
     pub eye_tracking: bool,
     pub face_tracking: bool,
+    /// Camera-based full body tracking streamed to the PC (PICO Connect 20.x).
+    pub body_tracking: bool,
     pub av1: bool,
 }
 
@@ -108,6 +110,7 @@ impl Features {
         live_gaze: true,
         eye_tracking: true,
         face_tracking: true,
+        body_tracking: true,
         av1: true,
     };
 
@@ -124,6 +127,9 @@ impl Features {
             live_gaze: modern && caps.eye_tracking,
             eye_tracking: caps.eye_tracking,
             face_tracking: caps.face_tracking,
+            // The body skeleton event rides the PICO Connect 20.x VR event stream; headsets
+            // whose firmware lacks it simply never send it (trackers stay inactive).
+            body_tracking: modern,
             av1: caps.av1,
         }
     }
@@ -243,10 +249,12 @@ impl ProtocolMode {
 
 impl HeadsetModel {
     /// What this model can do (as the official client and the stevessr fork restrict it).
-    /// Unknown headsets are assumed to be capable.
+    /// Unknown headsets are assumed to be capable of everything but DP-VR.
     pub fn caps(self) -> HeadsetCaps {
         let (eye_tracking, face_tracking, av1, dp_input) = match self {
-            Self::PicoSpacePro | Self::Unknown => (true, true, true, true),
+            Self::PicoSpacePro => (true, true, true, true),
+            // DP-VR only once the headset is recognised as a PICO Space Pro.
+            Self::Unknown => (true, true, true, false),
             // AV1 decode needs PICO 4 Ultra (`PICO4S_SERIES`) or newer.
             Self::Pico4Ultra => (false, false, true, false),
             Self::Pico4Pro => (true, true, false, false),
@@ -261,12 +269,15 @@ impl HeadsetModel {
     }
 
     /// The protocol this model's PICO Connect speaks, where that is known: the PICO 4 was
-    /// tested on 10.6.6 (upstream PR #9) and the PICO 4 Ultra on 10.6.6 (stevessr fork).
+    /// tested on 10.6.6 (upstream PR #9) and the PICO 4 Ultra on 10.6.6 (stevessr fork). The
+    /// official 10.6 client also lists the PICO Neo 3.
     pub fn protocol(self) -> Option<PeerProtocol> {
         match self {
             Self::PicoSpacePro => Some(PeerProtocol::Modern),
-            Self::Pico4 | Self::Pico4Pro | Self::Pico4Ultra => Some(PeerProtocol::Connect10),
-            Self::PicoNeo3 | Self::PicoNeo2 | Self::Unknown => None,
+            Self::Pico4 | Self::Pico4Pro | Self::Pico4Ultra | Self::PicoNeo3 => {
+                Some(PeerProtocol::Connect10)
+            }
+            Self::PicoNeo2 | Self::Unknown => None,
         }
     }
 }
@@ -293,6 +304,7 @@ mod tests {
         assert!(!caps("PICO 4 Ultra").eye_tracking && caps("PICO 4 Ultra").av1);
         assert!(caps("PICO 4 Pro").face_tracking && !caps("PICO 4 Pro").av1);
         assert!(!caps("PICO 4").eye_tracking && !caps("PICO 4").av1);
+        assert!(!HeadsetModel::Unknown.caps().dp_input);
         assert!(caps("swan").dp_input && !caps("PICO 4 Ultra").dp_input);
         assert!(caps("something new").eye_tracking);
     }
@@ -308,7 +320,11 @@ mod tests {
             Features::of(HeadsetModel::PicoSpacePro, Modern),
             Features::ALL
         );
-        assert_eq!(Features::of(HeadsetModel::Unknown, Modern), Features::ALL);
+        let all_but_dpvr = Features {
+            dpvr: false,
+            ..Features::ALL
+        };
+        assert_eq!(Features::of(HeadsetModel::Unknown, Modern), all_but_dpvr);
         assert!(!Features::of(HeadsetModel::Unknown, Connect10).pch);
     }
 
@@ -328,6 +344,7 @@ mod tests {
             auto.resolve(HeadsetModel::from_device_name("A9210"), false),
             Connect10
         );
+        assert_eq!(auto.resolve(HeadsetModel::PicoNeo3, false), Connect10);
         assert_eq!(auto.resolve(HeadsetModel::Unknown, false), Modern);
         assert_eq!(auto.resolve(HeadsetModel::Unknown, true), Connect10);
         assert_eq!(
@@ -395,6 +412,10 @@ mod tests {
         );
         assert_eq!(
             HeadsetModel::from_device_name("P4U"),
+            HeadsetModel::Pico4Ultra
+        );
+        assert_eq!(
+            HeadsetModel::from_device_name("Sparrow"),
             HeadsetModel::Pico4Ultra
         );
         assert_eq!(

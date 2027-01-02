@@ -610,3 +610,55 @@ impl FramePacing {
     }
 }
 
+
+/// A frame that did not fit the send queue. Every later frame refers to it, so the picture stays
+/// broken until the next IDR; NVENC streams have none of their own and must ask for one.
+#[derive(Default)]
+pub(crate) struct LostFrame {
+    idr_at: Option<Instant>,
+}
+
+impl LostFrame {
+    /// A frame was lost, or a keyframe request came too soon after the last IDR: ask for one
+    /// once the queue had time to drain, at most every 250 ms.
+    pub(crate) fn record(&mut self, last_idr: Instant) {
+        let earliest = Instant::now() + Duration::from_millis(100);
+        self.idr_at
+            .get_or_insert(earliest.max(last_idr + Duration::from_millis(250)));
+    }
+
+    /// An IDR was requested. If that one is lost too, `record` asks again.
+    pub(crate) fn clear(&mut self) {
+        self.idr_at = None;
+    }
+
+    /// Completes when the IDR is due; never without a lost frame.
+    pub(crate) async fn due(&self) {
+        match self.idr_at {
+            Some(at) => tokio::time::sleep_until(at.into()).await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
+#[cfg(test)]
+mod loss_tests {
+    use super::*;
+    #[tokio::test]
+    async fn a_lost_frame_gets_one_idr_after_the_cooldown() {
+        let soon = |l: &LostFrame| l.idr_at.map(|t| t.saturating_duration_since(Instant::now()));
+        let mut lost = LostFrame::default();
+        assert!(soon(&lost).is_none());
+        lost.record(Instant::now() - Duration::from_secs(5));
+        assert!(soon(&lost).unwrap() <= Duration::from_millis(100));
+        tokio::time::timeout(Duration::from_secs(5), lost.due()).await.unwrap();
+        lost.clear();
+        assert!(soon(&lost).is_none());
+        // Right after an IDR the next one waits, and more losses do not postpone it.
+        lost.record(Instant::now());
+        let first = lost.idr_at;
+        assert!(soon(&lost).unwrap() > Duration::from_millis(150));
+        lost.record(Instant::now());
+        assert_eq!(lost.idr_at, first);
+    }
+}

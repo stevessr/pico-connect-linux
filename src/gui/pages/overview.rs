@@ -287,12 +287,20 @@ pub fn status_line(s: &Gui) -> (String, Tone) {
     }
 }
 
-fn hero_title(s: &Gui) -> String {
-    match &s.st.connected_peer {
-        Some(p) if p.hmd_model != pico_connect_linux::headset::HeadsetModel::Unknown => {
+/// Name of the connected headset: its model, or what it calls itself if we do not know it.
+pub fn headset_name(s: &Gui) -> Option<String> {
+    s.st.connected_peer.as_ref().map(|p| {
+        if p.hmd_model == pico_connect_linux::headset::HeadsetModel::Unknown {
+            p.hmd_name.clone()
+        } else {
             p.hmd_model.display_name().to_owned()
         }
-        Some(p) => p.hmd_name.clone(),
+    })
+}
+
+fn hero_title(s: &Gui) -> String {
+    match headset_name(s) {
+        Some(name) => name,
         None if s.st.running => format!("TCP {}", s.st.listening_port),
         None => "PICO Connect".to_owned(),
     }

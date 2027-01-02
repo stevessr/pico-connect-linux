@@ -106,6 +106,7 @@ pub(super) fn sidebar(
 ) -> El {
     let compact = cx.window_size().1 < COMPACT_HEIGHT;
     let (status, tone) = pages::overview::status_line(s);
+    let status = pages::overview::headset_name(s).unwrap_or(status);
     let short = cx.window_size().1 < 650.0;
     let mut brand = row()
         .w_full()

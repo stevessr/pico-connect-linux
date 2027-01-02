@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
 use super::capture::{
-    FramePacing, GdpFrames, NvencEncoder, append_prefix_bytes, bt2020_mastering_display_info,
+    FramePacing, GdpFrames, LostFrame, NvencEncoder, append_prefix_bytes, bt2020_mastering_display_info,
     die_with_parent, gst_element_available, nvenc_encoder, nvenc_low_latency_props,
     package_desktop_au_parts, prepare_hevc_cll_sei, strip_leading_aud,
 };
@@ -384,6 +384,7 @@ pub async fn run(
             spawn_stderr_drain(stderr, "kms-hdr");
         }
         let mut gdp = GdpFrames::default();
+        let mut lost = LostFrame::default();
         let mut splitter = crate::media::encoder::VideoFrameSplitter::new(cfg.codec);
         let mut aus = Vec::new();
         let mut frames: u64 = 0;
@@ -405,12 +406,22 @@ pub async fn run(
                         let _ = c.write_all(line.as_bytes()).await;
                     }
                 }
+                _ = lost.due() => {
+                    lost.clear();
+                    last_kf = Instant::now();
+                    if let Some(c) = control.as_mut() && c.write_all(b"k").await.is_ok() {
+                        info!(display = %display_id, "video frame lost before sending -> forcing an IDR");
+                    }
+                }
                 Some(()) = keyframe_rx.recv() => {
                     if frames != 0 && last_kf.elapsed() >= Duration::from_millis(250) {
                         last_kf = Instant::now();
+                        lost.clear();
                         if let Some(c) = control.as_mut() && c.write_all(b"k").await.is_ok() {
                             info!(display = %display_id, "keyframe requested -> forcing an IDR");
                         }
+                    } else if frames != 0 {
+                        lost.record(last_kf);
                     }
                 }
                 res = stdout.read_buf(if framed {
@@ -451,7 +462,9 @@ pub async fn run(
                         if frames == 0 {
                             info!(display = %display_id, channel = ch, bytes, "first HDR desktop frame transmitted to HMD");
                         }
-                        sender.try_send_video_prefixed(ch, prefix, au);
+                        if !sender.try_send_video_prefixed(ch, prefix, au) {
+                            lost.record(last_kf);
+                        }
                         frame_index = frame_index.wrapping_add(1);
                         frames += 1;
                         pacing.frame(bytes, display_id);

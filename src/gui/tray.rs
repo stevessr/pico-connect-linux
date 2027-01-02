@@ -72,6 +72,9 @@ pub fn run(app: App<Gui>) {
     if !rune::single_instance(id) {
         return;
     }
+    if !demo && !rune::is_headless() {
+        install_signal_quit(app.handle());
+    }
     if mode == Mode::Window {
         return app.run();
     }
@@ -107,6 +110,53 @@ pub fn run(app: App<Gui>) {
     } else {
         app.run();
     }
+}
+
+fn install_signal_quit(handle: AppHandle<Gui>) {
+    let _ = std::thread::Builder::new()
+        .name("pico-gui-signals".into())
+        .spawn(move || {
+            let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            rt.block_on(async move {
+                let mut sigterm =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+                let mut sigint =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok();
+                let next_signal = async |term: &mut Option<tokio::signal::unix::Signal>,
+                                         int: &mut Option<tokio::signal::unix::Signal>|
+                       -> i32 {
+                    tokio::select! {
+                        _ = async {
+                            if let Some(s) = term.as_mut() {
+                                s.recv().await
+                            } else {
+                                std::future::pending::<Option<()>>().await
+                            }
+                        } => 143,
+                        _ = async {
+                            if let Some(s) = int.as_mut() {
+                                s.recv().await
+                            } else {
+                                std::future::pending::<Option<()>>().await
+                            }
+                        } => 130,
+                    }
+                };
+                next_signal(&mut sigterm, &mut sigint).await;
+                tracing::info!(
+                    target: "pico_connect_linux::gui",
+                    "received termination signal; quitting cleanly"
+                );
+                handle.quit();
+                let code = next_signal(&mut sigterm, &mut sigint).await;
+                std::process::exit(code);
+            });
+        });
 }
 
 fn on_close(s: &mut Gui, tx: &mut Tx) {

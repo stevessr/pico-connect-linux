@@ -318,6 +318,14 @@ pub fn muted(k: &Kit, s: impl Into<String>) -> El {
     text(s.into()).font(k.ty.small).color(k.c.text_muted)
 }
 
+/// A caution about the settings above it.
+pub fn warning(k: &Kit, s: impl Into<String>) -> El {
+    text(s.into())
+        .font(k.ty.small)
+        .color(k.c.warning.fg)
+        .w_full()
+}
+
 pub fn mono(k: &Kit, s: impl Into<String>) -> El {
     text(s.into()).font(k.ty.mono).color(k.c.text_muted)
 }

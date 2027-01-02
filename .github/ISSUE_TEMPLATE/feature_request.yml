@@ -1,0 +1,27 @@
+name: Feature request / 功能建议
+description: Suggest an improvement / 提出改进建议
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: headset
+    attributes:
+      label: Headset / 头显型号
+      multiple: true
+      options:
+        - All / 所有型号
+        - PICO 4
+        - PICO 4 Pro / Enterprise
+        - PICO 4 Ultra
+        - PICO Space Pro
+        - Other (name it below) / 其他（请在下面写明）
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What you would like / 想要的功能
+      description: |
+        Describe the problem it solves. If the official Windows client has it, say how it works there.
+        说明它能解决什么问题。如果 Windows 官方客户端有这个功能，请说明它的表现。
+    validations:
+      required: true

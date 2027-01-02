@@ -22,7 +22,100 @@ pub(in crate::desktop::virtual_display) fn mode_matches_or_transposed(
     (rw == width && rh == height) || (rw == height && rh == width)
 }
 
+use crate::desktop::hyprland;
+/// Pick the lowest unused `pico-v<N>` slot (`1`, `2`, ...) and output name (`pico-v1`,
+/// `pico-v2`, ...) so closing and recreating a virtual display reuses freed names instead of
+/// incrementing forever (`pico-v3`, `pico-v4`, ...).
+fn next_hyprland_slot(active: &HashMap<String, ActiveVirtualDisplay>) -> (u64, String) {
+    let mut slot = 1u64;
+    loop {
+        let candidate = format!("{}{slot}", hyprland::VIRTUAL_PREFIX);
+        let in_use = active
+            .values()
+            .any(|v| matches!(&v.backend, Some(ActiveVirtualBackend::HyprlandHeadless { spec }) if spec.name == candidate));
+        if !in_use {
+            return (slot, candidate);
+        }
+        slot += 1;
+    }
+}
+
+#[cfg(test)]
+fn next_hyprland_output_name(active: &HashMap<String, ActiveVirtualDisplay>) -> String {
+    next_hyprland_slot(active).1
+}
+
+/// Build a numeric virtual `display_id` for `slot` (`1` = left, `2` = right, ...) whose Java
+/// `HashMap`/`ConcurrentHashMap` bucket (`(h ^ (h >>> 16)) & (cap - 1)`) increases strictly with
+/// `slot` across all 8 generations for both `cap = 16` and `cap = 32` (and stays above physical
+/// IDs `"1"`, `"2"`).
+///
+/// PICO Space Pro stores displays in a Java hash map keyed by `display_id` and on reconnect opens
+/// secondary displays in hash-bucket order (`slot=1 -> Left`, `slot=2 -> Right`). IDs `1001, 1002`
+/// have `hash >>> 16 == 23` (low bits `0b111`), which XOR-reverses their buckets (`1002` at 6
+/// before `1001` at 7) and swaps Left/Right on every reconnect. 3-digit IDs `(g+2)*100 + g*10 + s`
+/// (`201..979`) have `hash < 65536` (`h >>> 16 == 0`) and `961*(g+2) + 31*g ≡ 2 (mod 32)`, so
+/// slot `s` lands at bucket `(s + 2) % 16` / `(s + 18) % 32` for every generation `g = 0..8`.
+fn virtual_display_id_for_slot(slot: u64, generation: u64) -> String {
+    if (1..=9).contains(&slot) {
+        let g = generation % 8;
+        let id = (g + 2) * 100 + g * 10 + slot;
+        id.to_string()
+    } else {
+        (1000 + generation * 16 + slot).to_string()
+    }
+}
+
 impl VirtualDisplayManager {
+    /// Re-apply saved mode/position/scale rules for every active Hyprland `pico-v*` display.
+    /// Layout overrides recorded by `hyprland::apply_layout()` are resolved inside
+    /// `hyprland::reapply_headless_outputs()` under `hyprland::layout_lock()` so a concurrent
+    /// layout update can never be overwritten by an older snapshot.
+    async fn reapply_hyprland_virtual_outputs(&self) {
+        let _hyprland_update = self.create_lock.lock().await;
+        let mut specs: Vec<hyprland::HeadlessOutputSpec> = {
+            let active = self.inner.lock().await;
+            active
+                .values()
+                .filter_map(|v| match &v.backend {
+                    Some(ActiveVirtualBackend::HyprlandHeadless { spec }) => Some(spec.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+        if specs.is_empty() {
+            return;
+        }
+        specs.sort_by(|a, b| {
+            hyprland::virtual_output_sort_key(&a.name)
+                .cmp(&hyprland::virtual_output_sort_key(&b.name))
+        });
+        let _ =
+            tokio::task::spawn_blocking(move || hyprland::reapply_headless_outputs(&specs)).await;
+    }
+
+    /// Listen to Hyprland's `.socket2.sock` for `configreloaded>>` events (e.g. theme switches
+    /// or `hyprctl reload`) and automatically restore active `pico-v*` output rules.
+    pub fn spawn_hyprland_reload_watcher(&self, stop_rx: tokio::sync::watch::Receiver<bool>) {
+        if !hyprland::active() {
+            return;
+        }
+        let Some(path) = hyprland::event_socket_path() else {
+            return;
+        };
+        let mgr = self.clone();
+        tokio::spawn(async move {
+            hyprland::watch_config_reloaded_socket(path, stop_rx, move || {
+                let mgr = mgr.clone();
+                async move {
+                    mgr.reapply_hyprland_virtual_outputs().await;
+                }
+            })
+            .await;
+        });
+    }
+
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -97,18 +190,18 @@ impl VirtualDisplayManager {
         }
 
         if crate::desktop::hyprland::active() {
-            let output_name = format!("{}{idx}", crate::desktop::hyprland::VIRTUAL_PREFIX);
+            let (slot, output_name) = next_hyprland_slot(&*self.inner.lock().await);
+            let display_id = virtual_display_id_for_slot(slot, idx);
             let name = output_name.clone();
-            let mon = tokio::task::spawn_blocking(move || {
+            let (mon, (ox, oy), spec) = tokio::task::spawn_blocking(move || {
                 crate::desktop::hyprland::create_headless_output(&name, width, height, fps)
             })
             .await
             .context("Hyprland headless virtual display task panicked")??;
             let (sw, sh) = mon
                 .as_ref()
-                .map(|m| (m.width.max(320) as u32, m.height.max(240) as u32))
+                .map(|m| { let (w, h) = m.upright_size(); (w.max(320) as u32, h.max(240) as u32) })
                 .unwrap_or((width, height));
-            let (ox, oy) = mon.as_ref().map(|m| (m.x, m.y)).unwrap_or((1920, 0));
             let info = DisplayInfo {
                 display_id: display_id.clone(),
                 display_type: DisplayType::KDisplayTypePicoVirtual as i32,
@@ -154,7 +247,7 @@ impl VirtualDisplayManager {
                     display_id,
                     pipewire_node_id: 0,
                     info: info.clone(),
-                    backend: Some(ActiveVirtualBackend::HyprlandHeadless { output_name }),
+                    backend: Some(ActiveVirtualBackend::HyprlandHeadless { spec }),
                 },
             );
             return Ok((info, None));
@@ -390,9 +483,9 @@ impl VirtualDisplayManager {
                 })
                 .await;
             }
-            Some(ActiveVirtualBackend::HyprlandHeadless { output_name }) => {
+            Some(ActiveVirtualBackend::HyprlandHeadless { spec }) => {
                 let _ = tokio::task::spawn_blocking(move || {
-                    crate::desktop::hyprland::remove_headless_output(&output_name);
+                    crate::desktop::hyprland::remove_headless_output(&spec.name);
                 })
                 .await;
             }
@@ -667,6 +760,22 @@ impl VirtualDisplayManager {
                     .iter()
                     .any(|(_, name)| *name == display.display_name)
         });
+        drop(managed);
+        if hyprland::active() && !merged.is_empty() {
+            let mut refreshed = merged.clone();
+            if let Ok(snapshot) = tokio::task::spawn_blocking(move || {
+                hyprland::refresh_displays_layout(&mut refreshed);
+                refreshed
+            }).await {
+                merged = snapshot;
+                let mut active = self.inner.lock().await;
+                for d in &merged {
+                    if let Some(v) = active.get_mut(&d.display_id) {
+                        v.info = d.clone();
+                    }
+                }
+            }
+        }
         merged
     }
 
@@ -677,5 +786,73 @@ impl VirtualDisplayManager {
             .values()
             .map(|v| (v.info.clone(), v.pipewire_node_id))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod hyprland_tests {
+    use super::*;
+    #[test]
+    fn hyprland_output_names_reuse_lowest_free_slot() {
+        let mk = |id: &str, out: &str| ActiveVirtualDisplay {
+            display_id: id.into(),
+            pipewire_node_id: 0,
+            info: DisplayInfo {
+                display_id: id.into(),
+                display_name: out.into(),
+                display_type: DisplayType::KDisplayTypePicoVirtual as i32,
+                ..Default::default()
+            },
+            backend: Some(ActiveVirtualBackend::HyprlandHeadless {
+                spec: hyprland::HeadlessOutputSpec {
+                    name: out.into(), mode: "1920x1080@60".into(),
+                    position: "0x0".into(), scale: 1.0, transform: 0,
+                },
+            }),
+        };
+        let mut active = HashMap::new();
+        assert_eq!(next_hyprland_output_name(&active), "pico-v1");
+        active.insert("1001".into(), mk("1001", "pico-v1"));
+        assert_eq!(next_hyprland_output_name(&active), "pico-v2");
+        active.insert("1002".into(), mk("1002", "pico-v2"));
+        assert_eq!(next_hyprland_output_name(&active), "pico-v3");
+        // Closing v2 and recreating reuses pico-v2 instead of jumping to pico-v3.
+        active.remove("1002");
+        assert_eq!(next_hyprland_output_name(&active), "pico-v2");
+        active.insert("1003".into(), mk("1003", "pico-v2"));
+        // Closing v1 reuses pico-v1.
+        active.remove("1001");
+        assert_eq!(next_hyprland_output_name(&active), "pico-v1");
+    }
+
+    #[test]
+    fn virtual_display_ids_preserve_java_hashmap_slot_order() {
+        let java_bucket = |s: &str, cap: u32| -> u32 {
+            let mut h: u32 = 0;
+            for b in s.bytes() {
+                h = h.wrapping_mul(31).wrapping_add(u32::from(b));
+            }
+            let spread = h ^ (h >> 16);
+            spread & (cap - 1)
+        };
+
+        for cap in [16u32, 32u32] {
+            let b_main = java_bucket("1", cap);
+            let b_phys2 = java_bucket("2", cap);
+            for gen_a in 0..8u64 {
+                for gen_b in 0..8u64 {
+                    // Slot 1 (pico-v1, Left) always precedes Slot 2 (pico-v2, Right) regardless of
+                    // close/recreate generation, and both follow physical IDs "1" and "2".
+                    let id1 = virtual_display_id_for_slot(1, gen_a);
+                    let id2 = virtual_display_id_for_slot(2, gen_b);
+                    let id3 = virtual_display_id_for_slot(3, gen_a);
+                    let b1 = java_bucket(&id1, cap);
+                    let b2 = java_bucket(&id2, cap);
+                    let b3 = java_bucket(&id3, cap);
+                    assert!(b_main < b1 && b_phys2 < b1, "cap={cap} id1={id1} b1={b1}");
+                    assert!(b1 < b2 && b2 < b3, "cap={cap} {id1}({b1}) {id2}({b2}) {id3}({b3})");
+                }
+            }
+        }
     }
 }

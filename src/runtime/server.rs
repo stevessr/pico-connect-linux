@@ -285,6 +285,7 @@ pub async fn start_server_runtime(
     if enable_usb && cfg.network_priority != NetworkPriority::WirelessOnly {
         spawn_usb_watcher(usb_tx, stop_rx.clone(), clipboard_rx.clone());
     }
+    vdisp_mgr.spawn_hyprland_reload_watcher(stop_rx.clone());
 
     if cfg.dpvr_mode {
         spawn_dp_desktop_keeper(stop_rx.clone());

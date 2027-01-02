@@ -110,8 +110,9 @@ impl DesktopBackend for Hyprland {
     fn logical_rects(&self) -> HashMap<String, LogicalMonitorRect> {
         hyprland::logical_rects()
     }
-    fn apply_layout(&self, _physical: &[&DisplayInfo]) -> Option<Result<String>> {
-        None
+    fn apply_layout(&self, physical: &[&DisplayInfo]) -> Option<Result<String>> {
+        let displays: Vec<DisplayInfo> = physical.iter().map(|d| (*d).clone()).collect();
+        Some(hyprland::apply_layout(&displays))
     }
     fn prefers_screencopy(&self) -> bool {
         true

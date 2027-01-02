@@ -123,6 +123,8 @@ void LinuxDirectModeVulkan::Present() {
             // return in < 5 us so vrcompositor never hits WaitForAcquire timeouts or crashes on exit!
             return;
         } else {
+            // Never promote a surviving overlay to the opaque stream base.
+            if (active != &submitted_layers_[0]) return;
             job.layer_count = dp_valid_layers;
             for (uint32_t li = 0; li < dp_valid_layers; ++li) {
                 job.layers[li].left_handle = dp_layers[li].left;
