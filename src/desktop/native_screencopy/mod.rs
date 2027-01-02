@@ -627,7 +627,20 @@ impl Capture {
         before_copy: &mut impl FnMut(usize) -> Result<()>,
     ) -> Result<Option<usize>> {
         let deadline = Instant::now() + timeout;
+        // Drain already-queued events nonblockingly before deciding whether to
+        // launch an overlapped capture or block in ppoll. Do not return a ready
+        // front frame before checking whether another capture slot is due, so
+        // synchronous callers keep the next capture overlapped with encode.
+        let mut drained = false;
+        if self.ext.as_ref().is_some_and(|e| !e.inflight.is_empty()) {
+            self.read_prefetched()?;
+            drained = true;
+            if self.check_ext_failures()? {
+                return Ok(None);
+            }
+        }
         // Start a frame if none is in flight (or an overlapped second session is due).
+        let mut started_any = false;
         while self
             .ext
             .as_ref()
@@ -655,65 +668,72 @@ impl Capture {
             if !self.start_ext_job(slot, true, before_copy)? {
                 return Ok(None);
             }
+            started_any = true;
             // If we just issued a non-pipelined request after a pacing sleep,
             // leave reading until the next poll without delaying encode or stop.
             if !delay.is_zero() && self.ext_has_uncopied() && !self.state.ext.done && Instant::now() >= deadline {
                 return Ok(None);
             }
         }
-        // Always drain any already-queued events nonblockingly before polling.
-        if self.ext.as_ref().is_some_and(|e| !e.inflight.is_empty()) {
-            let need_wait = if self.ext_has_uncopied() && self.state.ext.done {
-                false
-            } else {
-                true
-            };
-            if need_wait {
-                let wait_until = if self.ext.as_ref().is_some_and(|e| e.inflight.len() < self.ext_max_inflight()) {
-                    deadline.min(self.next_due())
-                } else {
-                    deadline
-                };
-                self.dispatch(wait_until)?;
-            } else {
-                self.read_prefetched()?;
-            }
-        }
-        if self.check_ext_failures()? {
-            return Ok(None);
-        }
-        if self.ext_has_uncopied() && self.state.ext.done {
-            let _ = self.submit_ext_uncopied(true, before_copy)?;
-            if self.ext.is_none() {
+        // Loop through intermediate session constraint events (e.g. 50+ dmabuf_format
+        // events on fresh oneshot sessions) until Ready, failure, submission trigger,
+        // next overlapped slot deadline, or caller deadline.
+        let mut submitted_in_loop = false;
+        loop {
+            if self.check_ext_failures()? {
                 return Ok(None);
+            }
+            if self.ext_has_uncopied() && self.state.ext.done {
+                let _ = self.submit_ext_uncopied(true, before_copy)?;
+                submitted_in_loop = true;
+                if self.ext.is_none() {
+                    return Ok(None);
+                }
+            }
+            if self
+                .ext
+                .as_ref()
+                .is_some_and(|e| e.inflight.len() < self.ext_max_inflight())
+                && !self.ext_has_uncopied()
+                && Instant::now() >= self.next_due()
+                && let Some(slot) = self.next_ext_slot()
+            {
+                let _ = self.start_ext_job(slot, true, before_copy)?;
+                submitted_in_loop = true;
+                if self.ext.is_none() {
+                    return Ok(None);
+                }
             }
             if let Some(ready_slot) = self.finish_ext_front() {
                 return Ok(Some(ready_slot));
             }
-            if !timeout.is_zero() {
-                self.dispatch(deadline)?;
-                if self.check_ext_failures()? {
-                    return Ok(None);
-                }
-            }
-        }
-        // If we are in dual-session continuous mode and crossed the next due
-        // timestamp while waiting, launch the second overlapped capture right away.
-        if self
-            .ext
-            .as_ref()
-            .is_some_and(|e| e.inflight.len() < self.ext_max_inflight())
-            && !self.ext_has_uncopied()
-            && Instant::now() >= self.next_due()
-            && let Some(slot) = self.next_ext_slot()
-        {
-            let _ = self.start_ext_job(slot, true, before_copy)?;
-            if self.ext.is_none() {
+            if self.ext.as_ref().is_none_or(|e| e.inflight.is_empty()) {
                 return Ok(None);
             }
-        }
-        if let Some(ready_slot) = self.finish_ext_front() {
-            return Ok(Some(ready_slot));
+            let now = Instant::now();
+            if timeout.is_zero() || now >= deadline {
+                // One nonblocking sweep catches events queued during submit above.
+                if timeout.is_zero() && (!drained || started_any || submitted_in_loop) {
+                    self.read_prefetched()?;
+                    if self.check_ext_failures()? {
+                        return Ok(None);
+                    }
+                    if let Some(ready_slot) = self.finish_ext_front() {
+                        return Ok(Some(ready_slot));
+                    }
+                }
+                break;
+            }
+            let wait_until = if self
+                .ext
+                .as_ref()
+                .is_some_and(|e| e.inflight.len() < self.ext_max_inflight())
+            {
+                deadline.min(self.next_due())
+            } else {
+                deadline
+            };
+            self.dispatch(wait_until)?;
         }
         // Check timeout on the front-most frame.
         if let Some(front) = self.ext.as_ref().and_then(|e| e.inflight.front())

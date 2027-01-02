@@ -30,6 +30,7 @@ pub(super) enum SessionTag {
 pub(super) struct FrameState {
     pub(super) ready: bool,
     pub(super) failed: bool,
+    pub(super) unknown_failed: bool,
     pub(super) constraints_failed: bool,
     pub(super) damage_rect: Option<DamageRect>,
     pub(super) invalid_damage: bool,
@@ -69,6 +70,8 @@ pub(super) struct Ext {
     pub(super) concurrent_enabled: bool,
     pub(super) used_persistent: bool,
     pub(super) constraints_retries: u8,
+    pub(super) unknown_retries: u8,
+    pub(super) checked_dmabuf_device: Option<(u64, bool)>,
     pub(super) last_damage_rect: Option<DamageRect>,
 }
 
@@ -100,6 +103,8 @@ impl Ext {
             concurrent_enabled,
             used_persistent: false,
             constraints_retries: 0,
+            unknown_retries: 0,
+            checked_dmabuf_device: None,
             last_damage_rect: None,
         })
     }
@@ -297,7 +302,7 @@ impl Constraints {
     }
 
     fn snapshot_cached(&mut self) {
-        if self.size.is_some() {
+        if self.size.is_some() && (self.shm.is_some() || !self.formats.is_empty()) {
             self.cached_valid = true;
             self.cached_size = self.size;
             self.cached_shm = self.shm;
@@ -492,6 +497,9 @@ impl Dispatch<Frame, u64> for State {
             frame::Event::Failed {
                 reason: WEnum::Value(frame::FailureReason::BufferConstraints),
             } => st.constraints_failed = true,
+            frame::Event::Failed {
+                reason: WEnum::Value(frame::FailureReason::Unknown),
+            } => st.unknown_failed = true,
             frame::Event::Failed { .. } => st.failed = true,
             frame::Event::Damage {
                 x,
@@ -574,13 +582,24 @@ impl Capture {
         if self.device.is_none() {
             return true;
         }
+        if let Some((cached_dev, ok)) = self.ext.as_ref().and_then(|e| e.checked_dmabuf_device)
+            && cached_dev == dev
+        {
+            return ok;
+        }
         let Some(target_path) = gbm::drm_path_from_dev_t(dev)
             .and_then(|p| std::fs::canonicalize(&p).ok().or(Some(p)))
         else {
             tracing::warn!(output = %self.output_name, dev, "ext dmabuf_device has no DRM path");
+            if let Some(ext) = self.ext.as_mut() {
+                ext.checked_dmabuf_device = Some((dev, false));
+            }
             return false;
         };
         if self.device_path.as_ref() == Some(&target_path) {
+            if let Some(ext) = self.ext.as_mut() {
+                ext.checked_dmabuf_device = Some((dev, true));
+            }
             return true;
         }
         if self.pinned_render_node {
@@ -590,6 +609,9 @@ impl Capture {
                 required = %target_path.display(),
                 "ext dmabuf_device differs from PICO_SCREENCOPY_RENDER_NODE; avoiding wrong-GPU DMA-BUF"
             );
+            if let Some(ext) = self.ext.as_mut() {
+                ext.checked_dmabuf_device = Some((dev, false));
+            }
             return false;
         }
         if self.ext_has_any_copied() {
@@ -613,6 +635,9 @@ impl Capture {
                     self.prefer_tiled = false;
                     self.preferred_modifiers.clear();
                 }
+                if let Some(ext) = self.ext.as_mut() {
+                    ext.checked_dmabuf_device = Some((dev, true));
+                }
                 true
             }
             Err(err) => {
@@ -622,6 +647,9 @@ impl Capture {
                     required = %target_path.display(),
                     "failed to open ext dmabuf_device"
                 );
+                if let Some(ext) = self.ext.as_mut() {
+                    ext.checked_dmabuf_device = Some((dev, false));
+                }
                 false
             }
         }
@@ -887,6 +915,7 @@ impl Capture {
             );
         }
         let mut constraints_hit = None;
+        let mut unknown_hit = false;
         let mut hard_fail = false;
         for job in &ext.inflight {
             if let Some(st) = self.state.ext_frame(job.id) {
@@ -895,8 +924,9 @@ impl Capture {
                     break;
                 }
                 if st.constraints_failed {
-                    constraints_hit = Some(job.pipelined);
-                    break;
+                    constraints_hit = Some(constraints_hit.unwrap_or(false) || job.pipelined);
+                } else if st.unknown_failed {
+                    unknown_hit = true;
                 }
             }
         }
@@ -934,7 +964,9 @@ impl Capture {
             // Cancel all inflight ext frames and renegotiate fresh constraints.
             for job in ext.inflight.drain(..) {
                 let st = self.state.take_ext_frame(job.id);
-                let finished = st.is_some_and(|s| s.ready || s.failed || s.constraints_failed);
+                let finished = st.is_some_and(|s| {
+                    s.ready || s.failed || s.unknown_failed || s.constraints_failed
+                });
                 if job.copied && !finished {
                     self.buffers[job.slot] = None;
                 }
@@ -942,12 +974,52 @@ impl Capture {
             }
             ext.drop_prefetched();
             ext.drop_persistent();
+            ext.checked_dmabuf_device = None;
             self.state.ext.done = false;
             self.state.ext.cached_valid = false;
             self.state.enumerated = false;
-            self.ring_len = self.ring_len.min(2);
             self.sync_ring_len();
-            self.held_slot = None;
+            let _ = self.conn.flush();
+            return Ok(true);
+        }
+        if unknown_hit {
+            let ext = self.ext.as_mut().unwrap();
+            ext.unknown_retries = ext.unknown_retries.saturating_add(1);
+            if ext.unknown_retries > 2 {
+                if self.fallback("repeated ext unknown failure") {
+                    return Ok(true);
+                }
+                bail!(
+                    "{}",
+                    crate::i18n::tr(
+                        "compositor rejected screencopy frame",
+                        "合成器拒绝屏幕采集帧"
+                    )
+                );
+            }
+            tracing::debug!(
+                output = %self.output_name,
+                retry = ext.unknown_retries,
+                "transient ext capture failure (unknown); retrying"
+            );
+            for job in ext.inflight.drain(..) {
+                let st = self.state.take_ext_frame(job.id);
+                let finished = st.is_some_and(|s| {
+                    s.ready || s.failed || s.unknown_failed || s.constraints_failed
+                });
+                if job.copied && !finished {
+                    self.buffers[job.slot] = None;
+                } else if job.is_oneshot {
+                    self.state.ext.history.invalidate_slot(job.slot);
+                }
+                job.destroy();
+            }
+            ext.drop_prefetched();
+            ext.drop_persistent();
+            ext.checked_dmabuf_device = None;
+            self.state.ext.done = false;
+            self.state.enumerated = false;
+            let _ = self.conn.flush();
             return Ok(true);
         }
         Ok(false)
@@ -1020,10 +1092,15 @@ impl Capture {
         let damage = st.damage_rect.filter(|_| !st.invalid_damage);
         let ext = self.ext.as_mut().unwrap();
         ext.constraints_retries = 0;
+        ext.unknown_retries = 0;
         ext.last_damage_rect = damage.filter(|_| self.partial_damage && job_damage_copy);
         if job_is_oneshot {
             if self.partial_damage && self.damage {
                 self.state.ext.history.invalidate_slot(job_slot);
+            }
+            // Release the finished session promptly when no other job will drive a flush.
+            if ext.inflight.is_empty() {
+                let _ = self.conn.flush();
             }
         } else {
             ext.used_persistent = true;
@@ -1047,7 +1124,9 @@ impl Capture {
         if let Some(mut ext) = self.ext.take() {
             for job in ext.inflight.drain(..) {
                 let st = self.state.take_ext_frame(job.id);
-                let finished = st.is_some_and(|s| s.ready || s.failed || s.constraints_failed);
+                let finished = st.is_some_and(|s| {
+                    s.ready || s.failed || s.unknown_failed || s.constraints_failed
+                });
                 if job.copied && !finished {
                     // A timed-out compositor may still hold this slot. Never hand
                     // the same storage to a second capture protocol.
@@ -1189,5 +1268,47 @@ mod tests {
         history.invalidate_slot(1);
         assert_eq!(history.repair(1, &20, 1920, 1080), full);
         assert_eq!(history.repair(2, &30, 1920, 1080), None);
+    }
+
+    #[test]
+    fn snapshot_cached_requires_size_and_a_usable_format() {
+        let mut c = Constraints {
+            size: Some((1920, 1080)),
+            done: true,
+            ..Default::default()
+        };
+        c.snapshot_cached();
+        assert!(!c.cached_valid);
+        c.shm = Some(wl_shm::Format::Xrgb8888);
+        c.snapshot_cached();
+        assert!(c.cached_valid);
+        let mut d = Constraints {
+            size: Some((1920, 1080)),
+            formats: vec![(BGRA, 0)],
+            done: true,
+            ..Default::default()
+        };
+        d.snapshot_cached();
+        assert!(d.cached_valid);
+    }
+
+    #[test]
+    fn ext_frame_failure_flags_distinguish_unknown_and_constraints() {
+        let mut s = State::default();
+        s.insert_ext_frame(7);
+        s.insert_ext_frame(8);
+        s.ext_frame_mut(7).unwrap().unknown_failed = true;
+        s.ext_frame_mut(8).unwrap().constraints_failed = true;
+        assert!(s.ext_frame(7).unwrap().unknown_failed);
+        assert!(!s.ext_frame(7).unwrap().failed);
+        assert!(s.ext_frame(8).unwrap().constraints_failed);
+        assert!(!s.ext_frame(8).unwrap().unknown_failed);
+        s.mark_ext_session_stopped(7);
+        assert!(s.ext_frame(7).unwrap().failed);
+        s.ext_frame_mut(8).unwrap().ready = true;
+        s.mark_ext_session_stopped(8);
+        assert!(!s.ext_frame(8).unwrap().failed);
+        assert!(s.take_ext_frame(7).is_some());
+        assert!(s.ext_frame(7).is_none());
     }
 }

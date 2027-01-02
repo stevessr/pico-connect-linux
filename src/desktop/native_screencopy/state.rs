@@ -94,7 +94,9 @@ impl State {
     }
 
     pub(super) fn mark_ext_session_stopped(&mut self, id: u64) {
-        if let Some(st) = self.ext_frame_mut(id) {
+        if let Some(st) = self.ext_frame_mut(id)
+            && !st.ready
+        {
             st.failed = true;
         }
     }

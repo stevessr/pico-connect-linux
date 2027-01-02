@@ -625,8 +625,8 @@ pub(super) fn run(
             if direct_compute {
                 ring_to_slot[ring_slot] = Some(enc.last_compute_slot());
             }
-            if !kicked && cap.next_copy_delay().is_some_and(|d| d.is_zero()) {
-                if direct_compute {
+            if cap.next_copy_delay().is_some_and(|d| d.is_zero()) {
+                if direct_compute && !kicked {
                     for (other_ring, slot_opt) in ring_to_slot.iter_mut().enumerate() {
                         if other_ring != ring_slot
                             && let Some(comp_slot) = slot_opt.take()
