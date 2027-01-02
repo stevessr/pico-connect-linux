@@ -1052,19 +1052,19 @@ impl Capture {
             && let Some(lead) = &mut self.lead
             && let Some(base) = native_vblank_guard(self.fps, self.output_refresh_mhz)
         {
-            let anchor_prev = match (self.last_present, self.last_ready) {
-                (Some(pt), _) if present.is_some() => Some(pt),
-                (_, last) => last,
+            let (anchor_prev, anchor_now) = if present.is_some() && self.last_present.is_some() {
+                (
+                    vblank_anchor(self.last_present, self.last_ready, base),
+                    vblank_anchor(present, Some(now), base),
+                )
+            } else {
+                (self.last_ready, Some(now))
             };
-            let anchor_now = match (present, self.last_present) {
-                (Some(pt), Some(_)) => pt,
-                _ => now,
-            };
-            if let Some(prev) = anchor_prev {
+            if let (Some(prev), Some(curr)) = (anchor_prev, anchor_now) {
                 lead.observe(
                     base,
                     job_pending_since.saturating_duration_since(prev),
-                    anchor_now.saturating_duration_since(prev),
+                    curr.saturating_duration_since(prev),
                 );
             }
         }
@@ -1225,6 +1225,15 @@ mod tests {
         let future = presentation_instant(mono + 2_000_000, mono, now).unwrap();
         assert_eq!(future.duration_since(now), Duration::from_micros(2000));
         assert_eq!(vblank_anchor(Some(future), None, guard), Some(future));
+        // Predicted scanout within one period steps back to V_{k-1} so anchor + guard precedes V_k.
+        let period = guard * 4 / 3;
+        assert_eq!(
+            vblank_anchor(Some(future), Some(now), guard),
+            Some(future - period)
+        );
+        // A future timestamp beyond one period falls back to Ready.
+        let too_far = now + period + Duration::from_micros(500);
+        assert_eq!(vblank_anchor(Some(too_far), Some(now), guard), Some(now));
     }
 
     #[test]

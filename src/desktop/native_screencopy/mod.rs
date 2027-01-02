@@ -952,6 +952,12 @@ fn live_screencopy_cadence() -> Result<()> {
     let output = std::env::var("PICO_PROBE_OUTPUT")?;
     let fps = std::env::var("PICO_PROBE_FPS").map_or(Ok(60), |v| v.parse::<u32>())?;
     let mut capture = Capture::open(&output, fps, true, true, PerformanceTuning::default())?;
+    if let Ok(mhz) = std::env::var("PICO_PROBE_REFRESH_MHZ") {
+        capture.set_output_refresh_mhz(Some(mhz.parse::<u32>()?));
+    }
+    if std::env::var_os("PICO_PROBE_RING").is_some_and(|v| v == "1") {
+        capture.enable_ring();
+    }
     let mut frame = PwFrame::empty();
     let start = Instant::now();
     let mut times = Vec::new();

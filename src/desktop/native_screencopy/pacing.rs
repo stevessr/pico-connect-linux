@@ -207,9 +207,14 @@ pub(super) fn vblank_anchor(
 ) -> Option<Instant> {
     let period = guard * 4 / 3;
     match (last_present, last_ready) {
-        // Use the compositor's monotonic presentation time when it aligns with
-        // the latest completed capture; otherwise keep user-space ready time.
-        (Some(pt), Some(ready)) if pt + period >= ready => Some(pt),
+        // Past presentation time within the latest period: V_{k-1}.
+        (Some(pt), Some(ready)) if pt <= ready && pt + period >= ready => Some(pt),
+        // Predicted upcoming scanout time (e.g. niri 26.12 reports V_k ~3.8 ms
+        // ahead of Ready): step back one period so anchor + guard targets before
+        // V_k instead of overshooting past V_k into the next vblank interval.
+        (Some(pt), Some(ready)) if pt > ready && pt.duration_since(ready) <= period => {
+            pt.checked_sub(period).or(Some(ready))
+        }
         (Some(pt), None) => Some(pt),
         (_, ready) => ready,
     }
