@@ -21,7 +21,7 @@ fn ring_slot_alternates_when_double_buffered_and_stays_zero_when_single() {
     assert_eq!(advance_ring_slot(0, 1), 0);
     assert_eq!(advance_ring_slot(0, 2), 1);
     assert_eq!(advance_ring_slot(1, 2), 0);
-    let empty: [Option<Buffer>; 2] = [None, None];
+    let empty: [Option<Buffer>; 3] = [None, None, None];
     let spec = ShmSpec { width: 1920, height: 1080, stride: 7680, format: wl_shm::Format::Xrgb8888 };
     assert!(!shm_same_mode(&empty, spec));
 }

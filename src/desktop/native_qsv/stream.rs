@@ -310,7 +310,10 @@ pub(super) fn stream(
                             queued,
                             cap.copy_in_progress(),
                             |timeout| {
-                                cap.next_qsv(timeout)?
+                                cap.next_qsv_fenced(
+                                    Duration::from_millis(timeout.max(0) as u64),
+                                    |slot| encoder.sync_slot(slot),
+                                )?
                                     .map(|frame| encoder.prepare_surface(&frame))
                                     .transpose()
                             },

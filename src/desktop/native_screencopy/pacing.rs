@@ -159,7 +159,63 @@ pub(super) fn wait_for_damage(previous: bool, followups: &mut Option<u8>) -> boo
     false
 }
 
-pub(super) fn shm_same_mode(buffers: &[Option<Buffer>; 2], spec: ShmSpec) -> bool {
+pub(super) fn monotonic_ns() -> Option<u64> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0
+        || ts.tv_sec < 0
+        || !(0..1_000_000_000).contains(&ts.tv_nsec)
+    {
+        return None;
+    }
+    u64::try_from(ts.tv_sec)
+        .ok()?
+        .checked_mul(1_000_000_000)?
+        .checked_add(ts.tv_nsec as u64)
+}
+
+pub(super) fn presentation_instant(
+    pt_ns: u64,
+    now_mono_ns: u64,
+    now: Instant,
+) -> Option<Instant> {
+    // Reject zero/stale/foreign-clock timestamps (e.g. >250ms past or >50ms future).
+    if pt_ns == 0 {
+        return None;
+    }
+    if pt_ns <= now_mono_ns {
+        let back = now_mono_ns - pt_ns;
+        if back > 250_000_000 {
+            return None;
+        }
+        now.checked_sub(Duration::from_nanos(back))
+    } else {
+        let ahead = pt_ns - now_mono_ns;
+        if ahead > 50_000_000 {
+            return None;
+        }
+        now.checked_add(Duration::from_nanos(ahead))
+    }
+}
+
+pub(super) fn vblank_anchor(
+    last_present: Option<Instant>,
+    last_ready: Option<Instant>,
+    guard: Duration,
+) -> Option<Instant> {
+    let period = guard * 4 / 3;
+    match (last_present, last_ready) {
+        // Use the compositor's monotonic presentation time when it aligns with
+        // the latest completed capture; otherwise keep user-space ready time.
+        (Some(pt), Some(ready)) if pt + period >= ready => Some(pt),
+        (Some(pt), None) => Some(pt),
+        (_, ready) => ready,
+    }
+}
+
+pub(super) fn shm_same_mode(buffers: &[Option<Buffer>; 3], spec: ShmSpec) -> bool {
     buffers.iter().any(|b| matches!(b, Some(Buffer::Shm(s)) if s.spec == spec))
 }
 

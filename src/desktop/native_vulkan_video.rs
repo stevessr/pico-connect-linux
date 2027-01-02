@@ -495,7 +495,7 @@ pub(super) fn run(
             }
         }
         if tiled.iter().any(|&m| m != 0) {
-            cap.set_preferred_modifiers(&tiled);
+            cap.set_preferred_modifiers_for_node(&tiled, &enc_node);
         }
     }
     let use_damage = sender.benchmark_origin.is_none() && cfg.tuning.effective_damage_tracking();
@@ -519,7 +519,7 @@ pub(super) fn run(
         "native in-process Vulkan Video DMA-BUF active"
     );
     let mut frame = PwFrame::empty();
-    let mut ring_to_slot: [Option<u32>; 2] = [None, None];
+    let mut ring_to_slot: [Option<u32>; 3] = [None; 3];
     let mut surfaces = SurfaceDamage::default();
     let mut started = false;
     let mut need_idr = true;
@@ -603,10 +603,12 @@ pub(super) fn run(
             };
             let mut kicked = false;
             if direct_compute && cap.next_copy_delay().is_some_and(|d| d.is_zero()) {
-                let other_ring = 1 - ring_slot;
-                if let Some(comp_slot) = ring_to_slot[other_ring] {
-                    enc.wait_compute(comp_slot)?;
-                    ring_to_slot[other_ring] = None;
+                for (other_ring, slot_opt) in ring_to_slot.iter_mut().enumerate() {
+                    if other_ring != ring_slot
+                        && let Some(comp_slot) = slot_opt.take()
+                    {
+                        enc.wait_compute(comp_slot)?;
+                    }
                 }
                 cap.kick_next_copy_nonblocking()?;
                 kicked = true;
@@ -625,10 +627,12 @@ pub(super) fn run(
             }
             if !kicked && cap.next_copy_delay().is_some_and(|d| d.is_zero()) {
                 if direct_compute {
-                    let other_ring = 1 - ring_slot;
-                    if let Some(comp_slot) = ring_to_slot[other_ring] {
-                        enc.wait_compute(comp_slot)?;
-                        ring_to_slot[other_ring] = None;
+                    for (other_ring, slot_opt) in ring_to_slot.iter_mut().enumerate() {
+                        if other_ring != ring_slot
+                            && let Some(comp_slot) = slot_opt.take()
+                        {
+                            enc.wait_compute(comp_slot)?;
+                        }
                     }
                 }
                 cap.kick_next_copy()?;

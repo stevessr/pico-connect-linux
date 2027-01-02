@@ -1049,13 +1049,17 @@ fn stream(
                     collector.release_unused_slot(bs_slot);
                     return Err(err);
                 }
-                let mut other_synced = false;
+                let mut others_synced = false;
                 if cap.next_copy_delay().is_some_and(|d| d.is_zero()) {
-                    if let Err(err) = encoder.sync_slot(1 - frame_slot) {
-                        collector.release_unused_slot(bs_slot);
-                        return Err(err);
+                    for s in 0..3 {
+                        if s != frame_slot
+                            && let Err(err) = encoder.sync_slot(s)
+                        {
+                            collector.release_unused_slot(bs_slot);
+                            return Err(err);
+                        }
                     }
-                    other_synced = true;
+                    others_synced = true;
                     if let Err(err) = cap.kick_next_copy_nonblocking() {
                         collector.release_unused_slot(bs_slot);
                         return Err(err);
@@ -1080,8 +1084,12 @@ fn stream(
                     }
                 }
                 if cap.next_copy_delay().is_some_and(|d| d.is_zero()) {
-                    if !other_synced {
-                        encoder.sync_slot(1 - frame_slot)?;
+                    if !others_synced {
+                        for s in 0..3 {
+                            if s != frame_slot {
+                                encoder.sync_slot(s)?;
+                            }
+                        }
                     }
                     cap.kick_next_copy()?;
                 }

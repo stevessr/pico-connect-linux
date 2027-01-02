@@ -192,7 +192,7 @@ fn live_qsv_dmabuf() -> Result<()> {
             }
         }
         ensure!(
-            (1..=2).contains(&encoder.bindings),
+            (1..=3).contains(&encoder.bindings),
             "unexpected QSV rebinds: {}",
             encoder.bindings
         );
@@ -227,7 +227,9 @@ fn live_qsv_dmabuf() -> Result<()> {
         loop {
             ensure!(Instant::now() < deadline, "replacement capture timed out");
             encoder.sync_slot(replacement.next_slot())?;
-            if let Some(frame) = replacement.next_qsv(10)? {
+            if let Some(frame) =
+                replacement.next_qsv_fenced(Duration::from_millis(10), |slot| encoder.sync_slot(slot))?
+            {
                 let au = encoder
                     .encode(Some(&frame), true)?
                     .context("missing rebind IDR")?;

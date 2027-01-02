@@ -334,7 +334,7 @@ pub(super) fn run(
     info!(%output, %node, codec = ?cfg.codec, bit_depth_10 = cfg.bit_depth_10, low_power, "native in-process VA-API DMA-BUF active");
     let mut bound = DmabufSlotCache::<8>::new();
     let mut next_slot = 0usize;
-    let mut ring_to_va: [Option<usize>; 2] = [None; 2];
+    let mut ring_to_va: [Option<usize>; 3] = [None; 3];
     let mut frame = PwFrame::empty();
     let mut started = false;
     let mut need_idr = true;
@@ -413,9 +413,12 @@ pub(super) fn run(
             let va_slot = if let Some(s) = bound.get(key) {
                 s
             } else {
-                let protected = ring_to_va[1 - ring_slot];
                 let mut s = next_slot % 8;
-                if protected == Some(s) {
+                while ring_to_va
+                    .iter()
+                    .enumerate()
+                    .any(|(idx, v)| idx != ring_slot && *v == Some(s))
+                {
                     next_slot = next_slot.wrapping_add(1);
                     s = next_slot % 8;
                 }
@@ -425,12 +428,16 @@ pub(super) fn run(
                 s
             };
             ring_to_va[ring_slot] = Some(va_slot);
-            let mut other_synced = false;
+            let mut others_synced = false;
             if cap.next_copy_delay().is_some_and(|d| d.is_zero()) {
-                if let Some(other_va) = ring_to_va[1 - ring_slot] {
-                    enc.sync_slot(other_va)?;
+                for (idx, other_va) in ring_to_va.iter().enumerate() {
+                    if idx != ring_slot
+                        && let Some(va) = *other_va
+                    {
+                        enc.sync_slot(va)?;
+                    }
                 }
-                other_synced = true;
+                others_synced = true;
                 cap.kick_next_copy_nonblocking()?;
             }
             // Reap any completed packet from the previous frame, run VPP for this frame,
@@ -450,10 +457,14 @@ pub(super) fn run(
                 });
             }
             if cap.next_copy_delay().is_some_and(|d| d.is_zero()) {
-                if !other_synced
-                    && let Some(other_va) = ring_to_va[1 - ring_slot]
-                {
-                    enc.sync_slot(other_va)?;
+                if !others_synced {
+                    for (idx, other_va) in ring_to_va.iter().enumerate() {
+                        if idx != ring_slot
+                            && let Some(va) = *other_va
+                        {
+                            enc.sync_slot(va)?;
+                        }
+                    }
                 }
                 cap.kick_next_copy()?;
             }

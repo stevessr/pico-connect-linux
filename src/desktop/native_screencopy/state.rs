@@ -40,6 +40,7 @@ pub(in crate::desktop) struct OutputUnavailable;
 #[derive(Default)]
 pub(super) struct State {
     pub(super) ext: super::ext::Constraints,
+    pub(super) ext_frames: [Option<(u64, super::ext::FrameState)>; 4],
     pub(super) transforms: HashMap<wl_output::WlOutput, wl_output::Transform>,
     pub(super) outputs: HashMap<String, wl_output::WlOutput>,
     pub(super) shm: Option<ShmSpec>,
@@ -57,6 +58,46 @@ pub(super) struct State {
     pub(super) main_modifiers: HashMap<u32, Vec<u64>>,
     pub(super) damage_rect: Option<DamageRect>,
     pub(super) invalid_damage: bool,
+}
+impl State {
+    pub(super) fn insert_ext_frame(&mut self, id: u64) {
+        for slot in &mut self.ext_frames {
+            if slot.is_none() {
+                *slot = Some((id, super::ext::FrameState::default()));
+                return;
+            }
+        }
+        debug_assert!(false, "ext_frames overflow");
+    }
+
+    pub(super) fn ext_frame(&self, id: u64) -> Option<&super::ext::FrameState> {
+        self.ext_frames
+            .iter()
+            .filter_map(|e| e.as_ref())
+            .find_map(|(k, v)| (*k == id).then_some(v))
+    }
+
+    pub(super) fn ext_frame_mut(&mut self, id: u64) -> Option<&mut super::ext::FrameState> {
+        self.ext_frames
+            .iter_mut()
+            .filter_map(|e| e.as_mut())
+            .find_map(|(k, v)| (*k == id).then_some(v))
+    }
+
+    pub(super) fn take_ext_frame(&mut self, id: u64) -> Option<super::ext::FrameState> {
+        for slot in &mut self.ext_frames {
+            if slot.as_ref().is_some_and(|(k, _)| *k == id) {
+                return slot.take().map(|(_, v)| v);
+            }
+        }
+        None
+    }
+
+    pub(super) fn mark_ext_session_stopped(&mut self, id: u64) {
+        if let Some(st) = self.ext_frame_mut(id) {
+            st.failed = true;
+        }
+    }
 }
 impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
     fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event,

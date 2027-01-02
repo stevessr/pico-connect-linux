@@ -107,12 +107,14 @@ impl Worker {
                         .map(|g| std::fs::canonicalize(&g.node).ok())
                         .flatten();
                     let main_node = w.main_device_path().and_then(|p| std::fs::canonicalize(p).ok());
-                    if nv_node.is_some() && main_node == nv_node {
+                    if let Some(nv) = nv_node.as_deref()
+                        && main_node.as_deref() == Some(nv)
+                    {
                         same_gpu_capture = true;
                         let mut tiled = Vec::new();
                         tiled.extend_from_slice(bgra);
                         tiled.extend_from_slice(rgba);
-                        w.set_preferred_modifiers(&tiled);
+                        w.set_preferred_modifiers_for_node(&tiled, nv);
                         debug!(%output, "same-GPU NVENC screencopy; tiled modifiers enabled");
                     }
                 }

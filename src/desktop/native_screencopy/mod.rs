@@ -33,8 +33,9 @@ use super::{
     native_desktop::PwFrame,
 };
 use pacing::{
-    DamageLead, advance_ring_slot, advance_slot, frame_interval, native_vblank_guard, poll_budget,
-    shm_same_mode, wait_for_damage, will_wait_for_damage,
+    DamageLead, advance_ring_slot, advance_slot, frame_interval, monotonic_ns,
+    native_vblank_guard, poll_budget, presentation_instant, shm_same_mode, vblank_anchor,
+    wait_for_damage, will_wait_for_damage,
 };
 pub(super) use pacing::wait_for_idle;
 #[cfg(test)]
@@ -51,14 +52,19 @@ pub(super) struct Capture {
     conn: Connection, queue: EventQueue<State>, state: State,
     ext: Option<ext::Ext>, manager: Option<ZwlrScreencopyManagerV1>, output: wl_output::WlOutput,
     shm: wl_shm::WlShm, dmabuf: Option<ZwpLinuxDmabufV1>,
-    buffers: [Option<Buffer>; 2], ring_len: usize, slot: usize, prefer_tiled: bool,
+    buffers: [Option<Buffer>; 3], ring_len: usize, ring_requested: usize, slot: usize,
+    next_submit: usize, held_slot: Option<usize>, prefer_tiled: bool,
     preferred_modifiers: Vec<u64>,
     device: Option<GbmDevice>,
+    device_path: Option<std::path::PathBuf>,
+    pinned_render_node: bool,
+    encoder_node: Option<std::path::PathBuf>,
     prefetched: Option<ZwlrScreencopyFrameV1>,
-    pending: Option<ext::Pending>, copied: bool, previous: bool,
+    pending: Option<ZwlrScreencopyFrameV1>, copied: bool, previous: bool,
     damage: bool, request_slot: Instant, pending_since: Instant, interval: Duration,
     lead: Option<DamageLead>,
     fps: u32, output_refresh_mhz: Option<u32>, last_ready: Option<Instant>,
+    last_present: Option<Instant>,
     linear_bgra: bool, linear_rgba: bool,
     partial_damage: bool,
     damage_copy: bool,
@@ -90,26 +96,39 @@ impl Capture {
         let output = state.outputs.get(name).cloned().context(OutputUnavailable)?;
         let ext = if !tuning.desktop_ext_capture || std::env::var_os("PICO_EXT_CAPTURE").is_some_and(|v| v == "0") {
             None
-        } else { ext::Ext::bind(&globals, &qh, &output) };
+        } else { ext::Ext::bind(&globals, &qh, &output, &mut state) };
         anyhow::ensure!(ext.is_some() || manager.is_some(), "no usable ext-image-copy-capture v1 or wlr-screencopy v3");
         tracing::info!(output=name, protocol=if ext.is_some() { "ext-image-copy-capture-v1" } else { "wlr-screencopy-v3" }, "native output capture");
-        let device = if dmabuf.is_some() {
-            std::env::var("PICO_SCREENCOPY_RENDER_NODE").ok()
-                .map_or_else(|| GbmDevice::open_for_dev(state.main_device), |p| GbmDevice::open_path(&p)).ok()
-        } else { None };
+        let pinned_node = std::env::var("PICO_SCREENCOPY_RENDER_NODE").ok();
+        let pinned_render_node = pinned_node.is_some();
+        let (device, device_path) = if dmabuf.is_some() {
+            let initial_path = pinned_node
+                .clone()
+                .map(std::path::PathBuf::from)
+                .or_else(|| state.main_device.and_then(gbm::drm_path_from_dev_t))
+                .unwrap_or_else(|| std::path::PathBuf::from("/dev/dri/renderD128"));
+            let dev = pinned_node
+                .map_or_else(|| GbmDevice::open_for_dev(state.main_device), |p| GbmDevice::open_path(&p))
+                .ok();
+            let path = dev.as_ref().map(|_| std::fs::canonicalize(&initial_path).unwrap_or(initial_path));
+            (dev, path)
+        } else { (None, None) };
         let interval = frame_interval(fps);
         Ok(Self { conn, queue, state, ext, manager, output, shm, dmabuf,
             timer: super::frame_timer::FrameTimer::new(),
             timing: Default::default(), output_name: name.to_owned(),
-            buffers: [None, None], ring_len: 1, slot: 0, prefer_tiled: false,
-            preferred_modifiers: Vec::new(), device,
+            buffers: [None, None, None], ring_len: 1, ring_requested: 1, slot: 0,
+            next_submit: 0, held_slot: None, prefer_tiled: false,
+            preferred_modifiers: Vec::new(), device, device_path, pinned_render_node,
+            encoder_node: None,
             prefetched: None, pending: None, copied: false, previous: false,
             partial_damage: tuning.effective_partial_damage(),
             damage: tuning.effective_damage_tracking(),
             request_slot: Instant::now() - interval, pending_since: Instant::now(), interval,
             lead: std::env::var_os("PICO_DESKTOP_ADAPTIVE_LEAD")
                 .is_none_or(|v| v != "0").then(DamageLead::default),
-            fps: fps.clamp(1, crate::refresh_rate::MAX_DESKTOP_FPS), output_refresh_mhz: None, last_ready: None,
+            fps: fps.clamp(1, crate::refresh_rate::MAX_DESKTOP_FPS), output_refresh_mhz: None,
+            last_ready: None, last_present: None,
             linear_bgra, linear_rgba, damage_copy: false, followups: None, last_allocation: None })
     }
     #[cfg(native_qsv)]
@@ -128,10 +147,12 @@ impl Capture {
             tracing::debug!(node, same_gpu, "cross-GPU QSV/VPL screencopy; using linear PRIME DMA-BUF");
         }
         anyhow::ensure!(capture.device.is_some(), "missing GBM device for QSV/VPL DMA-BUF");
-        capture.ring_len = 2;
+        capture.encoder_node = Some(selected);
+        capture.ring_requested = 2;
         capture.prefer_tiled = same_gpu && prefer_tiled && std::env::var_os("PICO_QSV_TILED").is_none_or(|v| v != "0");
         if continuous { capture.damage = false; }
         else if capture.damage { capture.followups = Some(0); }
+        capture.sync_ring_len();
         Ok(capture)
     }
 
@@ -139,7 +160,7 @@ impl Capture {
         self.state.main_device.and_then(gbm::drm_path_from_dev_t)
     }
 
-    pub(super) fn set_preferred_modifiers(&mut self, mods: &[u64]) {
+    fn set_preferred_modifiers(&mut self, mods: &[u64]) {
         self.preferred_modifiers.clear();
         for &m in mods {
             if m != gbm::DRM_FORMAT_MOD_LINEAR && m != gbm::DRM_FORMAT_MOD_INVALID && !self.preferred_modifiers.contains(&m) {
@@ -149,12 +170,46 @@ impl Capture {
         self.prefer_tiled = !self.preferred_modifiers.is_empty();
     }
 
+    pub(super) fn set_preferred_modifiers_for_node(&mut self, mods: &[u64], node: &std::path::Path) {
+        self.encoder_node = std::fs::canonicalize(node).ok();
+        self.set_preferred_modifiers(mods);
+    }
+
+    pub(super) fn sync_ring_len(&mut self) {
+        let want = if self.ring_requested >= 2
+            && !self.damage
+            && self.ext_concurrent_available()
+            && self.state.ext.can_pipeline
+        {
+            3
+        } else {
+            self.ring_requested.min(2)
+        };
+        if want == self.ring_len {
+            return;
+        }
+        if self.ext.as_ref().is_some_and(|e| !e.inflight.is_empty()) {
+            return;
+        }
+        if want < self.ring_len {
+            self.buffers[2] = None;
+            if self.held_slot == Some(2) {
+                self.held_slot = None;
+            }
+            self.slot %= want.max(1);
+            self.next_submit %= want.max(1);
+        }
+        self.ring_len = want;
+    }
+
     pub(super) fn set_damage(&mut self, enabled: bool) {
         self.damage = enabled;
+        self.sync_ring_len();
     }
 
     pub(super) fn enable_ring(&mut self) {
-        self.ring_len = 2;
+        self.ring_requested = 2;
+        self.sync_ring_len();
     }
 
     #[cfg(all(test, native_qsv))]
@@ -166,7 +221,11 @@ impl Capture {
     // prefetch alone must not start a new copy on the encode submission path.
     #[cfg(native_qsv)]
     pub(super) fn copy_in_progress(&self) -> bool {
-        self.pending.is_some() && self.copied
+        if let Some(ext) = &self.ext {
+            ext.inflight.iter().any(|j| j.copied)
+        } else {
+            self.pending.is_some() && self.copied
+        }
     }
 
     fn dispatch(&mut self, deadline: Instant) -> Result<()> {
@@ -280,8 +339,7 @@ impl Capture {
         }
         self.import_dmabuf(bo, spec)
     }
-    fn select_buffer(&mut self) -> Result<()> {
-        let slot = self.slot;
+    fn select_buffer_for(&mut self, slot: usize) -> Result<()> {
         if let Some(spec) = self.state.dma && self.device.is_some()
             && match spec.fourcc {
                 gbm::DRM_FORMAT_XRGB8888 | gbm::DRM_FORMAT_ARGB8888 => self.linear_bgra,
@@ -293,7 +351,9 @@ impl Capture {
             match self.make_dma(spec) {
                 Ok(b) => {
                     if !same_mode {
-                        self.buffers[1 - slot] = None;
+                        for (idx, buf) in self.buffers.iter_mut().enumerate() {
+                            if idx != slot { *buf = None; }
+                        }
                         self.previous = false;
                     }
                     self.buffers[slot] = Some(Buffer::Dma(b));
@@ -308,34 +368,57 @@ impl Capture {
             let same_mode = shm_same_mode(&self.buffers, spec);
             let shm = self.make_shm(spec)?;
             if !same_mode {
-                self.buffers[1 - slot] = None;
+                for (idx, buf) in self.buffers.iter_mut().enumerate() {
+                    if idx != slot { *buf = None; }
+                }
                 self.previous = false;
             }
             self.buffers[slot] = Some(Buffer::Shm(shm));
         }
         Ok(())
     }
+    fn select_buffer(&mut self) -> Result<()> {
+        self.select_buffer_for(self.slot)
+    }
     // Overlap only the format negotiation round trip with encode. No wl_buffer
     // is submitted until the next paced call. Events stay on this private queue
     // until the previous frame's state is reset.
     fn prefetch_formats(&mut self) -> Result<()> {
+        if let Some(ext) = self.ext.as_mut() {
+            let wait = self.damage && will_wait_for_damage(self.previous, self.followups);
+            if !wait
+                && !ext.can_speculative_pipeline(&self.state)
+                && ext.inflight.is_empty()
+                && ext.prefetch_session(&mut self.state, &self.queue.handle())
+            {
+                self.conn.flush()?;
+            }
+            return Ok(());
+        }
         debug_assert!(self.pending.is_none() && self.prefetched.is_none());
-        if self.ext.is_some() { return Ok(()); }
         self.prefetched = Some(self.manager.as_ref().unwrap().capture_output(1, &self.output, &self.queue.handle(), ()));
         self.conn.flush()?;
         Ok(())
     }
     pub(super) fn inverted(&self) -> bool { self.state.inverted }
     pub(super) fn damage_rect(&self) -> Option<DamageRect> {
-        if self.partial_damage && self.damage_copy && !self.state.invalid_damage { self.state.damage_rect } else { None }
+        if let Some(ext) = &self.ext {
+            ext.last_damage_rect
+        } else if self.partial_damage && self.damage_copy && !self.state.invalid_damage {
+            self.state.damage_rect
+        } else {
+            None
+        }
     }
     pub(super) fn set_fps(&mut self, fps: u32) {
         self.fps = fps.clamp(1, crate::refresh_rate::MAX_DESKTOP_FPS);
         self.interval = frame_interval(fps);
+        self.last_present = None;
         if let Some(lead) = &mut self.lead { *lead = DamageLead::default(); }
     }
     pub(super) fn set_output_refresh_mhz(&mut self, mhz: Option<u32>) {
         self.output_refresh_mhz = mhz;
+        self.last_present = None;
         if let Some(lead) = &mut self.lead { *lead = DamageLead::default(); }
     }
     // Format events are normally already in the socket after encoding the
@@ -355,24 +438,48 @@ impl Capture {
     }
 
     pub(super) fn idle_fd(&self) -> Option<std::os::fd::BorrowedFd<'_>> {
-        (self.pending.is_some() && self.copied && self.damage_copy
-            && self.pending_since.elapsed() >= Duration::from_millis(100))
-            .then(|| self.conn.as_fd())
+        let idle = if let Some(ext) = &self.ext {
+            ext.inflight.front().is_some_and(|j| {
+                j.copied && j.damage_copy && j.pending_since.elapsed() >= Duration::from_millis(100)
+            })
+        } else {
+            self.pending.is_some()
+                && self.copied
+                && self.damage_copy
+                && self.pending_since.elapsed() >= Duration::from_millis(100)
+        };
+        idle.then(|| self.conn.as_fd())
     }
 
     fn next_due(&self) -> Instant {
         let upcoming_damage = self.damage && will_wait_for_damage(self.previous, self.followups);
         if upcoming_damage
             && let Some(guard) = native_vblank_guard(self.fps, self.output_refresh_mhz)
-            && let Some(ready_at) = self.last_ready
+            && let Some(anchor) = vblank_anchor(self.last_present, self.last_ready, guard)
         {
-            ready_at + self.lead.as_ref().map_or(guard, |lead| lead.guard(guard))
+            anchor + self.lead.as_ref().map_or(guard, |lead| lead.guard(guard))
         } else {
             self.request_slot + self.interval
         }
     }
 
     fn next_copy_delay_at(&self, now: Instant) -> Option<Duration> {
+        if let Some(ext) = &self.ext {
+            if self.ring_len < 2 {
+                return None;
+            }
+            if ext.inflight.iter().any(|j| !j.copied) {
+                return Some(Duration::ZERO);
+            }
+            if ext.inflight.len() >= self.ext_max_inflight() {
+                return None;
+            }
+            let slot = self.next_ext_slot()?;
+            if self.buffers[slot].is_none() {
+                return None;
+            }
+            return Some(self.next_due().saturating_duration_since(now));
+        }
         next_copy_delay_for(self.ring_len, self.pending.is_some(), self.copied, self.next_due(), now)
     }
 
@@ -384,6 +491,52 @@ impl Capture {
     /// caller is still reading the previously returned slot (`buffers[1 - self.slot]`).
     /// Never blocks waiting for the compositor when `max_wait` is zero.
     fn kick_next_copy_with_wait(&mut self, max_wait: Duration) -> Result<()> {
+        if self.ext.is_some() {
+            if self.ring_len < 2 {
+                return Ok(());
+            }
+            let mut noop = |_| Ok(());
+            if self.ext_has_uncopied() {
+                self.read_prefetched()?;
+                if !self.state.ext.done && !self.state.ext.stopped && !max_wait.is_zero() {
+                    self.dispatch(Instant::now() + max_wait)?;
+                }
+                if self.check_ext_failures()? {
+                    return Ok(());
+                }
+                let _ = self.submit_ext_uncopied(false, &mut noop)?;
+            }
+            while self
+                .ext
+                .as_ref()
+                .is_some_and(|e| e.inflight.len() < self.ext_max_inflight())
+                && Instant::now() >= self.next_due()
+            {
+                if self.ext_has_uncopied() {
+                    break;
+                }
+                let Some(slot) = self.next_ext_slot() else {
+                    break;
+                };
+                if !self.start_ext_job(slot, false, &mut noop)? {
+                    break;
+                }
+                if self.ext_has_uncopied() {
+                    if self.state.ext.done {
+                        self.read_prefetched()?;
+                    } else if !max_wait.is_zero() {
+                        self.dispatch(Instant::now() + max_wait)?;
+                    }
+                    if self.check_ext_failures()? {
+                        return Ok(());
+                    }
+                    if !self.submit_ext_uncopied(false, &mut noop)? {
+                        break;
+                    }
+                }
+            }
+            return Ok(());
+        }
         if self.ring_len < 2 || (self.pending.is_some() && self.copied) {
             return Ok(());
         }
@@ -401,10 +554,17 @@ impl Capture {
             self.damage_copy = false;
             self.state.damage_rect = None;
             self.state.invalid_damage = false;
-            let prefetched = self.begin_frame();
+            let qh = self.queue.handle();
+            let prefetched = self.prefetched.is_some();
+            self.pending = Some(self.prefetched.take().unwrap_or_else(|| {
+                self.manager
+                    .as_ref()
+                    .unwrap()
+                    .capture_output(1, &self.output, &qh, ())
+            }));
             self.pending_since = Instant::now();
             self.request_slot = advance_slot(self.request_slot, self.interval, self.pending_since);
-            if prefetched || (self.ext.is_some() && self.state.enumerated) {
+            if prefetched {
                 self.read_prefetched()?;
             } else {
                 self.dispatch(Instant::now() + max_wait)?;
@@ -416,7 +576,9 @@ impl Capture {
         if !self.state.enumerated && !self.state.failed && !max_wait.is_zero() {
             self.dispatch(Instant::now() + max_wait)?;
         }
-        if self.frame_rejected()? { return Ok(()); }
+        if self.state.failed {
+            bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧"));
+        }
         if !self.copied && self.state.enumerated {
             let borrowed = &self.buffers[1 - self.slot];
             let compatible = if let Some(spec) = self.state.dma
@@ -436,7 +598,14 @@ impl Capture {
             if !compatible {
                 return Ok(());
             }
-            self.submit()?;
+            self.select_buffer()?;
+            let pending = self.pending.as_ref().unwrap();
+            let buffer = self.buffers[self.slot].as_ref().unwrap().wl();
+            self.damage_copy = self.damage && wait_for_damage(self.previous, &mut self.followups);
+            if self.damage_copy { pending.copy_with_damage(buffer); }
+            else { pending.copy(buffer); }
+            self.copied = true;
+            self.conn.flush()?;
         }
         Ok(())
     }
@@ -452,7 +621,121 @@ impl Capture {
         self.kick_next_copy_with_wait(Duration::ZERO)
     }
 
-    fn poll_ready(&mut self, timeout: Duration, before_copy: impl FnOnce(usize) -> Result<()>) -> Result<bool> {
+    fn poll_ext_ready(
+        &mut self,
+        timeout: Duration,
+        before_copy: &mut impl FnMut(usize) -> Result<()>,
+    ) -> Result<Option<usize>> {
+        let deadline = Instant::now() + timeout;
+        // Start a frame if none is in flight (or an overlapped second session is due).
+        while self
+            .ext
+            .as_ref()
+            .is_some_and(|e| e.inflight.len() < self.ext_max_inflight())
+            && !self.ext_has_uncopied()
+        {
+            let Some(slot) = self.next_ext_slot() else {
+                break;
+            };
+            let due = self.next_due();
+            let now = Instant::now();
+            let delay = due.saturating_duration_since(now);
+            if !delay.is_zero() {
+                if self.ext.as_ref().is_some_and(|e| !e.inflight.is_empty()) {
+                    break;
+                }
+                if timeout.is_zero() {
+                    return Ok(None);
+                }
+                self.timer.wait_until(due.min(deadline));
+                if Instant::now() < due {
+                    return Ok(None);
+                }
+            }
+            if !self.start_ext_job(slot, true, before_copy)? {
+                return Ok(None);
+            }
+            // If we just issued a non-pipelined request after a pacing sleep,
+            // leave reading until the next poll without delaying encode or stop.
+            if !delay.is_zero() && self.ext_has_uncopied() && !self.state.ext.done && Instant::now() >= deadline {
+                return Ok(None);
+            }
+        }
+        // Always drain any already-queued events nonblockingly before polling.
+        if self.ext.as_ref().is_some_and(|e| !e.inflight.is_empty()) {
+            let need_wait = if self.ext_has_uncopied() && self.state.ext.done {
+                false
+            } else {
+                true
+            };
+            if need_wait {
+                let wait_until = if self.ext.as_ref().is_some_and(|e| e.inflight.len() < self.ext_max_inflight()) {
+                    deadline.min(self.next_due())
+                } else {
+                    deadline
+                };
+                self.dispatch(wait_until)?;
+            } else {
+                self.read_prefetched()?;
+            }
+        }
+        if self.check_ext_failures()? {
+            return Ok(None);
+        }
+        if self.ext_has_uncopied() && self.state.ext.done {
+            let _ = self.submit_ext_uncopied(true, before_copy)?;
+            if self.ext.is_none() {
+                return Ok(None);
+            }
+            if let Some(ready_slot) = self.finish_ext_front() {
+                return Ok(Some(ready_slot));
+            }
+            if !timeout.is_zero() {
+                self.dispatch(deadline)?;
+                if self.check_ext_failures()? {
+                    return Ok(None);
+                }
+            }
+        }
+        // If we are in dual-session continuous mode and crossed the next due
+        // timestamp while waiting, launch the second overlapped capture right away.
+        if self
+            .ext
+            .as_ref()
+            .is_some_and(|e| e.inflight.len() < self.ext_max_inflight())
+            && !self.ext_has_uncopied()
+            && Instant::now() >= self.next_due()
+            && let Some(slot) = self.next_ext_slot()
+        {
+            let _ = self.start_ext_job(slot, true, before_copy)?;
+            if self.ext.is_none() {
+                return Ok(None);
+            }
+        }
+        if let Some(ready_slot) = self.finish_ext_front() {
+            return Ok(Some(ready_slot));
+        }
+        // Check timeout on the front-most frame.
+        if let Some(front) = self.ext.as_ref().and_then(|e| e.inflight.front())
+            && (!front.copied || !front.damage_copy)
+            && front.pending_since.elapsed() > Duration::from_secs(3)
+        {
+            if self.fallback("timeout") {
+                return Ok(None);
+            }
+            bail!("{}", crate::i18n::tr("screencopy frame timed out", "屏幕采集帧超时"));
+        }
+        Ok(None)
+    }
+
+    fn poll_ready(
+        &mut self,
+        timeout: Duration,
+        mut before_copy: impl FnMut(usize) -> Result<()>,
+    ) -> Result<Option<usize>> {
+        if self.ext.is_some() {
+            return self.poll_ext_ready(timeout, &mut before_copy);
+        }
         let deadline = Instant::now() + timeout;
         let mut prefetched = false;
         if self.pending.is_none() {
@@ -461,11 +744,11 @@ impl Capture {
             let delay = due.saturating_duration_since(now);
             if !delay.is_zero() {
                 if timeout.is_zero() {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 self.timer.wait_until(due.min(deadline));
                 if Instant::now() < due {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             self.state.shm = None; self.state.dma = None; self.state.enumerated = false;
@@ -474,40 +757,56 @@ impl Capture {
             self.damage_copy = false;
             self.state.damage_rect = None;
             self.state.invalid_damage = false;
-            prefetched = self.begin_frame();
+            let qh = self.queue.handle();
+            prefetched = self.prefetched.is_some();
+            self.pending = Some(self.prefetched.take().unwrap_or_else(|| {
+                self.manager
+                    .as_ref()
+                    .unwrap()
+                    .capture_output(1, &self.output, &qh, ())
+            }));
             self.pending_since = Instant::now();
             self.request_slot = advance_slot(self.request_slot, self.interval, self.pending_since);
             // A pacing sleep already spent this poll's time budget. Flush
             // the request now without delaying encode completion or stop.
             if !delay.is_zero() && !prefetched && Instant::now() >= deadline {
                 self.conn.flush()?;
-                return Ok(false);
+                return Ok(None);
             }
         }
-        if prefetched || (self.ext.is_some() && self.state.enumerated && !self.copied) {
+        if prefetched {
             self.read_prefetched()?;
         } else if self.copied || (!self.state.enumerated && !self.state.failed) {
             self.dispatch(deadline)?;
         }
-        if self.frame_rejected()? { return Ok(false); }
+        if self.state.failed {
+            bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧"));
+        }
         if !self.copied && self.state.enumerated {
             // Defer the RGB read fence through pacing and format negotiation.
             // Fence before allocation replacement or compositor ownership.
             before_copy(self.slot)?;
-            self.submit()?;
-            if !self.copied { return Ok(false); }
+            self.select_buffer()?;
+            let pending = self.pending.as_ref().unwrap();
+            let buffer = self.buffers[self.slot].as_ref().unwrap().wl();
+            self.damage_copy = self.damage && wait_for_damage(self.previous, &mut self.followups);
+            if self.damage_copy { pending.copy_with_damage(buffer); }
+            else { pending.copy(buffer); }
+            self.copied = true;
+            self.conn.flush()?;
             if !self.state.ready && !timeout.is_zero() {
                 self.dispatch(deadline)?;
-                if self.frame_rejected()? { return Ok(false); }
+                if self.state.failed {
+                    bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧"));
+                }
             }
         }
         if !self.state.ready {
             // A damage-wait capture is allowed to remain pending on a static screen.
             if (!self.copied || !self.damage_copy) && self.pending_since.elapsed() > Duration::from_secs(3) {
-                if self.fallback("timeout") { return Ok(false); }
                 bail!("{}", crate::i18n::tr("screencopy frame timed out", "屏幕采集帧超时"));
             }
-            return Ok(false);
+            return Ok(None);
         }
         let now = Instant::now();
         if self.damage_copy
@@ -529,34 +828,24 @@ impl Capture {
         {
             *left = 0;
         }
-        self.record_ext_damage();
         if let Some(p) = self.pending.take() { p.destroy(); }
         self.previous = true;
-        Ok(true)
+        let ready_slot = self.slot;
+        self.held_slot = Some(ready_slot);
+        self.slot = advance_ring_slot(ready_slot, self.ring_len);
+        Ok(Some(ready_slot))
     }
 
     // Borrow the actual GBM allocation until VPP has finished reading it.
     // The next mutable capture call cannot overwrite it while borrowed.
     #[cfg(native_qsv)]
-    pub(super) fn next_qsv(&mut self, timeout: i32) -> Result<Option<QsvFrame<'_>>> {
-        self.next_qsv_for(Duration::from_millis(timeout.max(0) as u64))
-    }
-
-    #[cfg(native_qsv)]
-    pub(super) fn next_qsv_for(&mut self, timeout: Duration) -> Result<Option<QsvFrame<'_>>> {
-        self.next_qsv_fenced(timeout, |_| Ok(()))
-    }
-
-    #[cfg(native_qsv)]
     pub(super) fn next_qsv_fenced(
         &mut self,
         timeout: Duration,
-        before_copy: impl FnOnce(usize) -> Result<()>,
+        before_copy: impl FnMut(usize) -> Result<()>,
     ) -> Result<Option<QsvFrame<'_>>> {
-        if !self.poll_ready(timeout, before_copy)? { return Ok(None); }
+        let Some(ready_slot) = self.poll_ready(timeout, before_copy)? else { return Ok(None); };
         anyhow::ensure!(!self.state.inverted, "inverted QSV source");
-        let ready_slot = self.slot;
-        self.slot = (self.slot + 1) % self.ring_len;
         self.prefetch_formats()?;
         let Some(Buffer::Dma(b)) = &self.buffers[ready_slot] else { bail!("QSV requires a DMA-BUF"); };
         // make_dma validated single-plane storage and zero offset.
@@ -575,13 +864,11 @@ impl Capture {
         &mut self,
         out: &mut PwFrame,
         timeout: i32,
-        before_copy: impl FnOnce(usize) -> Result<()>,
+        before_copy: impl FnMut(usize) -> Result<()>,
     ) -> Result<Option<usize>> {
-        if !self.poll_ready(Duration::from_millis(timeout.max(0) as u64), before_copy)? {
+        let Some(ready_slot) = self.poll_ready(Duration::from_millis(timeout.max(0) as u64), before_copy)? else {
             return Ok(None);
-        }
-        let ready_slot = self.slot;
-        self.slot = advance_ring_slot(self.slot, self.ring_len);
+        };
         let buf = self.buffers[ready_slot].as_ref().context(crate::i18n::tr("ready without buffer", "采集帧已就绪但没有缓冲区"))?;
         self.last_allocation = match buf {
             Buffer::Shm(_) => None,
@@ -627,9 +914,10 @@ impl Drop for Capture {
     fn drop(&mut self) {
         if let Some(p) = self.pending.take() { p.destroy(); }
         if let Some(p) = self.prefetched.take() { p.destroy(); }
+        self.ext.take();
         self.buffers[0].take();
         self.buffers[1].take();
-        self.ext.take();
+        self.buffers[2].take();
         if let Some(manager) = self.manager.take() { manager.destroy(); }
         let _ = self.conn.flush();
     }
