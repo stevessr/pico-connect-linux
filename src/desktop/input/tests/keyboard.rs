@@ -173,6 +173,7 @@ fn parse_back_button_key_supports_names_codes_and_disable() {
 #[test]
 fn xr_shell_back_button_tracks_press_release_and_ignores_other_buttons() {
     let mut dev = VirtualInputDevice {
+        keyboard: None,
         file: None,
         pointer: Box::new(UinputPointer::default()),
         outputs: HashMap::new(),

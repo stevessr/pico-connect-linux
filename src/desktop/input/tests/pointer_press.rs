@@ -64,6 +64,7 @@ fn emulate_frames(steps: &[(Duration, i32, f32, f32)]) -> Vec<Vec<(u16, u16, i32
     TEST_NOW.with(|c| c.set(t0));
     let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
     let mut dev = VirtualInputDevice {
+        keyboard: None,
         file: Some(unsafe { File::from_raw_fd(tx.into_raw_fd()) }),
         pointer: Box::new(UinputPointer::default()),
         outputs: HashMap::from([("1".to_string(), "DP-1".to_string())]),
@@ -237,6 +238,7 @@ fn kde_uinput_path_carries_pointer_and_keyboard_together() {
     // KDE / X11: no Wayland virtual pointer, so mouse *and* keyboard share one uinput device.
     let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
     let mut dev = VirtualInputDevice {
+        keyboard: None,
         file: Some(unsafe { File::from_raw_fd(tx.into_raw_fd()) }),
         pointer: Box::new(UinputPointer::default()),
         outputs: HashMap::new(),
@@ -365,6 +367,7 @@ fn kde_virtual_display_and_unmapped_uinput_aim_succeed() {
     );
 
     let mut uinput_dev = VirtualInputDevice {
+        keyboard: None,
         file: None,
         pointer: Box::new(UinputPointer::default()),
         outputs: HashMap::new(),

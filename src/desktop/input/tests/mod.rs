@@ -39,6 +39,7 @@ pub(crate) fn decode_reports(buf: &[u8]) -> impl Iterator<Item = (u16, u16, i32)
 pub(crate) fn emulated_input() -> (VirtualInputDevice, std::os::unix::net::UnixStream) {
     let (tx, rx) = std::os::unix::net::UnixStream::pair().unwrap();
     let dev = VirtualInputDevice {
+        keyboard: None,
         file: Some(File::from(std::os::fd::OwnedFd::from(tx))),
         pointer: Box::new(UinputPointer::default()),
         outputs: HashMap::new(),
@@ -150,6 +151,7 @@ pub(super) fn niri_test_device() -> (
     ]);
     let bounds = LayoutBounds::from_rects(&rects);
     let dev = VirtualInputDevice {
+        keyboard: None,
         file: None,
         pointer: Box::new(RecordingPointer(ops.clone())),
         outputs: HashMap::from([

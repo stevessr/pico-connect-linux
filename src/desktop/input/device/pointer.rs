@@ -16,7 +16,7 @@ use crate::desktop::{
 
 impl VirtualInputDevice {
     /// Queue one event: pointer events go to the pointer backend, everything else (keyboard)
-    /// into the uinput report.
+    /// into the report routed at sync time.
     pub(in crate::desktop::input) fn emit(&mut self, type_: u16, code: u16, value: i32) {
         match (type_, code) {
             (EV_KEY, BTN_LEFT | BTN_RIGHT | BTN_MIDDLE) => {
@@ -50,6 +50,19 @@ impl VirtualInputDevice {
         self.pointer.frame();
         if self.pending.is_empty() {
             return;
+        }
+        if let Some(kb) = self.keyboard.as_mut() {
+            if let Err(err) = kb.submit(&mut self.pending) {
+                tracing::warn!(%err, "Wayland keyboard disconnected; switching to uinput");
+                kb.restore_modifiers(&mut self.pending);
+                self.keyboard = None;
+                if self.file.is_none() {
+                    self.file = Self::create_uinput(false)
+                        .map_err(|err| tracing::warn!(%err, "uinput keyboard unavailable"))
+                        .ok();
+                }
+            }
+            if self.pending.is_empty() { return; }
         }
         let Some(ref mut f) = self.file else {
             self.pending.clear();

@@ -1,6 +1,7 @@
 mod layout;
 mod pointer;
 mod setup;
+mod wayland_keyboard;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -175,6 +176,7 @@ impl TouchConfig {
 }
 
 pub struct VirtualInputDevice {
+    pub(in crate::desktop::input) keyboard: Option<wayland_keyboard::NativeKeyboard>,
     pub(in crate::desktop::input) file: Option<File>,
     pub(in crate::desktop::input) pointer: Box<dyn PointerBackend>,
     pub(in crate::desktop::input) outputs: HashMap<String, String>,

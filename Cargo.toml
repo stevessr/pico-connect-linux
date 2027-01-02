@@ -18,6 +18,7 @@ x11rb = { version = "0.13", features = ["xtest", "xfixes"] }
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
 anyhow = "1.0"
 ashpd = { version = "0.14", features = ["input_capture", "screencast"] }
 bytes = "1.10"

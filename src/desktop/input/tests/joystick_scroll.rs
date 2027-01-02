@@ -209,6 +209,7 @@ fn joystick_scroller_accelerates_on_hold_and_resets_on_reversal_or_release() {
 fn input_device_wheel_keycode_101_does_not_click_left_button() {
     use crate::proto::ps_rpc::Vector;
     let mut dev = VirtualInputDevice {
+        keyboard: None,
         file: None,
         pointer: Box::new(UinputPointer::default()),
         outputs: HashMap::new(),

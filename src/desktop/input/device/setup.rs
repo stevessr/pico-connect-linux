@@ -52,9 +52,24 @@ impl VirtualInputDevice {
         } else {
             None
         };
-        let file = Self::create_uinput(native.is_none() && x11.is_none())
-            .map_err(|e| warn!(err = %e, "{}", crate::i18n::tr("uinput unavailable", "uinput 不可用")))
-            .ok();
+        let keyboard = if crate::desktop::niri::active()
+            && std::env::var_os("PICO_WAYLAND_KEYBOARD").is_none_or(|v| v != "0")
+        {
+            super::wayland_keyboard::NativeKeyboard::open()
+                .inspect(|_| info!("desktop keyboard uses Wayland virtual keyboard"))
+                .map_err(|err| warn!(%err, "Wayland keyboard unavailable; using uinput"))
+                .ok()
+        } else {
+            None
+        };
+        let mouse = native.is_none() && x11.is_none();
+        let file = if mouse || keyboard.is_none() {
+            Self::create_uinput(mouse)
+                .map_err(|e| warn!(err = %e, "{}", crate::i18n::tr("uinput unavailable", "uinput 不可用")))
+                .ok()
+        } else {
+            None
+        };
         let pointer: Box<dyn PointerBackend> = match (native, x11) {
             (Some(p), _) => {
                 info!(
@@ -83,7 +98,9 @@ impl VirtualInputDevice {
                 )
             );
         }
-        Self::with_backend(file, pointer, touch_config, native_pointer && want_touch)
+        let mut device = Self::with_backend(file, pointer, touch_config, native_pointer && want_touch);
+        device.keyboard = keyboard;
+        device
     }
 
     /// Discovery-only sessions must not create virtual keyboards or touchscreens.
@@ -106,6 +123,7 @@ impl VirtualInputDevice {
             && std::env::var("PICO_NIRI_CONTROLLER_SEAM_HOLD").as_deref() != Ok("0");
         Self {
             file,
+            keyboard: None,
             pointer,
             outputs: HashMap::new(),
             rects: HashMap::new(),

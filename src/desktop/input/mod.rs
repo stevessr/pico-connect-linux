@@ -1,4 +1,4 @@
-//! Linux `/dev/uinput` virtual mouse & keyboard input injector.
+//! Native Wayland, X11 and uinput desktop input backends.
 //!
 //! Translates PICO Connect desktop input events (`MotionEvent`, `MultiMotionEvent`,
 //! `MultipleTouchEvent`, `InputDeviceEvent`) into Linux kernel evdev events so pointer

@@ -36,6 +36,12 @@ ray, not native touch contacts, relative mouse input or keyboard & mouse sharing
 
 When keyboard & mouse sharing (PCH) ends, any keys or buttons still held on the headset are released.
 
+## Native keyboard on niri
+
+On single-seat niri 26.12 and newer, keyboard events received from the headset and controller shortcuts use `zwp_virtual_keyboard_v1` first. The compositor keeps its current keymap, handles shortcuts and supplies key repeat to clients. The app releases held keys when closing the keyboard.
+
+Older or unidentified compositors, missing protocol support and failed keyboard connections fall back to `/dev/uinput` (requires write access). Set `PICO_WAYLAND_KEYBOARD=0` before starting the service to force uinput. Touch and mouse fallback devices may still need uinput. This setting cannot make the headset forward missing key events.
+
 ## Headset Bluetooth keyboard → PC
 
 The stock 10.6.6 desktop examined here turns only PicoIME private commands into keystrokes.
