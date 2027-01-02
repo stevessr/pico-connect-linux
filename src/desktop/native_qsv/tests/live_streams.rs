@@ -167,7 +167,7 @@ fn live_qsv_dmabuf() -> Result<()> {
         let pad = 0;
         let mode = fast_mode(&cfg, pad);
         let mut cap =
-            Capture::open_qsv(&output, fps, device.as_deref().unwrap(), true, mode.tiled)?;
+            Capture::open_qsv(&output, fps, device.as_deref().unwrap(), true, mode.tiled, cfg.tuning)?;
         let mut encoder = Encoder::open(&cfg, pad, rotation, mode.low_power, mode.tile_cols)?;
         let start = Instant::now();
         let mut arrivals = Vec::new();
@@ -222,7 +222,7 @@ fn live_qsv_dmabuf() -> Result<()> {
         let initial_bindings = encoder.bindings;
         drop(cap);
         let mut replacement =
-            Capture::open_qsv(&output, fps, device.as_deref().unwrap(), true, mode.tiled)?;
+            Capture::open_qsv(&output, fps, device.as_deref().unwrap(), true, mode.tiled, cfg.tuning)?;
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
             ensure!(Instant::now() < deadline, "replacement capture timed out");

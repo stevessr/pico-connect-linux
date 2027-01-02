@@ -1,12 +1,14 @@
-//! Portal-free native capture via the compositor's advertised wlr-screencopy v3.
+//! Portal-free native capture via ext-image-copy-capture v1 or wlr-screencopy v3.
 //! A single reusable buffer and at most one outstanding capture. The worker
 //! waits for Ready before reading and waits for Vulkan before reusing it.
 
+mod ext;
 mod pacing;
 mod state;
 #[cfg(test)]
 mod tests;
 
+use crate::media::encoder::PerformanceTuning;
 use anyhow::{Context, Result, bail};
 use std::{
     os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
@@ -47,30 +49,31 @@ pub(super) struct Capture {
     timing: [crate::media::timing::Samples; 2],
     output_name: String,
     conn: Connection, queue: EventQueue<State>, state: State,
-    manager: ZwlrScreencopyManagerV1, output: wl_output::WlOutput,
+    ext: Option<ext::Ext>, manager: Option<ZwlrScreencopyManagerV1>, output: wl_output::WlOutput,
     shm: wl_shm::WlShm, dmabuf: Option<ZwpLinuxDmabufV1>,
     buffers: [Option<Buffer>; 2], ring_len: usize, slot: usize, prefer_tiled: bool,
     preferred_modifiers: Vec<u64>,
     device: Option<GbmDevice>,
     prefetched: Option<ZwlrScreencopyFrameV1>,
-    pending: Option<ZwlrScreencopyFrameV1>, copied: bool, previous: bool,
+    pending: Option<ext::Pending>, copied: bool, previous: bool,
     damage: bool, request_slot: Instant, pending_since: Instant, interval: Duration,
     lead: Option<DamageLead>,
     fps: u32, output_refresh_mhz: Option<u32>, last_ready: Option<Instant>,
     linear_bgra: bool, linear_rgba: bool,
+    partial_damage: bool,
     damage_copy: bool,
     followups: Option<u8>,
     last_allocation: Option<u64>,
 }
 
 impl Capture {
-    pub(super) fn open(name: &str, fps: u32, linear_bgra: bool, linear_rgba: bool) -> Result<Self> {
+    pub(super) fn open(name: &str, fps: u32, linear_bgra: bool, linear_rgba: bool, tuning: PerformanceTuning) -> Result<Self> {
         let dma = linear_bgra || linear_rgba;
         let conn = Connection::connect_to_env()?;
         let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
         let qh = queue.handle();
         let manager = globals.bind::<ZwlrScreencopyManagerV1, _, _>(&qh, 3..=3, ())
-            .context(crate::i18n::tr("wlr-screencopy v3 unavailable", "wlr-screencopy v3 不可用"))?;
+            .ok();
         let shm = globals.bind::<wl_shm::WlShm, _, _>(&qh, 1..=1, ())?;
         let dmabuf = if dma { globals.bind::<ZwpLinuxDmabufV1, _, _>(&qh, 2..=4, ()).ok() } else { None };
         // Explicit output names, never guess from size or select another display.
@@ -85,18 +88,24 @@ impl Capture {
         queue.roundtrip(&mut state)?;
         if let Some(feedback) = feedback { feedback.destroy(); }
         let output = state.outputs.get(name).cloned().context(OutputUnavailable)?;
+        let ext = if !tuning.desktop_ext_capture || std::env::var_os("PICO_EXT_CAPTURE").is_some_and(|v| v == "0") {
+            None
+        } else { ext::Ext::bind(&globals, &qh, &output) };
+        anyhow::ensure!(ext.is_some() || manager.is_some(), "no usable ext-image-copy-capture v1 or wlr-screencopy v3");
+        tracing::info!(output=name, protocol=if ext.is_some() { "ext-image-copy-capture-v1" } else { "wlr-screencopy-v3" }, "native output capture");
         let device = if dmabuf.is_some() {
             std::env::var("PICO_SCREENCOPY_RENDER_NODE").ok()
                 .map_or_else(|| GbmDevice::open_for_dev(state.main_device), |p| GbmDevice::open_path(&p)).ok()
         } else { None };
         let interval = frame_interval(fps);
-        Ok(Self { conn, queue, state, manager, output, shm, dmabuf,
+        Ok(Self { conn, queue, state, ext, manager, output, shm, dmabuf,
             timer: super::frame_timer::FrameTimer::new(),
             timing: Default::default(), output_name: name.to_owned(),
             buffers: [None, None], ring_len: 1, slot: 0, prefer_tiled: false,
             preferred_modifiers: Vec::new(), device,
             prefetched: None, pending: None, copied: false, previous: false,
-            damage: std::env::var_os("PICO_DESKTOP_DAMAGE").is_none_or(|v| v != "0"),
+            partial_damage: tuning.effective_partial_damage(),
+            damage: tuning.effective_damage_tracking(),
             request_slot: Instant::now() - interval, pending_since: Instant::now(), interval,
             lead: std::env::var_os("PICO_DESKTOP_ADAPTIVE_LEAD")
                 .is_none_or(|v| v != "0").then(DamageLead::default),
@@ -104,8 +113,8 @@ impl Capture {
             linear_bgra, linear_rgba, damage_copy: false, followups: None, last_allocation: None })
     }
     #[cfg(native_qsv)]
-    pub(super) fn open_qsv(name: &str, fps: u32, node: &str, continuous: bool, prefer_tiled: bool) -> Result<Self> {
-        let mut capture = Self::open(name, fps, true, false)?;
+    pub(super) fn open_qsv(name: &str, fps: u32, node: &str, continuous: bool, prefer_tiled: bool, tuning: PerformanceTuning) -> Result<Self> {
+        let mut capture = Self::open(name, fps, true, false, tuning)?;
         let selected = std::fs::canonicalize(node)?;
         let same_gpu = capture
             .state
@@ -223,8 +232,8 @@ impl Capture {
         if spec.width == 0 || spec.height == 0 || spec.width > 8192 || spec.height > 8192 ||
             super::vulkan_nv12::drm_fourcc_to_vk(spec.fourcc).is_none() { bail!("{}", crate::i18n::tr("unsupported DMA-BUF dimensions/format", "不支持的 DMA-BUF 尺寸或格式")); }
         if self.prefer_tiled {
-            let candidates: Vec<u64> = if !self.preferred_modifiers.is_empty() {
-                if let Some(comp_mods) = self.state.main_modifiers.get(&spec.fourcc) {
+            let mut candidates: Vec<u64> = if !self.preferred_modifiers.is_empty() {
+                if self.ext.is_some() { self.preferred_modifiers.clone() } else if let Some(comp_mods) = self.state.main_modifiers.get(&spec.fourcc) {
                     let inter: Vec<u64> = self
                         .preferred_modifiers
                         .iter()
@@ -238,7 +247,8 @@ impl Capture {
             } else {
                 vec![gbm::I915_FORMAT_MOD_4_TILED, gbm::I915_FORMAT_MOD_Y_TILED]
             };
-            let tiled = {
+            candidates.retain(|&m| self.advertised(spec.fourcc, m));
+            let tiled = if candidates.is_empty() { Err(anyhow::anyhow!("no compatible tiled modifier")) } else {
                 let dev = self.device.as_ref().context(crate::i18n::tr("no GBM device", "没有可用的 GBM 设备"))?;
                 dev.alloc_with_modifiers(spec.width, spec.height, spec.fourcc, &candidates)
             };
@@ -260,6 +270,7 @@ impl Capture {
                 }
             }
         }
+        anyhow::ensure!(self.advertised(spec.fourcc, 0), "linear DMA-BUF not advertised");
         let bo = {
             let dev = self.device.as_ref().context(crate::i18n::tr("no GBM device", "没有可用的 GBM 设备"))?;
             dev.alloc_linear(spec.width, spec.height, spec.fourcc)?
@@ -277,7 +288,7 @@ impl Capture {
                 gbm::DRM_FORMAT_XBGR8888 | gbm::DRM_FORMAT_ABGR8888 => self.linear_rgba,
                 _ => false,
             } {
-            if matches!(&self.buffers[slot], Some(Buffer::Dma(b)) if b.spec == spec) { return Ok(()); }
+            if matches!(&self.buffers[slot], Some(Buffer::Dma(b)) if b.spec == spec && self.advertised(spec.fourcc, b.bo.modifier)) { return Ok(()); }
             let same_mode = self.buffers.iter().any(|b| matches!(b, Some(Buffer::Dma(d)) if d.spec == spec));
             match self.make_dma(spec) {
                 Ok(b) => {
@@ -288,6 +299,7 @@ impl Capture {
                     self.buffers[slot] = Some(Buffer::Dma(b));
                     return Ok(());
                 }
+                Err(e) if self.ext.is_some() && self.manager.is_some() => return Err(e),
                 Err(e) => { tracing::warn!(err=%e, "{}", crate::i18n::tr("native screencopy DMA-BUF allocation failed; using SHM", "原生屏幕采集 DMA-BUF 分配失败；正在使用共享内存")); self.device = None; }
             }
         }
@@ -308,13 +320,14 @@ impl Capture {
     // until the previous frame's state is reset.
     fn prefetch_formats(&mut self) -> Result<()> {
         debug_assert!(self.pending.is_none() && self.prefetched.is_none());
-        self.prefetched = Some(self.manager.capture_output(1, &self.output, &self.queue.handle(), ()));
+        if self.ext.is_some() { return Ok(()); }
+        self.prefetched = Some(self.manager.as_ref().unwrap().capture_output(1, &self.output, &self.queue.handle(), ()));
         self.conn.flush()?;
         Ok(())
     }
     pub(super) fn inverted(&self) -> bool { self.state.inverted }
     pub(super) fn damage_rect(&self) -> Option<DamageRect> {
-        if self.damage_copy && !self.state.invalid_damage { self.state.damage_rect } else { None }
+        if self.partial_damage && self.damage_copy && !self.state.invalid_damage { self.state.damage_rect } else { None }
     }
     pub(super) fn set_fps(&mut self, fps: u32) {
         self.fps = fps.clamp(1, crate::refresh_rate::MAX_DESKTOP_FPS);
@@ -388,13 +401,10 @@ impl Capture {
             self.damage_copy = false;
             self.state.damage_rect = None;
             self.state.invalid_damage = false;
-            let prefetched = self.prefetched.is_some();
-            self.pending = self.prefetched.take().or_else(|| {
-                Some(self.manager.capture_output(1, &self.output, &self.queue.handle(), ()))
-            });
+            let prefetched = self.begin_frame();
             self.pending_since = Instant::now();
             self.request_slot = advance_slot(self.request_slot, self.interval, self.pending_since);
-            if prefetched {
+            if prefetched || (self.ext.is_some() && self.state.enumerated) {
                 self.read_prefetched()?;
             } else {
                 self.dispatch(Instant::now() + max_wait)?;
@@ -406,9 +416,7 @@ impl Capture {
         if !self.state.enumerated && !self.state.failed && !max_wait.is_zero() {
             self.dispatch(Instant::now() + max_wait)?;
         }
-        if self.state.failed {
-            bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧"));
-        }
+        if self.frame_rejected()? { return Ok(()); }
         if !self.copied && self.state.enumerated {
             let borrowed = &self.buffers[1 - self.slot];
             let compatible = if let Some(spec) = self.state.dma
@@ -428,17 +436,7 @@ impl Capture {
             if !compatible {
                 return Ok(());
             }
-            self.select_buffer()?;
-            let pending = self.pending.as_ref().unwrap();
-            let buffer = self.buffers[self.slot].as_ref().unwrap().wl();
-            self.damage_copy = self.damage && wait_for_damage(self.previous, &mut self.followups);
-            if self.damage_copy {
-                pending.copy_with_damage(buffer);
-            } else {
-                pending.copy(buffer);
-            }
-            self.copied = true;
-            self.conn.flush()?;
+            self.submit()?;
         }
         Ok(())
     }
@@ -476,9 +474,7 @@ impl Capture {
             self.damage_copy = false;
             self.state.damage_rect = None;
             self.state.invalid_damage = false;
-            prefetched = self.prefetched.is_some();
-            self.pending = self.prefetched.take().or_else(||
-                Some(self.manager.capture_output(1, &self.output, &self.queue.handle(), ())));
+            prefetched = self.begin_frame();
             self.pending_since = Instant::now();
             self.request_slot = advance_slot(self.request_slot, self.interval, self.pending_since);
             // A pacing sleep already spent this poll's time budget. Flush
@@ -488,32 +484,27 @@ impl Capture {
                 return Ok(false);
             }
         }
-        if prefetched {
+        if prefetched || (self.ext.is_some() && self.state.enumerated && !self.copied) {
             self.read_prefetched()?;
         } else if self.copied || (!self.state.enumerated && !self.state.failed) {
             self.dispatch(deadline)?;
         }
-        if self.state.failed { bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧")); }
+        if self.frame_rejected()? { return Ok(false); }
         if !self.copied && self.state.enumerated {
             // Defer the RGB read fence through pacing and format negotiation.
             // Fence before allocation replacement or compositor ownership.
             before_copy(self.slot)?;
-            self.select_buffer()?;
-            let pending = self.pending.as_ref().unwrap();
-            let buffer = self.buffers[self.slot].as_ref().unwrap().wl();
-            self.damage_copy = self.damage && wait_for_damage(self.previous, &mut self.followups);
-            if self.damage_copy { pending.copy_with_damage(buffer); }
-            else { pending.copy(buffer); }
-            self.copied = true;
-            self.conn.flush()?;
+            self.submit()?;
+            if !self.copied { return Ok(false); }
             if !self.state.ready && !timeout.is_zero() {
                 self.dispatch(deadline)?;
-                if self.state.failed { bail!("{}", crate::i18n::tr("compositor rejected screencopy frame", "合成器拒绝屏幕采集帧")); }
+                if self.frame_rejected()? { return Ok(false); }
             }
         }
         if !self.state.ready {
             // A damage-wait capture is allowed to remain pending on a static screen.
             if (!self.copied || !self.damage_copy) && self.pending_since.elapsed() > Duration::from_secs(3) {
+                if self.fallback("timeout") { return Ok(false); }
                 bail!("{}", crate::i18n::tr("screencopy frame timed out", "屏幕采集帧超时"));
             }
             return Ok(false);
@@ -538,6 +529,7 @@ impl Capture {
         {
             *left = 0;
         }
+        self.record_ext_damage();
         if let Some(p) = self.pending.take() { p.destroy(); }
         self.previous = true;
         Ok(true)
@@ -637,7 +629,8 @@ impl Drop for Capture {
         if let Some(p) = self.prefetched.take() { p.destroy(); }
         self.buffers[0].take();
         self.buffers[1].take();
-        self.manager.destroy();
+        self.ext.take();
+        if let Some(manager) = self.manager.take() { manager.destroy(); }
         let _ = self.conn.flush();
     }
 }
@@ -649,7 +642,8 @@ impl Drop for Capture {
 #[ignore = "requires an active Wayland output"]
 fn live_screencopy_cadence() -> Result<()> {
     let output = std::env::var("PICO_PROBE_OUTPUT")?;
-    let mut capture = Capture::open(&output, 60, true, true)?;
+    let fps = std::env::var("PICO_PROBE_FPS").map_or(Ok(60), |v| v.parse::<u32>())?;
+    let mut capture = Capture::open(&output, fps, true, true, PerformanceTuning::default())?;
     let mut frame = PwFrame::empty();
     let start = Instant::now();
     let mut times = Vec::new();
@@ -661,8 +655,8 @@ fn live_screencopy_cadence() -> Result<()> {
     anyhow::ensure!(times.len() >= 2, "no sustained updates on {output}");
     let mut gaps: Vec<_> = times.windows(2).map(|w| (w[1] - w[0]).as_micros()).collect();
     gaps.sort_unstable();
-    eprintln!("{output} {}x{} dma={} damage={} fps={:.2} p95_us={} gaps_over_25ms={}/{}",
-        frame.width, frame.height, frame.fd >= 0, capture.damage,
+    eprintln!("{output} {}x{} ext={} dma={} damage={} fps={:.2} p95_us={} gaps_over_25ms={}/{}",
+        frame.width, frame.height, capture.ext.is_some(), frame.fd >= 0, capture.damage,
         times.len() as f64 / (start.elapsed().as_secs_f64() - 1.0),
         gaps[gaps.len()*95/100], gaps.iter().filter(|&&us| us > 25_000).count(), gaps.len());
     Ok(())

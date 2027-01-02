@@ -342,6 +342,8 @@ fn tuning_page_switches_presets_toggles_and_is_searchable() {
 
     for (key, check) in [
         ("tuning-intra-refresh", (|t: &PerformanceTuning| !t.intra_refresh) as fn(&PerformanceTuning) -> bool),
+        ("tuning-ext-capture", |t| !t.desktop_ext_capture),
+        ("tuning-partial-damage", |t| !t.desktop_partial_damage),
         ("tuning-damage-tracking", |t| !t.desktop_damage_tracking),
         ("tuning-precise-wait", |t| t.precise_frame_wait),
         ("tuning-intel-tiled", |t| !t.intel_tiled_dmabuf),

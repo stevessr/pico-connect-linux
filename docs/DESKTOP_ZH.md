@@ -181,7 +181,9 @@ Wayfire 会话中记录过的输出。授权期间中断所留下的输出需要
 
 ### niri 免门户原生采集（默认 Auto）
 
-原生支持构建且 NVIDIA NVENC 可用时，niri Auto 默认尝试 wlr-screencopy v3 → DMA-BUF/SHM → Vulkan → NVENC，按输出名处理物理及新建 DRM 虚拟显示器，不预先请求 ScreenCast Portal。每屏仅一个可复用原始缓冲和一个进行中的采集；静态画面通过 copy_with_damage 等待更新。支持旋转及 HEVC 右填充。DMA-BUF 导入不兼容则重试 SHM，再回退旧 wf-recorder。`PICO_NATIVE_DESKTOP=0` 禁用原生；`PICO_NATIVE_DMABUF=0` 禁用 DMA-BUF；优先使用 compositor 的 linux-dmabuf feedback 所报告的主 GPU 分配 GBM 缓冲；`PICO_SCREENCOPY_RENDER_NODE=/dev/dri/renderD129` 可手动指定分配设备。显式 `--capture pipewire` 或 `PICO_NIRI_PIPEWIRE=1` 保留一次授权及 restore token 的 Portal 路径。只有实际被头显请求串流的显示器才开始采集。当前使用 wlr-screencopy v3，尚未实现 ext-image-copy-capture。
+原生支持构建且 NVIDIA NVENC 可用时，niri Auto 默认尝试 `ext-image-copy-capture-v1`（含光标） → DMA-BUF/SHM → Vulkan → NVENC，按输出名处理物理及新建 DRM 虚拟显示器，不预先请求 ScreenCast Portal。每屏最多一个进行中的采集，静态画面等待更新；连续模式通过新会话保证静态画面也能出帧。新协议缺失、格式不兼容、会话停止或采集被拒绝时，若可用则自动回退到 `wlr-screencopy` v3。设置 `PICO_EXT_CAPTURE=0` 可强制旧协议，不影响 PipeWire 和外部录屏工具。支持旋转及 HEVC 右填充。DMA-BUF 导入不兼容则重试 SHM，再回退旧 wf-recorder。`PICO_NATIVE_DESKTOP=0` 禁用原生；`PICO_NATIVE_DMABUF=0` 禁用 DMA-BUF；优先使用 compositor 的 linux-dmabuf feedback 所报告的主 GPU 分配 GBM 缓冲；`PICO_SCREENCOPY_RENDER_NODE=/dev/dri/renderD129` 可手动指定分配设备。显式 `--capture pipewire` 或 `PICO_NIRI_PIPEWIRE=1` 保留一次授权及 restore token 的 Portal 路径。只有实际被头显请求串流的显示器才开始采集。当前使用 wlr-screencopy v3，尚未实现 ext-image-copy-capture。
+
+在「调优」中关闭「优先使用新一代 Wayland 采集」，重连后可对比旧协议。「局部刷新缓冲区」按缓冲区修补错过的变化区域，并在支持的 GPU 路径上启用局部转换。若画面有残影，可单独关闭此项，仍保留静止画面等待。桌面帧率为上限：设置 90 FPS 不会将 60 Hz 输出变为 90 Hz 画面源。
 
 ### 原生桌面画质与抗闪烁调整
 

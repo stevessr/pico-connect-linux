@@ -866,6 +866,7 @@ fn stream(
         node,
         measuring || !cfg.tuning.effective_damage_tracking(),
         tiled,
+        cfg.tuning,
     )?;
     cap.set_output_refresh_mhz(output_refresh_mhz);
     let kbps = cfg

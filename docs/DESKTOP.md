@@ -189,6 +189,12 @@ is not currently usable for two-handed desktop input:
   `mDownX`/`mDownY`) rather than per-`deviceId` state, so simultaneous two-handed presses on the same
   desktop window overwrite each other's action state before reaching PICO Connect.
 
+### Native Wayland output capture
+
+Native screencopy prefers `ext-image-copy-capture-v1` with an output source and painted cursor. If unavailable, incompatible, stopped or rejected, the stream uses `wlr-screencopy` v3 when available. Set `PICO_EXT_CAPTURE=0` to force the legacy path for comparison. This does not change PipeWire or external recorder selection. A static screen can wait indefinitely for damage; continuous mode starts a fresh session for each guaranteed update.
+
+Under **Tuning**, turn off **Prefer Wayland ext capture** to compare wlr after reconnecting. **Partial buffer updates** repairs missed damage per ext buffer and enables partial conversion where supported. Disable it to troubleshoot stale pixels without disabling idle damage waits. The desktop FPS setting is a ceiling: a 90 FPS cap does not turn a 60 Hz output into a 90 Hz source.
+
 ### Experimental native desktop pipeline
 
 Build with PipeWire development headers, then set `PICO_NATIVE_DESKTOP=1` and select PipeWire/NVENC. The in-process worker consumes the latest negotiated single-plane DMA-BUF (or mapped RGB fallback), converts it to NV12 via Vulkan and passes the exported VRAM to a single CUDA/NVENC session. Native DMA-BUF modifiers are queried from NVIDIA Vulkan; implicit acquire fences and Vulkan external ownership transfers are used. Explicit SyncTimeline and multi-plane imports are not supported. Set `PICO_NATIVE_DMABUF=0` to force mapped RGB. Existing GStreamer and screencopy paths remain available. When PipeWire supplies reliable damage metadata, static frames skip conversion and encoding, with a periodic recovery frame. Disable with `PICO_DESKTOP_DAMAGE=0`. TCP writes the header and encoded frame without copying the entire frame into a second packet buffer.

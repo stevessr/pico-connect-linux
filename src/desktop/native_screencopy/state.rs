@@ -39,6 +39,8 @@ pub(in crate::desktop) struct OutputUnavailable;
 
 #[derive(Default)]
 pub(super) struct State {
+    pub(super) ext: super::ext::Constraints,
+    pub(super) transforms: HashMap<wl_output::WlOutput, wl_output::Transform>,
     pub(super) outputs: HashMap<String, wl_output::WlOutput>,
     pub(super) shm: Option<ShmSpec>,
     pub(super) dma: Option<DmaSpec>,
@@ -63,7 +65,13 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
 impl Dispatch<wl_output::WlOutput, ()> for State {
     fn event(s: &mut Self, output: &wl_output::WlOutput, event: wl_output::Event,
         _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        if let wl_output::Event::Name { name } = event { s.outputs.insert(name, output.clone()); }
+        match event {
+            wl_output::Event::Name { name } => { s.outputs.insert(name, output.clone()); }
+            wl_output::Event::Geometry { transform: WEnum::Value(t), .. } => {
+                s.transforms.insert(output.clone(), t);
+            }
+            _ => {}
+        }
     }
 }
 impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {

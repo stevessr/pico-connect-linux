@@ -222,7 +222,7 @@ impl Worker {
         }
         let mut refresh = RefreshGovernor::new(self.cfg.fps, &rates);
         debug!(%output, ?rates, vrr_supported, vrr_enabled, dynamic_refresh, "{}", crate::i18n::tr("desktop refresh capabilities", "桌面刷新率支持情况"));
-        let partial_damage = damage_enabled && std::env::var_os("PICO_DESKTOP_PARTIAL_DAMAGE").is_none_or(|v| v != "0");
+        let partial_damage = damage_enabled && self.cfg.tuning.effective_partial_damage();
         let convert_cfg = ConvertConfig {
             output: &output,
             cfg: &self.cfg,

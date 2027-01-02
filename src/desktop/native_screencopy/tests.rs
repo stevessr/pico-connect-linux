@@ -89,3 +89,31 @@ fn next_copy_delay_resumes_uncopied_pending_frame() {
     assert_eq!(next_copy_delay_for(2, false, false, future, now), Some(Duration::from_millis(8)));
     assert_eq!(next_copy_delay_for(2, false, false, now, future), Some(Duration::ZERO));
 }
+
+#[test]
+#[ignore = "requires an active Wayland output supporting both capture protocols"]
+fn live_ext_fallback() -> Result<()> {
+    let output = std::env::var("PICO_PROBE_OUTPUT")?;
+    for dma in [false, true] {
+        let mut cap = Capture::open(&output, 60, dma, dma, PerformanceTuning::default())?;
+        cap.enable_ring();
+        cap.set_damage(false);
+        let mut frame = PwFrame::empty();
+        for i in 0..12 {
+            if i == 6 {
+                // Simulate a stopped session without changing the user's display.
+                cap.set_damage(true);
+                cap.state.ext.stopped = true;
+            }
+            let start = Instant::now();
+            while !cap.next_with_timeout(&mut frame, 30)? {
+                anyhow::ensure!(start.elapsed() < Duration::from_secs(4), "timeout at {i}");
+            }
+            eprintln!("frame={i} ext={} dma={} {}x{}",cap.ext.is_some(),frame.fd>=0,frame.width,frame.height);
+            assert_eq!(cap.ext.is_some(), i < 6);
+            assert!(frame.width > 0 && frame.height > 0);
+            if i == 6 { cap.set_damage(false); }
+        }
+    }
+    Ok(())
+}

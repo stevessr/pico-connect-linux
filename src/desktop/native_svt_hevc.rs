@@ -288,7 +288,7 @@ pub(super) fn run(
 ) -> Result<()> {
     use std::sync::atomic::Ordering;
     let _rt_guard = crate::thread_sched::enter_realtime_media_thread("desktop-svt-hevc");
-    let mut capture = super::native_screencopy::Capture::open(output, cfg.fps, false, false)?;
+    let mut capture = super::native_screencopy::Capture::open(output, cfg.fps, false, false, cfg.tuning)?;
     capture.enable_ring();
     if sender.benchmark_origin.is_some() || !cfg.tuning.effective_damage_tracking() {
         capture.set_damage(false);

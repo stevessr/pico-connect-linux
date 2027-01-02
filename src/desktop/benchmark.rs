@@ -558,6 +558,42 @@ mod tests {
         assert_eq!(benchmark_target_fps(0), 60);
     }
 
+    /// Compare the real two-stage path without changing compositor modes.
+    /// Only the test's requested encoder cadence is capped, not the full-rate GUI benchmark.
+    #[tokio::test]
+    #[ignore = "requires active Wayland desktop with NVIDIA GPU and both screencopy protocols"]
+    async fn live_nvenc_protocol_comparison_90() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+            .with_ansi(false)
+            .try_init();
+        let (mut displays, source) = detect(CaptureSource::Screencopy).await.unwrap();
+        if let Ok(output) = std::env::var("PICO_PROBE_OUTPUT") {
+            displays.retain(|d| d.display_name == output);
+            assert!(!displays.is_empty(), "missing output {output}");
+        }
+        for d in &mut displays {
+            d.refresh_rate_khz = d.refresh_rate_khz.min(90_000);
+        }
+        for prefer_ext in [true, false, false, true] {
+            let mut cfg = ServerConfig::default();
+            cfg.tuning.desktop_ext_capture = prefer_ext;
+            let (_tx, rx) = oneshot::channel();
+            let report = measure(
+                cfg, None,
+                Some((EncoderSelection::new(EncoderBackend::Nvenc, None), Format::ALL[1])),
+                rx, displays.clone(), source,
+            ).await.unwrap();
+            assert!(!report.samples.is_empty());
+            for sample in report.samples {
+                let count = sample.frames.expect("missing encoded frames");
+                eprintln!("prefer_ext={prefer_ext} {} {} target={} actual={:.2}",
+                    sample.output, sample.route.trim(), sample.target, count as f64 / report.seconds);
+                assert!(count > 0);
+            }
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires active Wayland desktop with NVIDIA GPU"]
     async fn live_nvenc_benchmark_all_outputs_full_rate() {

@@ -99,7 +99,7 @@ impl Worker {
             Source::Wayland(output) => {
                 let (bgra, rgba) = modifiers;
                 let mut w = super::native_screencopy::Capture::open(output, self.cfg.fps,
-                    self.dma && bgra.contains(&0), self.dma && rgba.contains(&0))?;
+                    self.dma && bgra.contains(&0), self.dma && rgba.contains(&0), self.cfg.tuning)?;
                 if self.dma && !prefer_packed_rgb {
                     let nv_node = crate::media::gpu::encoder_gpus()
                         .into_iter()
@@ -153,7 +153,7 @@ impl Worker {
                         // output for an unconditional copy, not copy_with_damage.
                         if first.0.is_none() && let Source::Wayland(name) = &self.source {
                             let mut w = super::native_screencopy::Capture::open(
-                                name, self.cfg.fps, false, false)?;
+                                name, self.cfg.fps, false, false, self.cfg.tuning)?;
                             if measuring || !self.cfg.tuning.effective_damage_tracking() { w.set_damage(false); }
                             cap = ActiveCapture::Wayland(w);
                         }

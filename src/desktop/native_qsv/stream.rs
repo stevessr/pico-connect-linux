@@ -53,6 +53,7 @@ pub(super) fn stream(
         node,
         sender.benchmark_origin.is_some() || !cfg.tuning.effective_damage_tracking(),
         current_mode.tiled,
+        cfg.tuning,
     )?;
     cap.set_output_refresh_mhz(output_refresh_mhz);
     // Declare encoder before pipeline so pipeline always joins before pico_qsv_close.

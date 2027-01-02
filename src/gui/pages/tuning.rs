@@ -419,6 +419,21 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
             ),
             annotated_row(
                 k,
+                s.t("优先使用新一代 Wayland 采集", "Prefer Wayland ext capture"),
+                (s.t("重连生效", "Reconnect"), Tone::Idle),
+                s.t(
+                    "开启：优先 ext-image-copy-capture，失败自动回退 wlr-screencopy v3。关闭：仅使用旧协议。仅影响原生屏幕采集，测速时请关闭脏区域增量采集。PICO_EXT_CAPTURE=0 强制旧协议。",
+                    "Prefer ext-image-copy-capture with automatic wlr-screencopy v3 fallback. Off selects legacy only. Native screencopy only. Disable damage tracking for continuous tests. PICO_EXT_CAPTURE=0 forces legacy.",
+                ),
+                switch(k, t.desktop_ext_capture, |s| {
+                    let mut next = s.cfg.tuning;
+                    next.desktop_ext_capture = !next.desktop_ext_capture;
+                    apply_tuning(s, next);
+                })
+                .key("tuning-ext-capture"),
+            ),
+            annotated_row(
+                k,
                 s.t("脏区域增量采集", "Damage-based capture"),
                 (s.t("省电", "Power saving"), Tone::Good),
                 s.t(
@@ -431,6 +446,21 @@ pub fn view(s: &Gui, k: &Kit) -> crate::ui::PageContent {
                     apply_tuning(s, next);
                 })
                 .key("tuning-damage-tracking"),
+            ),
+            annotated_row(
+                k,
+                s.t("局部刷新缓冲区", "Partial buffer updates"),
+                (s.t("重连生效", "Reconnect"), Tone::Idle),
+                s.t(
+                    "启用增量采集后，按变化区域修补 ext 缓冲区，并在支持的 GPU 路径局部转换。若出现残影，关闭以逐帧完整刷新。PICO_DESKTOP_PARTIAL_DAMAGE",
+                    "With damage tracking, repair changed regions on ext and convert only dirty regions on supported GPUs. Disable if you see stale pixels. PICO_DESKTOP_PARTIAL_DAMAGE",
+                ),
+                switch(k, t.desktop_partial_damage, |s| {
+                    let mut next = s.cfg.tuning;
+                    next.desktop_partial_damage = !next.desktop_partial_damage;
+                    apply_tuning(s, next);
+                })
+                .key("tuning-partial-damage"),
             ),
             annotated_row(
                 k,

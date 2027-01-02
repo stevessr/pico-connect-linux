@@ -312,6 +312,7 @@ pub(super) fn run(
         node,
         measuring || !cfg.tuning.effective_damage_tracking(),
         cfg.tuning.effective_intel_tiled_dmabuf(),
+        cfg.tuning,
     )?;
     let output_refresh_mhz = super::niri::Layout::query()
         .ok()

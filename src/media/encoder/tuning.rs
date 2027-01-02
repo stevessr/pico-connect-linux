@@ -163,6 +163,8 @@ pub struct PerformanceTuning {
     pub vkraw_async: bool,
     pub nvenc_quality: NvencQualityMode,
     pub intra_refresh: bool,
+    pub desktop_partial_damage: bool,
+    pub desktop_ext_capture: bool,
     pub desktop_damage_tracking: bool,
     pub precise_frame_wait: bool,
     pub intel_tiled_dmabuf: bool,
@@ -205,6 +207,8 @@ impl PerformanceTuning {
             vkraw_async: defaults::VKRAW_ASYNC,
             nvenc_quality: defaults::NVENC_QUALITY,
             intra_refresh: defaults::INTRA_REFRESH,
+            desktop_partial_damage: true,
+            desktop_ext_capture: true,
             desktop_damage_tracking: defaults::DESKTOP_DAMAGE_TRACKING,
             precise_frame_wait: defaults::PRECISE_FRAME_WAIT,
             intel_tiled_dmabuf: defaults::QSV_TILED_DMABUF,
@@ -231,6 +235,8 @@ impl PerformanceTuning {
             vkraw_async: false,
             nvenc_quality: NvencQualityMode::Speed,
             intra_refresh: true,
+            desktop_partial_damage: true,
+            desktop_ext_capture: true,
             desktop_damage_tracking: true,
             precise_frame_wait: false,
             intel_tiled_dmabuf: true,
@@ -259,6 +265,8 @@ impl PerformanceTuning {
             vkraw_async: true,
             nvenc_quality: NvencQualityMode::Speed,
             intra_refresh: true,
+            desktop_partial_damage: true,
+            desktop_ext_capture: true,
             desktop_damage_tracking: true,
             precise_frame_wait: true,
             intel_tiled_dmabuf: true,
@@ -332,6 +340,10 @@ impl PerformanceTuning {
 
     pub fn effective_intra_refresh(self) -> bool {
         env_bool_override("PICO_INTRA_REFRESH").unwrap_or(self.intra_refresh)
+    }
+
+    pub fn effective_partial_damage(self) -> bool {
+        env_bool_override("PICO_DESKTOP_PARTIAL_DAMAGE").unwrap_or(self.desktop_partial_damage)
     }
 
     pub fn effective_damage_tracking(self) -> bool {
@@ -444,6 +456,8 @@ mod tests {
         assert_eq!(legacy.cross_gpu_dmabuf, CrossGpuDmabufMode::Vulkan);
         assert_eq!(legacy.nvenc_quality, NvencQualityMode::Auto);
         assert!(legacy.intra_refresh);
+        assert!(legacy.desktop_partial_damage);
+        assert!(legacy.desktop_ext_capture);
         assert!(legacy.desktop_damage_tracking);
         assert!(legacy.precise_frame_wait);
         assert!(legacy.intel_tiled_dmabuf);

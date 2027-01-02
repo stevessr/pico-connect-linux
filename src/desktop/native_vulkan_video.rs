@@ -484,7 +484,7 @@ pub(super) fn run(
     let mut enc = VkVideoEncoder::open(cfg, pad, rotation)?;
     let sender = sender.for_desktop_encoder(EncoderBackend::Vulkan, Some(enc.device_node()));
     let (bgra_mods, rgba_mods) = enc.dma_modifiers();
-    let mut cap = Capture::open(output, cfg.fps, bgra_mods.contains(&0), rgba_mods.contains(&0))?;
+    let mut cap = Capture::open(output, cfg.fps, bgra_mods.contains(&0), rgba_mods.contains(&0), cfg.tuning)?;
     if let Ok(enc_node) = std::fs::canonicalize(enc.device_node())
         && cap.main_device_path().and_then(|p| std::fs::canonicalize(p).ok()).as_ref() == Some(&enc_node)
     {
