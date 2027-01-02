@@ -303,19 +303,161 @@ mod vkms_tests {
         assert_eq!(picked, Some((2, base.path().join("conn2/status"))));
     }
 
+    fn parse_dtd_mode(dtd: &[u8]) -> (u32, u32, f64, u32, u32) {
+        let pclk_hz = u16::from_le_bytes([dtd[0], dtd[1]]) as f64 * 10_000.0;
+        let w = dtd[2] as u32 | (((dtd[4] >> 4) as u32) << 8);
+        let hblank = dtd[3] as u32 | (((dtd[4] & 0x0F) as u32) << 8);
+        let h = dtd[5] as u32 | (((dtd[7] >> 4) as u32) << 8);
+        let vblank = dtd[6] as u32 | (((dtd[7] & 0x0F) as u32) << 8);
+        let w_mm = dtd[12] as u32 | (((dtd[14] >> 4) as u32) << 8);
+        let h_mm = dtd[13] as u32 | (((dtd[14] & 0x0F) as u32) << 8);
+        let fps = pclk_hz / ((w + hblank) * (h + vblank)) as f64;
+        (w, h, fps, w_mm, h_mm)
+    }
+
+    fn parse_displayid_type1_modes(block: &[u8]) -> Vec<(u32, u32, f64, u8, bool)> {
+        let section_end = 5 + block[2] as usize;
+        let mut out = Vec::new();
+        let mut pos = 5;
+        while pos + 3 <= section_end {
+            let tag = block[pos];
+            let len = block[pos + 2] as usize;
+            let body = &block[pos + 3..pos + 3 + len];
+            if tag == 0x03 {
+                for t in body.chunks_exact(20) {
+                    let pclk_hz = (u32::from_le_bytes([t[0], t[1], t[2], 0]) + 1) as f64 * 10_000.0;
+                    let w = u16::from_le_bytes([t[4], t[5]]) as u32 + 1;
+                    let hblank = u16::from_le_bytes([t[6], t[7]]) as u32 + 1;
+                    let h = u16::from_le_bytes([t[12], t[13]]) as u32 + 1;
+                    let vblank = u16::from_le_bytes([t[14], t[15]]) as u32 + 1;
+                    let fps = pclk_hz / ((w + hblank) * (h + vblank)) as f64;
+                    out.push((w, h, fps, t[3] & 0x0F, (t[3] & 0x80) != 0));
+                }
+            }
+            pos += 3 + len;
+        }
+        out
+    }
+
     #[test]
     fn virtual_edid_encodes_pico_visual_name_and_valid_checksum() {
         let edid = vkms::build_virtual_edid(1);
+        assert_eq!(edid.len(), 768);
         assert_eq!(&edid[0..8], &[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
-        assert_eq!(edid.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)), 0);
+        assert_eq!(&edid[12..16], &[0, 0, 0, 0]);
+        assert_eq!(edid[126], 5);
+        for block in edid.chunks_exact(128) {
+            assert_eq!(block.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)), 0);
+        }
         assert_eq!(&edid[90..95], &[0x00, 0x00, 0x00, 0xFC, 0x00]);
         assert_eq!(&edid[95..108], b"Pico Visual 1");
         assert_eq!(&edid[108..113], &[0x00, 0x00, 0x00, 0xFF, 0x00]);
         assert_eq!(&edid[113..118], b"PV-1\n");
+        // Display Range Limits must cover 5120x2160@90 (>1054 MHz) without deprecated GTF.
+        assert!(edid[81] as u32 * 10 >= 1060);
+        assert_eq!(edid[82], 0x01);
+        // Verify CTA-861 header (underscan) and all 4 DisplayID blocks + internal checksums.
+        assert_eq!(edid[128], 0x02);
+        assert_eq!(edid[131], 0x80);
+        assert_eq!(edid[256 + 3], 0x03);
+        assert_eq!(edid[256 + 4], 3);
+        for idx in 2..6 {
+            let block = &edid[idx * 128..(idx + 1) * 128];
+            assert_eq!(block[0], 0x70);
+            if idx > 2 {
+                assert_eq!(block[3], 0x00);
+                assert_eq!(block[4], 0);
+            }
+            let did_end = 5 + block[2] as usize;
+            assert_eq!(
+                block[1..=did_end]
+                    .iter()
+                    .fold(0u8, |acc, &b| acc.wrapping_add(b)),
+                0
+            );
+        }
 
         let edid12 = vkms::build_virtual_edid(12);
-        assert_eq!(edid12.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)), 0);
+        for block in edid12.chunks_exact(128) {
+            assert_eq!(block.iter().fold(0u8, |acc, &b| acc.wrapping_add(b)), 0);
+        }
         assert_eq!(&edid12[95..108], b"PicoVisual 12");
+    }
+
+    #[test]
+    fn virtual_edid_covers_5k2k_ultrawide_16_9_and_4_3_modes_with_matching_aspect_sizes() {
+        let edid = vkms::build_virtual_edid(1);
+        let mut detailed = Vec::new();
+        let (base_w, base_h, base_fps, base_w_mm, base_h_mm) = parse_dtd_mode(&edid[54..72]);
+        assert!(base_w_mm <= 530 && base_h_mm <= 300);
+        assert!((base_w as f64 / base_h as f64 - base_w_mm as f64 / base_h_mm as f64).abs() < 0.02);
+        detailed.push((base_w, base_h, base_fps));
+
+        let cta = &edid[128..256];
+        let dtd_start = cta[2] as usize;
+        for i in 0..6 {
+            let (w, h, fps, w_mm, h_mm) = parse_dtd_mode(&cta[dtd_start + i * 18..dtd_start + (i + 1) * 18]);
+            assert!(w_mm <= 530 && h_mm <= 300, "{w}x{h} image size {w_mm}x{h_mm} exceeds base bounds");
+            let px_ar = w as f64 / h as f64;
+            let mm_ar = w_mm as f64 / h_mm as f64;
+            assert!((px_ar - mm_ar).abs() < 0.02, "{w}x{h} aspect mismatch: {px_ar:.3} vs {mm_ar:.3}");
+            detailed.push((w, h, fps));
+        }
+
+        let mut did_preferred = Vec::new();
+        for idx in 2..6 {
+            for (w, h, fps, _aspect, pref) in parse_displayid_type1_modes(&edid[idx * 128..(idx + 1) * 128]) {
+                if pref {
+                    did_preferred.push((w, h, fps.round() as u32));
+                }
+                detailed.push((w, h, fps));
+            }
+        }
+        assert_eq!(did_preferred, vec![(1920, 1080, 90)]);
+
+        for (tw, th, tfps) in [
+            (5120, 2160, 90),
+            (5120, 2160, 60),
+            (3840, 1600, 90),
+            (3840, 1600, 60),
+            (3440, 1440, 90),
+            (3440, 1440, 60),
+            (2560, 1080, 90),
+            (4096, 2160, 90),
+            (3840, 2160, 90),
+            (2560, 1440, 90),
+            (2560, 1440, 60),
+            (2048, 1152, 60),
+            (1920, 1080, 90),
+            (1600, 900, 90),
+            (1366, 768, 60),
+            (1280, 720, 90),
+            (2560, 1600, 90),
+            (2560, 1600, 60),
+            (1920, 1200, 90),
+            (1920, 1200, 60),
+            (2048, 1536, 60),
+            (1920, 1440, 60),
+            (1600, 1200, 90),
+            (1280, 960, 90),
+            (2160, 2160, 90),
+        ] {
+            assert!(
+                detailed
+                    .iter()
+                    .any(|&(w, h, fps)| w == tw && h == th && (fps - tfps as f64).abs() < 0.01),
+                "missing detailed timing {tw}x{th}@{tfps}"
+            );
+        }
+
+        // Verify CTA VDB carries VICs 16, 4, 90 (2560x1080@60), 97 (4K60), 102 (4096x2160@60).
+        assert_eq!(&cta[4..10], &[0x45, 16, 4, 90, 97, 102]);
+        // Verify Established Timings include 640x480/800x600/1024x768 @60 & @75 and 1280x1024@75.
+        assert_eq!(&edid[35..38], &[0x25, 0x4B, 0x00]);
+        // Verify Standard Timings cover 4:3 (1280x960, 1400x1050, 1600x1200), 16:9 (1600x900), 16:10, 5:4.
+        assert!(edid[38..54].chunks_exact(2).any(|s| s == [0x81, 0x40]));
+        assert!(edid[38..54].chunks_exact(2).any(|s| s == [0x90, 0x40]));
+        assert!(edid[38..54].chunks_exact(2).any(|s| s == [0xA9, 0x40]));
     }
 
     #[test]
